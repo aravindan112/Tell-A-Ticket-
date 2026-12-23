@@ -124,6 +124,10 @@ th,td{padding:9px 10px;border-bottom:1px solid var(--line)}
 .ticket h3{font-size:.95rem;font-weight:600;line-height:1.350;margin:7px 0 9px;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .ticket .why{margin:-3px 0 9px;color:var(--copper-ink);font-size:.84rem;display:flex;gap:5px}.ticket .why svg.i{width:14px;height:14px;margin-top:3px}
 .ticket.done h3{color:var(--soft)}
+.parts{display:flex;align-items:center;flex-wrap:wrap;gap:3px 9px;font-size:.8rem;font-weight:400;color:var(--soft)}.ticket .parts{margin:-2px 0 9px}.a-title .parts{margin-top:3px}
+.row>.parts{flex:none}.blocks{display:flex;gap:2px;flex:1 1 40px;max-width:72px}.row>.parts .blocks{flex-basis:72px}.blocks i{flex:1;height:5px;border-radius:2px;background:var(--line)}.blocks .done{background:var(--power)}.blocks .blocked{background:var(--copper)}
+.stuck{display:inline-flex;align-items:center;gap:4px;color:var(--copper-ink)}.stuck svg.i{width:13px;height:13px}
+.id.up:hover{color:var(--power-ink);text-decoration:underline}.inner{margin:6px -8px 0}
 
 /* list */
 .sheet{padding:0;overflow:auto}.sheet table{min-width:820px}.sheet th{position:sticky;top:0;background:var(--card);z-index:1;padding:0}.sheet th button{padding:12px 10px;width:100%;font-weight:600}

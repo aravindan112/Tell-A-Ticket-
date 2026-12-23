@@ -46,15 +46,20 @@ Tap **Send** and Meera gets it privately, with **Start**, **Blocked** and **Done
 
 ## Who can do what
 
-| | Admin | Employee |
-|---|---|---|
-| Raise tickets, by voice or on the dashboard | Yes | No |
-| See tickets | All | Only those they raised or own |
-| See everyone's workload, manage the team | Yes | No |
-| Start, block and finish their own tickets | Yes | Yes |
-| Comment and add files | Any ticket | Their own tickets |
+| | Sees | Raises tickets | Gives them to |
+|---|---|---|---|
+| **Department head**, **Admin** | Everything, and manages the team | Yes | Anyone |
+| **Project manager** | The tickets they raised and how far they are | Yes | The department head only |
+| **Team lead** | Their own tickets and their team's | Subtickets of their own tickets | People who report to them |
+| **Engineer** | Their own tickets | No | Nobody |
+
+Everyone can start, block and finish their own tickets, and comment on and add files to any ticket they see. If a project manager names someone in a voice note, the ticket still goes to the department head, with that name as a suggestion. An admin differs from a department head in one way: project managers' tickets don't go to them.
 
 These rules are checked on the server for every request.
+
+### Subtickets
+
+A team lead can split a ticket: tap **Split** in Telegram and say one part and who should do it, or use **Add** on the dashboard. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked. It can be marked done only after all of them, and its owner gets a message with a **Done** button when the last one is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets only; open one to see its parts.
 
 ## How it works
 
@@ -90,7 +95,7 @@ You need a Windows PC that stays on, with an NVIDIA graphics card. It was built 
    ```
 2. In Telegram, open **@BotFather**, send `/newbot` and follow the questions. It gives you a token. Then send `/setjoingroups`, choose your bot and tap **Disable**.
 3. Copy `.env.example` to `.env` and paste the token after `TELEGRAM_BOT_TOKEN=`. Never share this file.
-4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `admin`.
+4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `admin`. The other roles are `head`, `manager` and `lead`; leave it empty for an engineer.
 5. Start it:
    ```
    uv run bot.py
@@ -116,7 +121,7 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 **Add people.** They open the bot and press **Start**, and an admin approves them on the Team page. Or an admin adds them there and sends them their one-time link. For many at once, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
 
-**Make someone an admin.** On the Team page, change their role to **Admin**. It works at once, and you can change it back the same way. Admins see every ticket and can manage the team.
+**Set someone's role.** On the Team page, choose their role. It works at once, and you can change it back the same way. For a team lead, open each person in their team, tap **Edit** and choose the lead under **Reports to**.
 
 **Someone lost their phone.** Open that person on the Team page and tap **Disconnect phone**. The old phone and browser stop working at once.
 

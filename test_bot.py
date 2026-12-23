@@ -255,9 +255,9 @@ def test_tapping_send_twice_sends_once(chat):
     assert len(chat.to(MEERA)) == 1 and "already" in chat.toast
 
 
-def test_only_admins_raise_tickets_by_voice(chat):
+def test_an_engineer_cannot_raise_tickets_by_voice(chat):
     chat.voice(who=MEERA)
-    assert chat.row() is None and "Only admins" in chat.see(MEERA)[-1]
+    assert chat.row() is None and "Your lead or manager raises the tickets" in chat.see(MEERA)[-1]
 
 
 @pytest.mark.parametrize("owner", [None, "Suresh", "Meera and Anand"])
@@ -862,7 +862,7 @@ def test_someone_who_raised_and_owns_a_ticket_gets_both_sets_of_buttons(chat):
     chat.ticket.owner = "Lead"
     chat.voice()
     chat.tap("Send to Lead", chat.last(LEAD))
-    assert list(chat.last(LEAD).buttons) == ["Start", "Blocked", "Done", "Edit", "Cancel ticket", "Open on dashboard"]
+    assert list(chat.last(LEAD).buttons) == ["Start", "Blocked", "Done", "Assign", "Split", "Edit", "Cancel ticket", "Open on dashboard"]
     assert len(chat.sent) == 1
 
 
@@ -1247,3 +1247,135 @@ def test_a_tap_counts_even_if_telegram_drops_the_answer(sent):
     query = NS(data=sent.ping.buttons["Start"], from_user=NS(id=MEERA), message=sent.ping.message, answer=AsyncMock(side_effect=TimedOut()))
     asyncio.run(bot.on_button(NS(callback_query=query), sent.context))
     assert sent.row()["status"] == "in_progress"
+
+
+# --- roles and subtickets ---------------------------------------------------
+
+HEMA, MOHAN, LATA = 444, 555, 666
+
+
+@pytest.fixture
+def office(chat):
+    """Mohan, a project manager, sends work to Hema, the department head, who gives it to Lata. Meera is in Lata's team, Anand isn't."""
+    for name, role, telegram_id in (("Hema", "head", HEMA), ("Mohan", "manager", MOHAN), ("Lata", "lead", LATA)):
+        store.add_person(chat.db, name, role)
+        chat.db.execute("UPDATE people SET telegram_id = ?, invite_code = NULL WHERE name = ?", (telegram_id, name))
+    chat.db.execute("UPDATE people SET reports_to = (SELECT id FROM people WHERE name = 'Lata') WHERE name = 'Meera'")
+    chat.db.commit()
+    return chat
+
+
+@pytest.fixture
+def with_lead(office):
+    """Lata has Mohan's ticket #1."""
+    office.voice(who=MOHAN)
+    office.tap("Send to Hema", office.last(MOHAN), MOHAN)
+    office.tap("Assign", office.last(HEMA), HEMA)
+    office.tap("Lata (0 open)", office.last(HEMA), HEMA)
+    return office
+
+
+def owner(chat, ticket_id=1):
+    return store.name(chat.db, chat.row(ticket_id)["owner_id"])
+
+
+def test_a_managers_voice_note_goes_to_the_head_with_the_named_person_as_a_suggestion(office):
+    office.voice(who=MOHAN)
+    card = office.last(MOHAN)
+    assert list(card.buttons) == ["Send to Hema", "Edit", "Cancel"]  # one head, so nobody to choose from
+    assert "It goes to Hema, who will see that you suggested Meera." in card.text and "⚠️" not in card.text
+    office.tap("Send to Hema", card, MOHAN)
+    assert owner(office) == "Hema" and office.to(MEERA) == office.to(LEAD) == []
+    assert "Suggested person: Meera" in office.last(HEMA).text
+    assert list(office.last(HEMA).buttons) == ["Start", "Blocked", "Done", "Assign", "Split", "Open on dashboard"]
+
+
+@pytest.mark.parametrize("named, noted", [(None, False), ("Hema", False), ("Suresh", True)])
+def test_only_a_different_name_is_noted_as_a_suggestion(office, named, noted):
+    office.ticket.owner = named
+    office.voice(who=MOHAN)
+    office.tap("Send to Hema", office.last(MOHAN), MOHAN)
+    assert owner(office) == "Hema" and ("Suggested person: Suresh" in office.last(HEMA).text) == noted
+
+
+def test_a_manager_cannot_take_the_ticket_to_someone_else_by_voice(with_lead):
+    with_lead.tap("Edit", with_lead.last(MOHAN), MOHAN)
+    with_lead.ticket.owner, with_lead.ticket.priority = "Meera", "P2"
+    with_lead.voice(who=MOHAN, reply_to=with_lead.last(MOHAN))
+    assert "You can't give tickets to Meera. It stays with the same person." in with_lead.last(MOHAN).text
+    with_lead.tap("Save changes", with_lead.last(MOHAN), MOHAN)
+    assert owner(with_lead) == "Lata" and with_lead.now().priority == "P2"
+
+
+def test_a_manager_is_told_when_there_is_no_head(office):
+    office.db.execute("UPDATE people SET role = '' WHERE name = 'Hema'")
+    office.voice(who=MOHAN)
+    assert office.row() is None and "no department head yet" in office.see(MOHAN)[-1]
+
+
+def test_a_lead_assigns_within_the_team_and_still_has_the_ticket_in_sight(with_lead):
+    card = with_lead.last(LATA)
+    with_lead.tap("Assign", card, LATA)
+    assert list(card.buttons) == ["Meera (0 open)", "Back"]
+    with_lead.tap("Back", card, LATA)
+    assert "Assign" in card.buttons
+    with_lead.tap("Assign", card, LATA)
+    with_lead.tap("Meera (0 open)", card, LATA)
+    assert owner(with_lead) == "Meera" and first_line(with_lead.last(MEERA)) == "🔔 New from Lata"
+    assert with_lead.bot.visible(LATA) == [card] and list(card.buttons) == ["Open on dashboard"] and "Meera" in card.text
+    assert list(with_lead.last(MEERA).buttons) == ["Start", "Blocked", "Done", "Open on dashboard"]
+
+
+def test_a_name_from_another_team_is_refused_even_if_the_button_is_old(with_lead):
+    card = with_lead.last(LATA)
+    anand = store.match(store.people(with_lead.db), "Anand")["id"]
+    with_lead.tap("x", NS(message=card.message, buttons={"x": f"give:1:{anand}"}), LATA)
+    assert owner(with_lead) == "Lata" and "can't give tickets to that person" in with_lead.toast
+    with_lead.tap("x", NS(message=card.message, buttons={"x": "drop:1"}), LATA)
+    assert with_lead.row()["status"] == "assigned"  # only who raised it may cancel it
+
+
+def split(chat, how="voice"):
+    """Lata splits her ticket. Returns her card about it."""
+    main = chat.last(LATA)
+    chat.tap("Split", main, LATA)
+    question = chat.last(LATA)
+    assert question.text.startswith("Ticket #1: What is the subticket?")
+    chat.ticket.title, chat.ticket.project_code = "Lint the RTL", None
+    getattr(chat, how)(*["Meera, lint the RTL"] * (how == "text"), who=LATA, reply_to=question)
+    assert question.message.message_id not in chat.bot.chats[LATA]
+    chat.tap("Send to Meera", chat.last(LATA), LATA)
+    return main
+
+
+@pytest.mark.parametrize("how", ["voice", "text"])
+def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead, how):
+    main = split(with_lead, how)
+    part = with_lead.row(2)
+    assert part["parent_id"] == 1 and owner(with_lead, 2) == "Meera" and "delete it yourself" not in with_lead.toast
+    assert "▱ 0 of 1 subtickets done" in main.text and "Done" not in main.buttons and "part of #1" in with_lead.last(LATA).text
+    engineer = with_lead.last(MEERA)
+    assert "#1" not in engineer.text and "part of" not in engineer.text and "· K7 ·" in engineer.text
+    with_lead.tap("Start", engineer, MEERA)
+    assert with_lead.row()["status"] == "in_progress" and "In progress" in main.text
+    with_lead.tap("x", NS(message=main.message, buttons={"x": "done:1"}), LATA)  # a button from before the split
+    assert with_lead.row()["status"] == "in_progress" and "0 of 1 done" in with_lead.toast
+    with_lead.tap("Done", engineer, MEERA)
+    ping = with_lead.last(LATA)
+    assert first_line(ping) == "✅ Every subticket is done" and "▰ 1 of 1 subtickets done" in ping.text
+    with_lead.tap("Done", ping, LATA)
+    assert with_lead.row()["status"] == "done" and first_line(with_lead.last(MOHAN)) == "✅ Lata finished this"
+
+
+def test_a_subticket_cannot_be_sent_after_the_main_ticket_was_cancelled(with_lead):
+    with_lead.tap("Split", with_lead.last(LATA), LATA)
+    with_lead.voice(who=LATA, reply_to=with_lead.last(LATA))
+    draft = with_lead.last(LATA)
+    store.set_status(with_lead.db, 1, "cancelled", store.by_telegram(with_lead.db, HEMA)["id"])
+    with_lead.tap("Send to Meera", draft, LATA)
+    assert with_lead.row(2)["status"] == "draft" and "was cancelled" in with_lead.toast and with_lead.to(MEERA) == []
+
+
+def test_a_leads_voice_note_to_nothing_explains_split(with_lead):
+    with_lead.voice(who=LATA)
+    assert with_lead.row(2) is None and "tap Split" in with_lead.see(LATA)[-1]
