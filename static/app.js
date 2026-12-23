@@ -1,0 +1,956 @@
+"use strict";
+// Work board. The server decides what this person may see; this file only draws it.
+
+const LABELS = { new: "No owner", assigned: "To do", in_progress: "In progress", blocked: "Blocked", done: "Done", cancelled: "Cancelled" };
+const TONES = { new: "var(--soft)", assigned: "var(--blue)", in_progress: "var(--power)", blocked: "var(--copper)", done: "var(--power)", cancelled: "var(--soft)" };
+const PRIORITY = { P1: "High", P2: "Medium", P3: "Low" };
+const OPEN = ["new", "assigned", "in_progress", "blocked"];
+const DONE_SHOWN = 20;
+const LIST_SHOWN = 200;
+const $ = (id) => document.getElementById(id);
+const COMPANY = document.title;
+
+let data = null; // the last answer from /api/board
+let sort = { by: "due", down: false };
+let month = null; // first day of the month on show
+let unfolded = false; // the filters, on a phone
+let whole = false; // every row of a long list
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+
+// --- building the page ------------------------------------------------------
+
+/** h("p.soft", {onclick}, "text", child): text is always inserted as text, so nothing in a ticket can run. */
+function h(tag, attributes, ...children) {
+  if (attributes instanceof Node || typeof attributes !== "object" || Array.isArray(attributes)) [children, attributes] = [[attributes, ...children], {}];
+  const [name, ...classes] = tag.split(".");
+  const element = document.createElement(name || "div");
+  element.classList.add(...classes);
+  for (const [key, value] of Object.entries(attributes || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key.startsWith("on")) element.addEventListener(key.slice(2), value);
+    else if (key === "class") element.classList.add(...value.split(" ").filter(Boolean));
+    else if (key === "style") for (const [property, setting] of Object.entries(value)) element.style.setProperty(property, setting);
+    else element.setAttribute(key, value === true ? "" : value);
+  }
+  element.append(...children.flat(3).filter((child) => child !== null && child !== undefined && child !== false));
+  return element;
+}
+
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.setAttribute("class", "i");
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(use);
+  return svg;
+}
+
+function drawing(viewBox, className, paths) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", viewBox);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  if (className) svg.setAttribute("class", className);
+  for (const [tag, attributes] of paths) {
+    const part = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, value] of Object.entries(attributes)) part.setAttribute(key, value);
+    svg.append(part);
+  }
+  return svg;
+}
+
+/** Bessel function of the first kind, order n, from its integral. */
+function bessel(n, x) {
+  let sum = 0;
+  for (let k = 0; k < 60; k++) {
+    const angle = ((k + 0.5) * Math.PI) / 60;
+    sum += Math.cos(n * angle - x * Math.sin(angle));
+  }
+  return sum / 60;
+}
+
+/** The banner: a drumhead vibrating in two ways at once, teal where it rises and copper where it dips. */
+function membrane(canvas) {
+  const RINGS = 34, SPOKES = 72, REACH = 17;
+  const still = Array.from({ length: RINGS }, (_, i) => bessel(0, ((i + 0.6) / RINGS) * REACH)), tilted = still.map((_, i) => bessel(1, ((i + 0.6) / RINGS) * REACH));
+  const pen = canvas.getContext("2d");
+  let last = 0;
+  const paint = (now) => {
+    if (!canvas.isConnected) return;
+    if (!calm.matches) requestAnimationFrame(paint);
+    if (now - last < 32 || document.hidden) return; // 30 frames a second is plenty
+    last = now;
+    const scale = Math.min(devicePixelRatio, 2), width = canvas.clientWidth, height = canvas.clientHeight, time = now / 1000;
+    if (canvas.width !== Math.round(width * scale)) (canvas.width = width * scale), (canvas.height = height * scale);
+    pen.setTransform(scale, 0, 0, scale, 0, 0);
+    pen.clearRect(0, 0, width, height);
+    const middle = width * 0.6, floor = height * 0.6, size = Math.min(width * 0.62, height * 2.3), lift = height * 0.36;
+    for (let ring = RINGS - 1; ring >= 0; ring--) {
+      const radius = ((ring + 1) / RINGS) * size;
+      const rise = still[ring] * Math.cos(time * 1.5);
+      pen.beginPath();
+      for (let spoke = 0; spoke <= SPOKES; spoke++) {
+        const angle = (spoke / SPOKES) * 2 * Math.PI, up = rise + 0.55 * tilted[ring] * Math.cos(angle - time * 0.7);
+        pen.lineTo(middle + radius * Math.cos(angle), floor + radius * 0.36 * Math.sin(angle) - lift * up);
+      }
+      const warm = Math.max(0, Math.min(1, 0.5 - rise * 1.5)), blend = (cool, hot) => Math.round(cool + (hot - cool) * warm);
+      pen.strokeStyle = `rgba(${blend(64, 240)},${blend(222, 146)},${blend(190, 84)},${(0.95 * (1 - ring / RINGS) ** 0.8 + 0.05).toFixed(2)})`;
+      pen.lineWidth = 1.2;
+      pen.stroke();
+    }
+  };
+  requestAnimationFrame(paint);
+}
+
+// --- facts about people, tickets and dates ----------------------------------
+
+const person = (id) => data.people.find((someone) => someone.id === id);
+const nameOf = (id) => person(id)?.name ?? "Former member";
+const day = (iso) => new Date(`${iso.slice(0, 10)}T00:00:00`);
+const today = () => day(data.today);
+const isoDay = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const addDays = (date, days) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+const monday = (date) => addDays(date, -((date.getDay() + 6) % 7));
+const isOpen = (ticket) => OPEN.includes(ticket.status);
+const isLate = (ticket) => isOpen(ticket) && ticket.due && ticket.due < data.today;
+const shortDate = (iso) => day(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+function dueText(ticket) {
+  if (!ticket.due) return "No due date";
+  const days = Math.round((day(ticket.due) - today()) / 864e5);
+  if (!isOpen(ticket)) return `Due ${shortDate(ticket.due)}`;
+  if (days < 0) return `${plural(-days, "day")} late`;
+  return days === 0 ? "Due today" : days === 1 ? "Due tomorrow" : `Due ${shortDate(ticket.due)}`;
+}
+
+function ago(iso) {
+  const minutes = Math.round((Date.now() - new Date(iso)) / 6e4);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 1440) return `${plural(Math.round(minutes / 60), "hour")} ago`;
+  return new Date(iso).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+}
+
+/** "5 min ago", kept right by the clock at the end of this file. */
+const since = (iso) => h("time", { "data-at": iso }, ago(iso));
+
+const TINTS = ["#0a8272", "#4a68b8", "#b1541a", "#2f7f9e", "#7a5fa8", "#5d7d2c"];
+
+function face(id, className = "") {
+  if (!id) return h("span.face.none", { class: className, "data-tip": "Nobody yet" }, "?");
+  const name = nameOf(id);
+  const letters = name.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase();
+  return h("span.face", { class: className, style: { "--tone": TINTS[id % TINTS.length] }, "data-tip": name, "aria-label": name, role: "img" }, letters);
+}
+
+function urgency(priority) {
+  if (!priority) return null;
+  return h("span.row.small", { style: { gap: "5px" }, "data-tip": `${PRIORITY[priority]} priority` }, h("span.bars", { class: priority }, h("i"), h("i"), h("i")), priority);
+}
+
+const statusChip = (status) => h("span.chip", { class: status }, status === "blocked" ? icon("stop") : status === "done" ? icon("check") : null, LABELS[status]);
+const dueChip = (ticket) => ticket.due && h("span.chip", { class: isLate(ticket) ? "late" : "" }, icon("clock"), dueText(ticket));
+
+// --- where we are: kept in the address, so Back and bookmarks work ----------
+
+function place() {
+  const [view, query] = location.hash.slice(2).split("?");
+  const filters = Object.fromEntries(new URLSearchParams(query));
+  const allowed = VIEWS[view] && (!data || data.me.admin || !ADMIN_VIEWS.includes(view));
+  return { view: allowed ? view : "overview", ...filters };
+}
+
+function go(view, filters = {}) {
+  const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString();
+  location.hash = `/${view}${query ? `?${query}` : ""}`;
+}
+
+function setFilter(changes, replace) {
+  const { view, ...filters } = place();
+  const query = new URLSearchParams(Object.entries({ ...filters, ...changes }).filter(([, value]) => value)).toString();
+  const address = `#/${view}${query ? `?${query}` : ""}`;
+  if (replace) history.replaceState(null, "", address), draw();
+  else location.hash = address.slice(1);
+}
+
+function shown() {
+  const { q = "", owner, project, priority, due, raised } = place();
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const week = isoDay(addDays(monday(today()), 6));
+  return data.tickets.filter((ticket) => {
+    const text = `#${ticket.id} ${ticket.title} ${ticket.details} ${ticket.project} ${ticket.owner ? nameOf(ticket.owner) : ""}`.toLowerCase();
+    return (
+      words.every((word) => text.includes(word)) &&
+      (!owner || String(ticket.owner ?? "none") === owner) &&
+      (!project || (ticket.project || "none") === project) &&
+      (!priority || (ticket.priority || "none") === priority) &&
+      (!raised || ticket.requester === data.me.id) &&
+      (!due || (due === "late" ? isLate(ticket) : due === "week" ? isOpen(ticket) && ticket.due && ticket.due <= week : !ticket.due))
+    );
+  });
+}
+
+function filterBar() {
+  const now = place();
+  const choose = (key, all, options) =>
+    h("select", { name: key, "aria-label": all, class: now[key] ? "on" : "", onchange: (event) => setFilter({ [key]: event.target.value }) },
+      h("option", { value: "" }, all), options.map(([value, text]) => h("option", { value, selected: now[key] === String(value) }, text)));
+  const chosen = ["owner", "project", "priority", "due", "raised"].filter((key) => now[key]).length, active = chosen || now.q;
+  return h(".filters", { class: unfolded ? "open" : "" },
+    h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Search tickets", "aria-label": "Search tickets", value: now.q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
+    h("button.btn.fold", { "aria-expanded": String(unfolded), "aria-label": "Filters", onclick: () => { unfolded = !unfolded; draw(); } }, icon("filter"), chosen > 0 && h("span.chip.done.num", String(chosen))),
+    data.me.admin && choose("owner", "Anyone", [["none", "No owner"], ...data.people.map((someone) => [someone.id, someone.name])]),
+    choose("project", "Any program", [...data.projects.map((code) => [code, code]), ["none", "No program"]]),
+    choose("priority", "Any priority", [...Object.entries(PRIORITY).map(([code, text]) => [code, `${code} ${text}`]), ["none", "Not set"]]),
+    choose("due", "Any due date", [["late", "Overdue"], ["week", "Due this week"], ["none", "No due date"]]),
+    data.me.admin && choose("raised", "Raised by anyone", [["me", "Raised by me"]]),
+    active && h("button.btn", { onclick: () => go(now.view) }, icon("close"), "Clear"));
+}
+
+function heading(title, ...extra) {
+  return h(".top", h("h1", title), extra, data.me.admin && h("button.btn.main.wide", { onclick: () => openForm() }, icon("plus"), "New ticket"));
+}
+
+// --- overview ---------------------------------------------------------------
+
+function overview() {
+  const all = data.tickets, open = all.filter(isOpen), late = open.filter(isLate);
+  const weekStart = isoDay(monday(today()));
+  const finished = all.filter((ticket) => ticket.status === "done");
+  const thisWeek = finished.filter((ticket) => ticket.done.slice(0, 10) >= weekStart);
+  const blocked = open.filter((ticket) => ticket.status === "blocked");
+  const spans = finished.filter((ticket) => ticket.assigned).map((ticket) => (new Date(ticket.done) - new Date(ticket.assigned)) / 864e5).sort((a, b) => a - b);
+  const typical = spans.length ? spans[Math.floor(spans.length / 2)] : null;
+  const hour = new Date().getHours();
+  const greeting = `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`;
+  const summary = !open.length ? "Nothing is open right now."
+    : late.length ? `${plural(late.length, "ticket")} overdue${blocked.length ? ` and ${blocked.length} blocked` : ""}. Start with ${late.length + blocked.length > 1 ? "those" : "that one"}.`
+    : blocked.length ? `Nothing is overdue. ${plural(blocked.length, "ticket")} blocked.` : `${plural(open.length, "ticket")} open, none late or blocked.`;
+
+  const tile = (n, tone, symbol, label, value, click) =>
+    h(click ? "button.tile.rise" : ".tile.rise", { style: { "--n": n, "--tone": tone }, onclick: click }, h("span.badge", icon(symbol)), h("b", { "data-count": value }, String(value)), h("span.soft", label));
+  const surface = h("canvas", { "aria-hidden": "true" });
+  membrane(surface);
+  const urgent = [...new Set([...late, ...blocked, ...open.filter((ticket) => ticket.due === data.today || (!ticket.owner && data.me.admin))])].slice(0, 7);
+
+  return [
+    h("header.hero.rise",
+      surface, h("div", h("p.date", today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })), h("h1", greeting), h("p", summary),
+        data.me.admin && h("button.btn.wide", { onclick: () => openForm() }, icon("plus"), "New ticket"))),
+    h("section.tiles", { "aria-label": "Totals" },
+      tile(1, "var(--blue)", "inbox", "Open", open.length, () => go("board")),
+      tile(2, "var(--power)", "pulse", "In progress", open.filter((ticket) => ticket.status === "in_progress").length, () => go("board")),
+      tile(3, "var(--copper)", "stop", "Blocked", blocked.length, () => go("board")),
+      tile(4, "var(--late)", "clock", "Overdue", late.length, () => go("list", { due: "late" })),
+      tile(5, "var(--power)", "check", "Finished this week", thisWeek.length, () => go("list")),
+      typical !== null && tile(6, "var(--soft)", "calendar", "Typical days to finish", typical < 10 ? Number(typical.toFixed(1)) : Math.round(typical))),
+    h(".two",
+      h(".stack",
+        h("section.box.rise", { style: { "--n": 5 } }, h("header", h("h2", "Needs attention")),
+          urgent.length ? urgent.map((ticket) => ticketLine(ticket)) : h("p.soft", "Nothing late, blocked or due today.")),
+        weekChart(all), projectBox(all)),
+      h(".stack",
+        data.me.admin && h("section.box.rise", { style: { "--n": 6 } },
+          h("header", h("h2", "Workload"), h("a.small", { href: "#/people" }, "Everyone")), legend(), workloadRows(busiest().slice(0, 8))),
+        data.recent.length > 0 && h("section.box.rise", { style: { "--n": 8 } }, h("header", h("h2", "Latest activity")),
+          data.recent.slice(0, 8).map((line) => h("button.item", { onclick: () => openTicket(line.ticket) }, face(line.who),
+            h("span.grow", h(".cut", h("b", nameOf(line.who)), " ", line.kind === "comment" ? `said: ${line.text}` : line.text), h("span.small.soft", `#${line.ticket}, `, since(line.at)))))))),
+  ];
+}
+
+function ticketLine(ticket) {
+  return h("button.item", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, face(ticket.owner),
+    h("span.grow", h(".cut.wraps", ticket.title), h("span.row.small.soft", h("span.id", `#${ticket.id}`), ticket.status === "blocked" && h("span.cut", ticket.reason || "No reason given yet"))),
+    h("span.chips", ticket.status === "blocked" && statusChip("blocked"), !ticket.owner && h("span.chip", "No owner"), dueChip(ticket)));
+}
+
+function projectBox(all) {
+  const codes = [...new Set(all.filter((ticket) => ticket.status !== "cancelled").map((ticket) => ticket.project).filter(Boolean))].sort();
+  if (!codes.length) return null;
+  return h("section.box.rise", { style: { "--n": 7 } }, h("header", h("h2", "Programs"), h("span.small.soft", "share finished")),
+    codes.map((code) => {
+      const mine = all.filter((ticket) => ticket.project === code && ticket.status !== "cancelled"), done = mine.filter((ticket) => ticket.status === "done").length;
+      return h("button.person.code", { onclick: () => go("board", { project: code }), "data-tip": `${done} of ${mine.length} finished` },
+        h("span", h("span.chip.code", code)), h(".meter", h("i", { style: { width: `${(100 * done) / mine.length}%` } })), h("span.num.small", `${Math.round((100 * done) / mine.length)}%`));
+    }));
+}
+
+function weekChart(all) {
+  const first = addDays(monday(today()), -49);
+  const weeks = Array.from({ length: 8 }, (_, i) => {
+    const from = isoDay(addDays(first, i * 7)), to = isoDay(addDays(first, i * 7 + 6)), within = (iso) => iso && iso.slice(0, 10) >= from && iso.slice(0, 10) <= to;
+    return { from, raised: all.filter((ticket) => within(ticket.created)).length, finished: all.filter((ticket) => ticket.status === "done" && within(ticket.done)).length };
+  });
+  const most = Math.max(...weeks.flatMap((week) => [week.raised, week.finished]), 1);
+  const step = [1, 2, 5, 10, 20, 50, 100, 200, 500].find((size) => most / size <= 4) || Math.ceil(most / 4), top = Math.ceil(most / step) * step;
+  const bar = (value, tone) => h("i", { style: { height: `${(100 * value) / top}%`, "--tone": tone } });
+  return h("section.box.rise", { style: { "--n": 6 } },
+    h("header", h("h2", "Raised and finished each week"), h(".legend", { style: { "margin-left": "auto" } }, h("span", { style: { "--tone": "var(--blue)" } }, "Raised"), h("span", { style: { "--tone": "var(--power)" } }, "Finished"))),
+    h(".chart", Array.from({ length: top / step }, (_, i) => h(".line", { style: { bottom: `${(100 * (i + 1) * step) / top}%` } }, h("span", String((i + 1) * step)))),
+      weeks.map((week, n) => h(".week", { tabindex: 0, style: { "--n": n }, "data-tip": `Week of ${shortDate(week.from)}\nRaised: ${week.raised}\nFinished: ${week.finished}` },
+        bar(week.raised, "var(--blue)"), bar(week.finished, "var(--power)"), h("span", shortDate(week.from))))),
+    h("details.table", h("summary", "Show as a table"), h("table", h("tr", h("th", "Week of"), h("th", "Raised"), h("th", "Finished")),
+      weeks.map((week) => h("tr", h("td", shortDate(week.from)), h("td.num", String(week.raised)), h("td.num", String(week.finished)))))));
+}
+
+// --- board ------------------------------------------------------------------
+
+const byUrgency = (a, b) => (a.priority || "P9").localeCompare(b.priority || "P9") || (a.due || "9999").localeCompare(b.due || "9999") || a.id - b.id;
+
+function board() {
+  const tickets = shown();
+  const lanes = ["new", "assigned", "in_progress", "blocked", "done"].filter((status) => status !== "new" || tickets.some((ticket) => ticket.status === "new"));
+  const count = (status) => tickets.filter((ticket) => ticket.status === status).length;
+  const jump = (status) => document.querySelector(`.lane[data-status="${status}"]`).scrollIntoView({ behavior: calm.matches ? "auto" : "smooth", inline: "center", block: "nearest" });
+  return [heading("Board"), filterBar(),
+    h(".tabs", lanes.map((status) => h("button", { style: { "--tone": TONES[status] }, "data-lane": status, onclick: () => jump(status) }, LABELS[status], h("span.num", String(count(status)))))),
+    h(".board", { onscroll: markTab }, lanes.map((status) => {
+      const inLane = tickets.filter((ticket) => ticket.status === status).sort(status === "done" ? (a, b) => b.done.localeCompare(a.done) : byUrgency);
+      const visible = status === "done" ? inLane.slice(0, DONE_SHOWN) : inLane;
+      return h("section.lane", { "data-status": status, style: { "--tone": TONES[status] }, "aria-label": LABELS[status] },
+        h("header", LABELS[status], h("span.chip.num", String(inLane.length))),
+        visible.map((ticket, n) => card(ticket, n)),
+        !inLane.length && h("p.small.soft", "Nothing here"),
+        inLane.length > visible.length && h("p.small.soft", `Latest ${visible.length} of ${inLane.length}. The list has the rest.`));
+    }))];
+}
+
+/** On a phone one lane shows at a time; light up its tab. */
+function markTab() {
+  const middle = innerWidth / 2;
+  for (const lane of document.querySelectorAll(".lane")) {
+    const box = lane.getBoundingClientRect();
+    document.querySelector(`.tabs [data-lane="${lane.dataset.status}"]`)?.toggleAttribute("data-on", box.left <= middle && box.right >= middle);
+  }
+}
+
+function card(ticket, n) {
+  return h("article.ticket.rise", {
+    "data-id": ticket.id, class: ticket.status, tabindex: 0, role: "button", style: { "--n": Math.min(n, 10) },
+    onpointerdown: (event) => pickUp(event, ticket), onclick: () => openTicket(ticket.id),
+    onkeydown: press(() => openTicket(ticket.id)),
+  },
+    h(".row", h("span.id", `#${ticket.id}`), ticket.project && h("span.chip.code", ticket.project), h("span.grow"), urgency(ticket.priority)),
+    h("h3", ticket.title),
+    ticket.status === "blocked" && h("p.why", icon("stop"), ticket.reason || "No reason given yet"),
+    h(".row", dueChip(ticket) || h("span.small.soft", ticket.status === "done" ? "" : "No due date"), h("span.grow"), face(ticket.owner)));
+}
+
+/** Enter and Space, for things that work as a button but aren't one. */
+const press = (act) => (event) => ["Enter", " "].includes(event.key) && (event.preventDefault(), act());
+
+/** Drag a card with the mouse. On a phone, open the ticket and tap its new status instead. */
+function pickUp(event, ticket) {
+  if (event.pointerType === "touch" || event.button !== 0) return;
+  const original = event.currentTarget, box = original.getBoundingClientRect(), from = { x: event.clientX, y: event.clientY };
+  let flying = null, lane = null;
+  const allowed = (target) => target && target.dataset.status !== "new" && target.dataset.status !== ticket.status;
+  const move = (now) => {
+    if (!now.buttons) return finish(now); // the release was missed, for example behind another window
+    if (!flying) {
+      if (Math.hypot(now.clientX - from.x, now.clientY - from.y) < 6) return;
+      flying = original.cloneNode(true);
+      flying.classList.remove("rise");
+      flying.classList.add("flying");
+      flying.style.width = `${box.width}px`;
+      document.body.append(flying);
+      original.classList.add("held");
+      hideTip();
+      dragging = true;
+      document.querySelector('.lane[data-status="new"]')?.classList.add("no");
+    }
+    flying.style.left = `${box.left + now.clientX - from.x}px`;
+    flying.style.top = `${box.top + now.clientY - from.y}px`;
+    const under = document.elementFromPoint(now.clientX, now.clientY)?.closest(".lane");
+    if (under !== lane) {
+      lane?.classList.remove("over");
+      lane = under;
+      if (allowed(lane)) lane.classList.add("over");
+    }
+  };
+  const escape = (key) => key.key === "Escape" && finish(key);
+  const finish = (now) => {
+    removeEventListener("pointermove", move);
+    for (const end of ["pointerup", "pointercancel", "blur"]) removeEventListener(end, finish);
+    removeEventListener("keydown", escape);
+    if (!flying) return;
+    dragging = false;
+    addEventListener("click", (click) => click.stopPropagation(), { capture: true, once: true }); // the drop is not a click
+    setTimeout(() => dispatchEvent(new Event("click")), 0);
+    const dropped = flying.getBoundingClientRect();
+    flying.remove();
+    original.classList.remove("held");
+    document.querySelectorAll(".lane").forEach((one) => one.classList.remove("over", "no"));
+    if (now.type === "pointerup" && allowed(lane)) changeStatus(ticket, lane.dataset.status, dropped);
+  };
+  addEventListener("pointermove", move);
+  for (const end of ["pointerup", "pointercancel", "blur"]) addEventListener(end, finish); // blur: they switched to another window
+  addEventListener("keydown", escape);
+}
+let dragging = false;
+
+async function changeStatus(ticket, status, from) {
+  if (!ticket.owner && status !== "cancelled") {
+    openForm(ticket);
+    say("Choose who should do it first.");
+    return;
+  }
+  let reason = "";
+  if (status === "blocked") {
+    reason = await askReason(ticket);
+    if (reason === null) return;
+  }
+  const before = { ...ticket };
+  Object.assign(ticket, { status, reason, done: status === "done" ? new Date().toISOString() : null });
+  draw({ from: from && { [ticket.id]: from } });
+  if (status === "done") burst(from || document.querySelector(`.ticket[data-id="${ticket.id}"]`)?.getBoundingClientRect());
+  if (!(await send(`/api/ticket/${ticket.id}/status`, "POST", { status, reason }))) Object.assign(ticket, before), draw();
+  else say(`#${ticket.id} is now ${LABELS[status].toLowerCase()}`);
+}
+
+/** A small shower of solder for a finished ticket. */
+function burst(box) {
+  if (!box || calm.matches) return;
+  for (let i = 0; i < 26; i++) {
+    const angle = Math.random() * 2 * Math.PI, far = 60 + Math.random() * 110, dot = h("i.spark", { style: { left: `${box.left + box.width / 2}px`, top: `${box.top + box.height / 2}px`, "--tone": ["var(--power)", "var(--copper)", "var(--blue)"][i % 3] } });
+    (document.querySelector("dialog[open]") || document.body).append(dot);
+    dot.animate([{ translate: "0 0", scale: 1 }, { translate: `${far * Math.cos(angle)}px ${far * Math.sin(angle)}px`, scale: 1, opacity: 1, offset: 0.6 }, { translate: `${far * 1.1 * Math.cos(angle)}px ${far * Math.sin(angle) + 50}px`, scale: 0, opacity: 0 }],
+      { duration: 700 + Math.random() * 300, easing: "cubic-bezier(.1,.8,.3,1)" }).onfinish = () => dot.remove();
+  }
+}
+
+function askReason(ticket) {
+  return new Promise((resolve) => {
+    const form = $("form");
+    let answer = null;
+    present(form, "What is it waiting on?", h(".inside", h("form", { onsubmit: (event) => { event.preventDefault(); answer = event.target.reason.value.trim(); form.close(); } },
+      h("h1", "What is it waiting on?"), h("p.soft", `#${ticket.id} ${ticket.title}`),
+      h("label", "Reason", h("textarea", { name: "reason", maxlength: 1000, placeholder: "Waiting for the clock board from the vendor" })),
+      h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Keep as it is"), h("button.btn.main", "Mark blocked")))));
+    form.addEventListener("close", () => resolve(answer), { once: true });
+  });
+}
+
+// --- list -------------------------------------------------------------------
+
+const COLUMNS = [
+  ["id", "Ticket", (ticket) => ticket.id], ["title", "Title", (ticket) => ticket.title.toLowerCase()], ["status", "Status", (ticket) => Object.keys(LABELS).indexOf(ticket.status)],
+  ["priority", "Priority", (ticket) => ticket.priority || "P9"], ["owner", "Owner", (ticket) => (ticket.owner ? nameOf(ticket.owner) : "~")],
+  ["project", "Program", (ticket) => ticket.project || "~"], ["due", "Due", (ticket) => ticket.due || "9999"], ["updated", "Last change", (ticket) => ticket.updated],
+];
+
+function list() {
+  const value = COLUMNS.find(([key]) => key === sort.by)[2];
+  const all = shown().sort((a, b) => isOpen(b) - isOpen(a) || (value(a) < value(b) ? -1 : value(a) > value(b) ? 1 : 0) * (sort.down ? -1 : 1));
+  const tickets = whole ? all : all.slice(0, LIST_SHOWN);
+  return [heading("All tickets", h("a.btn", { href: "/export.csv", download: true }, icon("export"), "Export for Excel")), filterBar(),
+    h(".box.sheet.tickets", h("table",
+      h("thead", h("tr", COLUMNS.map(([key, label]) => h("th", { "aria-sort": sort.by === key ? (sort.down ? "descending" : "ascending") : undefined },
+        h("button", { onclick: () => { sort = { by: key, down: sort.by === key && !sort.down }; draw(); } }, label, sort.by === key ? (sort.down ? " ↓" : " ↑") : ""))))),
+      h("tbody", tickets.map((ticket) => h("tr", { "data-id": ticket.id, tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
+        h("td.a-id", h("span.id", `#${ticket.id}`)), h("td.a-title", ticket.title), h("td", statusChip(ticket.status)), h("td", urgency(ticket.priority) || h("span.soft.wide", "Not set")),
+        h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td", ticket.project && h("span.chip.code", ticket.project)),
+        h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
+      all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
+      !tickets.length && h("p.empty", { style: { padding: "20px" } }, "No ticket matches these filters."))];
+}
+
+// --- workload ---------------------------------------------------------------
+
+function busiest() {
+  return data.people.filter((someone) => someone.active).map((someone) => {
+    const mine = data.tickets.filter((ticket) => ticket.owner === someone.id), open = mine.filter(isOpen);
+    return { ...someone, open, late: open.filter(isLate).length, blocked: open.filter((ticket) => ticket.status === "blocked").length,
+      finished: mine.filter((ticket) => ticket.status === "done" && ticket.done.slice(0, 10) >= isoDay(addDays(today(), -30))).length };
+  }).sort((a, b) => b.open.length - a.open.length || b.late - a.late || a.name.localeCompare(b.name));
+}
+
+const legend = () => h(".legend", { style: { "margin-bottom": "10px" } }, ["assigned", "in_progress", "blocked"].map((status) => h("span", { style: { "--tone": TONES[status] } }, LABELS[status])));
+
+function loadBar(someone, most) {
+  return h(".load", { style: { width: `${(100 * someone.open.length) / most}%` } }, ["assigned", "in_progress", "blocked"].map((status) => {
+    const count = someone.open.filter((ticket) => ticket.status === status).length;
+    return count > 0 && h("i", { style: { flex: count, "--tone": TONES[status] } });
+  }));
+}
+
+function workloadRows(team) {
+  const most = Math.max(...busiest().map((someone) => someone.open.length), 1);
+  return team.map((someone) => h("button.person", { "data-id": `person-${someone.id}`, onclick: () => go("board", { owner: someone.id }), "data-tip": loadText(someone) },
+    h("span.row", face(someone.id), h("span.cut", someone.name)), loadBar(someone, most), busyChip(someone)));
+}
+
+/** How full someone's plate is, as a number with a word in the tooltip and a colour. */
+function busyChip(someone) {
+  const count = someone.open.length, [tone, word] = count >= data.overloaded ? ["late", "Overloaded"] : count >= data.busy ? ["blocked", "Busy"] : ["done", count ? "Has room" : "Free"];
+  return h("span.chip.num", { class: tone, "data-tip": `${word}: ${count} open` }, String(count));
+}
+
+function loadText(someone) {
+  const count = (status) => someone.open.filter((ticket) => ticket.status === status).length;
+  return `${someone.name}\nTo do: ${count("assigned")}\nIn progress: ${count("in_progress")}\nBlocked: ${count("blocked")}\nOverdue: ${someone.late}`;
+}
+
+function people() {
+  const { q = "", team = "", free } = place();
+  const everyone = busiest(), most = Math.max(...everyone.map((someone) => someone.open.length), 1), teams = [...new Set(everyone.map((someone) => someone.team).filter(Boolean))].sort();
+  const some = everyone.filter((someone) => someone.name.toLowerCase().includes(q.toLowerCase()) && (!team || someone.team === team) && (!free || !someone.open.length));
+  return [heading("Workload"),
+    h(".filters", h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Find a person", "aria-label": "Find a person", value: q, oninput: (event) => setFilter({ q: event.target.value }, true) })),
+      teams.length > 0 && h("select", { name: "team", "aria-label": "Team", class: team ? "on" : "", onchange: (event) => setFilter({ team: event.target.value }) }, h("option", { value: "" }, "All teams"), teams.map((name) => h("option", { selected: name === team }, name))),
+      h("button.btn", { "aria-pressed": String(!!free), class: free ? "main" : "", onclick: () => setFilter({ free: free ? "" : "1" }) }, "Free now")),
+    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Open work", "Open", "Overdue", "Blocked", "Finished in 30 days"].map((label, i) => h("th", { style: { padding: "12px 10px", width: i === 1 ? "38%" : "" } }, label)))),
+      h("tbody", some.map((someone) => h("tr", { "data-id": `person-${someone.id}`, tabindex: 0, onclick: () => go("board", { owner: someone.id }), onkeydown: press(() => go("board", { owner: someone.id })) },
+        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", [someone.team, someone.admin && "Admin", !someone.joined && "Not on the bot yet"].filter(Boolean).join(", "))))),
+        h("td.a-bar", { "data-tip": loadText(someone) }, someone.open.length ? loadBar(someone, most) : h("span.soft", "Free")),
+        h("td.a-count", h("span.row", busyChip(someone), h("span.small.soft", someone.open.length >= data.overloaded ? "Overloaded" : someone.open.length >= data.busy ? "Busy" : ""))),
+        h("td", someone.late ? h("span.chip.late", icon("clock"), String(someone.late)) : h("span.soft.wide", "0")),
+        h("td", someone.blocked ? h("span.chip.blocked", icon("stop"), String(someone.blocked)) : h("span.soft.wide", "0")), h("td.num.wide", String(someone.finished))))))),
+    h(".row", { style: { "margin-top": "14px" } }, legend())];
+}
+
+// --- calendar ---------------------------------------------------------------
+
+function calendar() {
+  month ??= new Date(today().getFullYear(), today().getMonth(), 1);
+  const start = monday(month), days = Array.from({ length: 42 }, (_, i) => addDays(start, i)), tickets = shown().filter((ticket) => ticket.due && ticket.status !== "cancelled");
+  const weeks = days.slice(0, addDays(start, 35).getMonth() === month.getMonth() ? 42 : 35);
+  const turn = (by) => () => { month = by ? new Date(month.getFullYear(), month.getMonth() + by, 1) : null; draw({ enter: true }); };
+  return [heading(month.toLocaleDateString("en-IN", { month: "long", year: "numeric" }),
+    h("button.btn.icon", { onclick: turn(-1), "aria-label": "Previous month" }, icon("left")), h("button.btn", { onclick: turn(0) }, "Today"), h("button.btn.icon", { onclick: turn(1), "aria-label": "Next month" }, icon("right"))),
+    filterBar(),
+    h(".month.rise", ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((name) => h("b", name)),
+      weeks.map((date) => {
+        const iso = isoDay(date), due = tickets.filter((ticket) => ticket.due === iso).sort(byUrgency);
+        return h(".day", { class: `${date.getMonth() !== month.getMonth() ? "out" : ""} ${iso === data.today ? "today" : ""} ${due.length || iso === data.today ? "" : "free"}` },
+          h("span", h("span.day-name", `${date.toLocaleDateString("en-IN", { weekday: "short" })} `), String(date.getDate())),
+          due.map((ticket, i) => h("button.due.cut", { hidden: due.length > 5 && i > 3, style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status] }, "data-tip": `#${ticket.id} ${ticket.title}\n${ticket.owner ? nameOf(ticket.owner) : "Nobody yet"}, ${isLate(ticket) ? "overdue" : LABELS[ticket.status].toLowerCase()}`, onclick: () => openTicket(ticket.id) }, ticket.title)),
+          due.length > 5 && h("button.more", { onclick: (event) => { event.target.parentNode.querySelectorAll(".due").forEach((ticket) => (ticket.hidden = false)); event.target.remove(); } }, `${due.length - 4} more`));
+      }))];
+}
+
+// --- team -------------------------------------------------------------------
+
+let crew = null; // the last answer from /api/team
+const typed = {}; // by stranger: what an admin has filled in but not sent, so an update doesn't wipe it
+
+async function loadTeam() {
+  const answer = await get("/api/team");
+  if (!answer) return; // the next update asks again
+  crew = answer;
+  if (place().view === "team") update();
+}
+
+function team() {
+  if (!crew) return loadTeam(), [heading("Team"), h("p.empty", "Loading the team…")];
+  const free = crew.people.filter((someone) => !someone.joined);
+  return [heading("Team", h("button.btn", { onclick: () => openPerson() }, icon("plus"), "Add person")),
+    crew.asking.length > 0 && h("section.box.rise", { style: { "margin-bottom": "16px" } }, h("header", h("h2", "Asking to join"), h("span.small.soft", "Only approve people you recognise")),
+      crew.asking.map((stranger) => {
+        const now = (typed[stranger.id] ??= { who: "", name: stranger.name, role: "" }), known = !!now.who;
+        return h("form.asking", {
+          oninput: (event) => { now[event.target.name] = event.target.value; const { name, role } = event.currentTarget.elements; name.hidden = role.hidden = !!now.who; },
+          onsubmit: async (event) => {
+            event.preventDefault();
+            const form = event.target;
+            if (!(await send(`/api/asking/${stranger.id}`, "POST", { person: Number(now.who) || null, name: now.name, role: now.role }))) return;
+            if (form.contains(document.activeElement)) document.activeElement.blur(); // or the form would stay as if nothing happened
+            say(`${stranger.name} can use the bot now`);
+          } },
+          h(".grow", h("b", stranger.name), h(".small.soft", stranger.username && `@${stranger.username}, `, "asked ", since(stranger.at))),
+          h("select", { name: "who", "aria-label": "Who is this" }, h("option", { value: "" }, "New person"), free.map((someone) => h("option", { value: someone.id, selected: String(someone.id) === now.who }, `This is ${someone.name}`))),
+          h("input", { name: "name", autocomplete: "off", "aria-label": "Name on tickets", value: now.name, maxlength: 80, hidden: known }), roleSelect(now.role, undefined, "Role", known),
+          h("button.btn.main", "Approve"), h("button.btn.danger", { type: "button", onclick: () => send(`/api/asking/${stranger.id}`, "DELETE", {}) }, "Decline"));
+      })),
+    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Role", "Also called", "Telegram", ""].map((label) => h("th", { style: { padding: "12px 10px" } }, label)))),
+      h("tbody.plain", crew.people.map((someone) => h("tr",
+        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", someone.team)))),
+        h("td", roleSelect(someone.role, async (event) => { if (await savePerson({ ...someone, role: event.target.value })) say(`${someone.name} is now an ${event.target.value ? "admin" : "employee"}`); else event.target.value = someone.role; event.target.blur(); }, `Role of ${someone.name}`)),
+        h("td.wide", someone.also_called || h("span.soft", "None")),
+        h("td", someone.joined ? h("span.chip.done", icon("check"), "Connected") : someone.link ? h("button.btn", { onclick: () => copy(someone.link, someone.name) }, "Copy join link") : h("span.soft", "Bot not connected")),
+        h("td", h("button.btn", { onclick: () => openPerson(someone) }, icon("edit"), "Edit"))))))),
+    h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "Admins raise tickets by voice and see everyone's work. Employees see only their own tickets. A join link works once, for the person it was made for. Under “Also called”, list nicknames and the ways a name gets misheard.")];
+}
+
+const roleSelect = (role, onchange, label = "Role", hidden = false) => h("select", { name: "role", "aria-label": label, onchange, hidden }, h("option", { value: "" }, "Employee"), h("option", { value: "admin", selected: role === "admin" }, "Admin"));
+
+const savePerson = ({ id, name, role, team, also_called }) => send(id ? `/api/person/${id}` : "/api/person", id ? "PUT" : "POST", { name, role, team, also_called });
+
+function openPerson(someone) {
+  const form = $("form"), field = (label, control) => h("label", label, control);
+  const cut = (action, question, done) => async () => {
+    if (!confirm(question) || !(await send(`/api/person/${someone.id}/${action}`, "POST", {}))) return;
+    form.close(), say(done);
+  };
+  present(form, someone ? someone.name : "Add person", h(".inside", h("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    const { name, role, team, also_called } = event.target;
+    if (await savePerson({ id: someone?.id, name: name.value, role: role.value, team: team.value, also_called: also_called.value })) form.close(), say(`Saved ${name.value}`);
+  } },
+    h("h1", someone ? someone.name : "Add person"),
+    field("Full name", h("input", { name: "name", autocomplete: "off", required: true, minlength: 2, maxlength: 80, value: someone?.name || "" })),
+    field("Also called", h("input", { name: "also_called", maxlength: 300, value: someone?.also_called || "", placeholder: "GM, Ganesh" })),
+    h(".pair", field("Team", h("input", { name: "team", maxlength: 60, value: someone?.team || "", placeholder: "RTL design" })), field("Role", roleSelect(someone?.role || ""))),
+    h(".end", someone?.joined && h("button.btn", { type: "button", onclick: cut("relink", `Disconnect ${someone.name}'s phone and dashboard? They'll need a new join link.`, "Disconnected. Send them the new link.") }, "Disconnect phone"),
+      someone && h("button.btn.danger", { type: "button", onclick: cut("remove", `Remove ${someone.name} from the team? Their finished tickets stay.`, `${someone.name} removed`) }, "Remove"),
+      h("span.grow"), h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", "Save")))));
+}
+
+async function copy(text, name) {
+  // the clipboard API needs https, which an office address doesn't have
+  const box = h("textarea", { style: { position: "fixed", opacity: 0 } });
+  box.value = text;
+  document.body.append(box);
+  box.select();
+  const done = document.execCommand("copy");
+  box.remove();
+  done ? say(`Copied the link for ${name}`) : prompt("Copy this link:", text);
+}
+
+// --- one ticket -------------------------------------------------------------
+
+let wanted = null; // the ticket they asked for last, or null once they close it
+const refreshPanel = () => $("panel").open && openTicket(Number($("panel").dataset.id));
+
+async function openTicket(id) {
+  wanted = id;
+  const ticket = await get(`/api/ticket/${id}`), panel = $("panel");
+  if (wanted !== id) return; // they closed it or opened another one meanwhile
+  if (!ticket) return void (panel.open && panel.dataset.id === String(id) && !offline && panel.close()); // it went to someone else
+  const same = panel.dataset.id === String(id), reading = same && panel.open, scrolled = panel.scrollTop, fresh = JSON.stringify(ticket);
+  if (reading && panel.dataset.shown === fresh) return; // nothing new, so don't disturb someone who is reading
+  const talk = ticket.history.filter((line) => ["comment", "file"].includes(line.kind)), talked = reading ? panel.querySelectorAll(".message").length : talk.length;
+  panel.dataset.shown = fresh;
+  panel.dataset.id = id;
+  const steps = ["assigned", "in_progress", "blocked", "done"];
+  const local = data.tickets.find((one) => one.id === id) || ticket;
+  const inside = h(".inside",
+    h(".row", h("span.id", `#${ticket.id}`), ticket.project && h("span.chip.code", ticket.project), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
+      ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"), h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
+    h("h1", ticket.title),
+    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), style: { "--tone": status === "blocked" ? "var(--copper)" : status === "assigned" ? "var(--blue)" : "var(--power)" },
+      onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status]))),
+    ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
+    ticket.undelivered && h("p.note", ticket.undelivered === "blocked" ? `Telegram refused this message, most likely because ${nameOf(ticket.owner)} has blocked the bot. Please tell them yourself.`
+      : person(ticket.owner)?.joined ? "Telegram hasn't delivered this yet. The bot keeps trying." : `${nameOf(ticket.owner)} hasn't joined the bot, so they haven't seen this. ${data.me.admin ? "Their join link is on the Team page." : ""}`),
+    h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : "Nobody yet"), h("dt", "Priority"), h("dd", urgency(ticket.priority) || h("span.soft", "Not set")),
+      h("dt", "Due"), h("dd", dueChip(ticket) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)))),
+    h("section", h("h2", "Details"), h("p.text", { style: { "margin-top": "6px" } }, ticket.details || "None")),
+    h("details.table", h("summary", "What was said"), h("p.said", ticket.said)),
+    h("details.table", h("summary", `History (${ticket.history.length})`), h("ul.past", ticket.history.filter((line) => !["comment", "file"].includes(line.kind)).map((line) =>
+      h("li", face(line.who), h("div", h("b", nameOf(line.who)), " ", line.text, " ", h("span.small.soft", since(line.at))))))),
+    ticket.may_edit && !["cancelled", "done"].includes(ticket.status) && h(".end", h("button.btn.danger", { onclick: async () => {
+      if (!confirm(`Cancel ticket #${id}? ${ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`)) return;
+      if (await send(`/api/ticket/${id}/status`, "POST", { status: "cancelled" })) say(`#${id} cancelled`), panel.close();
+    } }, "Cancel ticket")),
+    discussion(ticket));
+  const label = `Ticket #${id}: ${ticket.title}`;
+  if (!same) present(panel, label, inside, composer(ticket));
+  else { // the message box stays as it is, so nobody loses their place while typing
+    const old = panel.querySelector(".inside"), unfolded = [...old.querySelectorAll("details")].map((part) => part.open);
+    if (reading) inside.querySelectorAll("details").forEach((part, i) => (part.open = unfolded[i]));
+    old.replaceWith(inside);
+    present(panel, label);
+  }
+  if (reading) panel.scrollTop = talked < talk.length ? panel.scrollHeight : scrolled;
+  else panel.focus(), (panel.scrollTop = 0);
+}
+
+/** The thread, as a chat: mine on the right, everyone else on the left. Replies sent in Telegram land here too. */
+function discussion(ticket) {
+  const talk = ticket.history.filter((line) => ["comment", "file"].includes(line.kind));
+  return h("section.talk", { "aria-label": "Discussion" }, h("h2", "Discussion"),
+    !talk.length && h("p.soft.small", "No messages yet. Ask a question or add a file. The other person gets it on Telegram and can reply from there."),
+    talk.map((line) => h(".message", { class: line.who === data.me.id ? "mine" : "" }, line.who !== data.me.id && face(line.who),
+      h("div", h(".small.soft", line.who === data.me.id ? "You" : nameOf(line.who), ", ", since(line.at)), line.file ? attachment(line) : h(".said", line.text)))));
+}
+
+function composer(ticket) {
+  const submit = async (event) => {
+    event.preventDefault();
+    const box = event.target.words, text = box.value.trim();
+    if (!text || box.readOnly) return; // a second tap while the first is still going would send it twice
+    box.readOnly = true;
+    if (await send(`/api/ticket/${ticket.id}/comment`, "POST", { text })) box.value = "";
+    box.readOnly = false;
+    refreshPanel();
+  };
+  return h("form.composer", { onsubmit: submit },
+    h("label.btn.icon", { "data-tip": "Attach files" }, h("input", { name: "files", type: "file", multiple: true, "aria-label": "Attach files", onchange: (event) => upload(ticket.id, event.target) }), icon("clip")),
+    h("textarea", { name: "words", rows: 1, maxlength: 4000, "aria-label": "Message", placeholder: "Write a message",
+      onkeydown: (event) => event.key === "Enter" && !event.shiftKey && matchMedia("(pointer: fine)").matches && (event.preventDefault(), event.target.form.requestSubmit()) }),
+    h("button.btn.main.icon", { "aria-label": "Send message" }, icon("send")));
+}
+
+function attachment(line) {
+  const address = `/api/file/${line.file}`, picture = /\.(png|jpe?g|gif|webp)$/i.test(line.text);
+  return h("a.file", { href: address, target: "_blank", download: picture ? undefined : line.text }, picture ? h("img", { src: address, alt: line.text, loading: "lazy" }) : icon("export"), h("span.cut", line.text));
+}
+
+async function upload(id, input) {
+  for (const file of input.files) {
+    if (file.size > 25e6) say(`${file.name} is over 25 MB`, true);
+    else if (await request(`/api/ticket/${id}/file?name=${encodeURIComponent(file.name)}`, { method: "POST", headers: { "x-board": "1" }, body: file })) say(`Added ${file.name}`);
+  }
+  input.value = ""; // so the same file can be chosen again
+  refreshPanel();
+}
+
+function openForm(ticket) {
+  const form = $("form"), team = data.people.filter((someone) => someone.active);
+  const field = (label, control) => h("label", label, control);
+  const read = () => {
+    const { title, details, owner, project, priority, due } = form.querySelector("form").elements;
+    return { title: title.value, details: details.value, owner: Number(owner.value) || null, project: project.value, priority: priority.value || null, due: due.value || null };
+  };
+  /** Save only what this person changed; the rest may have been changed by someone else while the form was open. */
+  const saveChanges = async (fields) => {
+    const latest = await get(`/api/ticket/${ticket.id}`);
+    if (!latest) return null;
+    for (const key in fields) if (fields[key] === first[key]) fields[key] = latest[key];
+    if (!person(fields.owner)?.active) fields.owner = null; // someone who left stays the owner of what they finished
+    return send(`/api/ticket/${ticket.id}`, "PUT", fields);
+  };
+  present(form, ticket ? `Edit ticket #${ticket.id}` : "New ticket", h(".inside", h("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    const save = event.submitter;
+    save.disabled = true;
+    const saved = await (ticket ? saveChanges(read()) : send("/api/ticket", "POST", read()));
+    save.disabled = false;
+    if (!saved) return;
+    form.close();
+    say(ticket ? `Saved #${ticket.id}` : `Raised #${saved.id}`);
+  } },
+    h("h1", ticket ? `Edit #${ticket.id}` : "New ticket"),
+    field("Title", h("input", { name: "title", required: true, maxlength: 200, value: ticket?.title || "", placeholder: "Close timing on the channelizer" })),
+    field("Details", h("textarea", { name: "details", maxlength: 8000, rows: 6 }, ticket?.details || "")),
+    h(".pair",
+      field("Owner", h("select", { name: "owner", required: team.some((someone) => someone.id === ticket?.owner) }, h("option", { value: "" }, "Nobody yet"), team.map((someone) => {
+        const open = data.tickets.filter((one) => one.owner === someone.id && isOpen(one)).length;
+        return h("option", { value: someone.id, selected: ticket?.owner === someone.id }, `${someone.name}${data.me.admin ? ` (${open} open)` : ""}`);
+      }))),
+      field("Priority", h("select", { name: "priority" }, h("option", { value: "" }, "Not set"), Object.entries(PRIORITY).map(([code, text]) => h("option", { value: code, selected: ticket?.priority === code }, `${code} ${text}`))))),
+    h(".pair",
+      field("Due", h("input", { name: "due", type: "date", value: ticket?.due || "" })),
+      field("Program", h("input", { name: "project", maxlength: 40, list: "codes", value: ticket?.project || "" }))),
+    h("datalist", { id: "codes" }, data.projects.map((code) => h("option", { value: code }))),
+    h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", ticket ? "Save changes" : "Raise ticket")))));
+  const first = read();
+  form.querySelector(ticket && !ticket.owner ? "[name=owner]" : "[name=title]").focus();
+}
+
+// --- frame, live updates and movement ---------------------------------------
+
+const VIEWS = {
+  overview: ["Overview", overview, "Home"], board: ["Board", board, "Board"], list: ["All tickets", list, "Tickets"],
+  people: ["Workload", people, "Load"], calendar: ["Calendar", calendar, "Dates"], team: ["Team", team, "Team"],
+};
+
+const ADMIN_VIEWS = ["people", "team"];
+
+function sideBar(view) {
+  const open = data.tickets.filter(isOpen).length;
+  const traces = [30, 62, 94, 150, 182].map((x, i) => ["path", { d: `M${x} 400V${200 + i * 26}l${i % 2 ? -26 : 26} -30V${40 + i * 22}` }]);
+  const pads = [30, 62, 94, 150, 182].map((x, i) => ["circle", { cx: x + (i % 2 ? -26 : 26), cy: 36 + i * 22, r: 5 }]);
+  $("side").replaceChildren(...[
+    drawing("0 0 224 400", "traces", [...traces, ...pads]),
+    h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),
+    h("nav", { "aria-label": "Pages" }, Object.entries(VIEWS).filter(([key]) => data.me.admin || !ADMIN_VIEWS.includes(key)).map(([key, [label, , short]]) =>
+      h("button.nav", { "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": label + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", label), h("span.short", short), key === "board" && h("span.count.num", String(open)), key === "team" && data.asking > 0 && h("span.chip.blocked.count.num", { "data-tip": "Waiting for approval" }, String(data.asking))))),
+    h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", data.me.admin ? "Admin" : "Employee")),
+      h("button", { onclick: () => { const dark = document.documentElement.dataset.theme !== "dark"; setTheme(dark ? "dark" : "light"); localStorage.theme = dark ? "dark" : "light"; }, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
+      h("button", { onclick: async () => (await send("/logout", "POST", {})) && location.reload(), "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))),
+    data.me.admin && h("button.float", { onclick: () => openForm() }, icon("plus"), "New ticket")].filter(Boolean));
+}
+
+const setTheme = (name) => (document.documentElement.dataset.theme = name);
+setTheme(localStorage.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+
+/** What a person is on, so the redrawn page can put them back there. */
+function focusKey() {
+  const on = document.activeElement;
+  if (!on || on.closest("dialog")) return null;
+  return on.dataset.id ? `[data-id="${on.dataset.id}"]` : on.id ? `#${on.id}` : on.name ? `[name="${on.name}"]` : null;
+}
+
+let stale = false; // an update is waiting until they finish with a menu or a field
+const busy = () => $("main").contains(document.activeElement) && document.activeElement.matches("form select, form input, td select");
+
+/** Redraw because of news, not because of something this person did. */
+function update() {
+  stale = busy();
+  if (!stale) draw({ news: true });
+}
+// a moment later, because the press that takes them out of the field may be on a button that a redraw would replace
+$("main").addEventListener("focusout", () => setTimeout(() => stale && update(), 400));
+
+/** Redraw. `enter` plays the opening movement; `from` says where a dropped card is flying in from. */
+function draw({ enter = false, from = null, news = false } = {}) {
+  const { view } = place(), main = $("main");
+  const was = {};
+  main.querySelectorAll(".ticket[data-id]").forEach((one) => (was[one.dataset.id] = one.getBoundingClientRect()));
+  const scroll = main.querySelector(".board")?.scrollLeft, focused = focusKey(), fresh = VIEWS[view][1]().flat().filter(Boolean);
+  const at = fresh.findIndex((part) => part.matches(".filters")), inBar = !enter && at >= 0 && (focused === "#search" || (news && !!document.activeElement.closest(".filters")));
+  sideBar(view);
+  main.classList.toggle("enter", enter);
+  if (inBar) { // keep the box they are typing in or the menu they have open: replacing it would close it
+    const bar = main.querySelector(".filters");
+    [...main.children].forEach((part) => part !== bar && part.remove());
+    bar.before(...fresh.slice(0, at)), bar.after(...fresh.slice(at + 1));
+    stale = true; // the bar itself catches up when they leave the box
+  } else main.replaceChildren(...fresh);
+  document.title = `${VIEWS[view][0]} · ${COMPANY}`;
+  if (scroll) main.querySelector(".board").scrollLeft = scroll;
+  if (focused && !inBar) document.querySelector(focused)?.focus({ preventScroll: true });
+  hideTip();
+  if (view === "board") markTab();
+  if (enter) return countUp(main);
+  main.querySelectorAll(".ticket[data-id]").forEach((one) => glide(one, from?.[one.dataset.id] || was[one.dataset.id]));
+}
+
+/** Slide a card from where it was to where it is now. */
+function glide(card, old) {
+  if (calm.matches) return;
+  if (!old) return card.animate([{ opacity: 0, scale: 0.92 }, { opacity: 1, scale: 1 }], { duration: 320, easing: "cubic-bezier(.2,.8,.2,1)" });
+  const now = card.getBoundingClientRect(), x = old.left - now.left, y = old.top - now.top;
+  if (Math.abs(x) + Math.abs(y) > 1) card.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], { duration: 420, easing: "cubic-bezier(.2,.8,.2,1)" });
+}
+
+function countUp(root) {
+  if (calm.matches) return;
+  root.querySelectorAll("[data-count]").forEach((element) => {
+    const goal = Number(element.dataset.count), whole = Number.isInteger(goal), start = performance.now();
+    const step = (now) => {
+      const part = Math.min((now - start) / 700, 1), value = goal * (1 - (1 - part) ** 3);
+      element.textContent = part === 1 ? String(goal) : whole ? String(Math.round(value)) : value.toFixed(1);
+      if (part < 1 && element.isConnected) requestAnimationFrame(step);
+    };
+    if (goal) requestAnimationFrame(step);
+  });
+}
+
+let lastView = null;
+addEventListener("hashchange", () => {
+  if (!data) return;
+  const { view } = place(), opened = view !== lastView;
+  lastView = view;
+  if (opened) whole = false;
+  // a quick second click skips the first animation; that is fine and not an error
+  if (opened && document.startViewTransition && !calm.matches) document.startViewTransition(() => draw({ enter: true })).ready.catch(() => {});
+  else draw({ enter: opened });
+  if (opened) scrollTo(0, 0);
+  if (view === "calendar" && opened && innerWidth <= 860) setTimeout(() => document.querySelector(".day.today")?.scrollIntoView(), 60); // today first on a phone
+});
+
+let offline = null; // the message on show while the server can't be reached
+
+/** One request. Returns the answer, or null after telling the person what went wrong. */
+async function request(path, options) {
+  try {
+    const answer = await fetch(path, options);
+    if (answer.status === 401) return location.reload(), null;
+    // 507: the disk is full, and the answer says so. A tunnel or proxy in trouble may answer the board question with anything
+    if ((answer.status >= 500 && answer.status !== 507) || (!answer.ok && path.startsWith("/api/board"))) throw answer;
+    const body = answer.status === 204 ? {} : answer.ok ? await answer.json() : await answer.json().catch(() => ({}));
+    if (offline) offline.remove(), (offline = null), say("Back in touch with the server");
+    if (answer.ok) return body;
+    say(typeof body.detail === "string" ? body.detail : "That couldn't be saved. Check the fields and try again.", true);
+  } catch (problem) {
+    if (problem === "awake") return {};
+    offline ??= say("Can't reach the server. This page shows the last known state. I'll keep trying.", true, true);
+  }
+  return null;
+}
+
+const get = (path) => request(path, { signal: AbortSignal.timeout(10000) }); // one stuck request must not stop the page updating
+const send = (path, method, body) => request(path, { method, headers: { "content-type": "application/json", "x-board": "1" }, body: JSON.stringify(body) });
+
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+let question = null; // the request that is waiting for news
+
+/** Keeps one request open that the server answers when something changes. A hidden tab asks nothing. */
+async function follow() {
+  for (;;) {
+    if (document.hidden) await new Promise((seen) => document.addEventListener("visibilitychange", seen, { once: true }));
+    question = new AbortController();
+    const limit = setTimeout(() => question.abort(), 40000);
+    const latest = await request(`/api/board?version=${encodeURIComponent(data?.version || "")}`, { signal: question.signal });
+    clearTimeout(limit);
+    while (dragging) await pause(200);
+    if (latest?.version) show(latest);
+    else if (!latest) await pause(3000);
+  }
+}
+
+function show(latest) {
+  const first = !data;
+  data = latest;
+  if (place().view === "team") loadTeam();
+  else crew = null;
+  if (first) (lastView = place().view), draw({ enter: true });
+  else update();
+  const asked = Number(new URLSearchParams(location.search).get("ticket")); // a link the bot made for one ticket
+  if (first && asked) history.replaceState(null, "", `/${location.hash}`), openTicket(asked);
+  if (!first && !$("form").open) refreshPanel();
+}
+
+// These two live on while the page around them is replaced, so they are looked up once.
+const tip = $("tip"), toasts = $("toasts");
+
+/** An open dialog covers everything outside it, so messages move into it. */
+function lift() {
+  const home = [...document.querySelectorAll("dialog[open]")].pop() || document.body;
+  if (toasts.parentNode !== home) home.append(toasts);
+}
+
+/** Fill a dialog, or keep what is in it, and show it. */
+function present(dialog, label, ...content) {
+  dialog.setAttribute("aria-label", label);
+  if (content.length) dialog.replaceChildren(...content);
+  if (!dialog.open) dialog.showModal();
+  lift();
+}
+
+function say(text, bad = false, stay = false) {
+  const toast = h(".toast", { class: bad ? "bad" : "" }, text);
+  lift();
+  toasts.append(toast);
+  if (!stay) setTimeout(() => toast.remove(), bad ? 6000 : 3000);
+  return toast;
+}
+
+// tooltips, for the mouse and for the keyboard
+const hideTip = () => (tip.hidden = true);
+function showTip(event) {
+  const target = event.target.closest?.("[data-tip]");
+  if (!target || dragging) return hideTip();
+  tip.textContent = target.dataset.tip;
+  (target.closest("dialog") || document.body).append(tip); // an open dialog covers everything outside it
+  tip.hidden = false;
+  const box = target.getBoundingClientRect(), size = tip.getBoundingClientRect();
+  tip.style.left = `${Math.max(8, Math.min(innerWidth - size.width - 8, box.left + box.width / 2 - size.width / 2))}px`;
+  tip.style.top = `${box.top > size.height + 12 ? box.top - size.height - 8 : box.bottom + 8}px`;
+}
+addEventListener("pointerover", showTip);
+addEventListener("focusin", showTip);
+addEventListener("scroll", hideTip, true);
+for (const dialog of [$("panel"), $("form")]) {
+  // a click beside it closes a ticket, but never a form that may hold something typed
+  dialog.addEventListener("click", (event) => event.target === dialog && !dialog.querySelector("form:not(.composer)") && dialog.close());
+  dialog.addEventListener("close", () => (hideTip(), lift()));
+}
+$("panel").addEventListener("close", () => (wanted = null));
+$("form").addEventListener("close", refreshPanel); // it wasn't updated while the form was over it
+addEventListener("keydown", (event) => {
+  if (event.target.matches("input,textarea,select") || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) return;
+  if (event.key === "/") event.preventDefault(), $("search")?.focus();
+  if (event.key === "c" && data?.me.admin) event.preventDefault(), openForm();
+});
+
+// a phone that wakes up holds a dead connection, so ask again at once
+document.addEventListener("visibilitychange", () => !document.hidden && question?.abort("awake"));
+addEventListener("online", () => question?.abort("awake"));
+setInterval(() => document.querySelectorAll("time").forEach((one) => (one.textContent = ago(one.dataset.at))), 60000); // asks the server nothing
+follow();

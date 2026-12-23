@@ -1,0 +1,17 @@
+# secrets
+.env
+.secret
+
+# people, tickets and attachments
+people.csv
+tickets.db*
+backups/
+files/
+vocab.private.txt
+bot.log
+
+# tools
+.venv/
+.vscode/
+__pycache__/
+.pytest_cache/

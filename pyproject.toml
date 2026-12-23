@@ -1,0 +1,28 @@
+[project]
+name = "tel-a-ticket"
+version = "0.1.0"
+description = "Telegram voice note to written ticket, on a local PC"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "python-telegram-bot>=21",
+    "faster-whisper>=1.1",
+    "av<19",  # faster-whisper 1.2.1 cannot decode audio with av 19
+    "nvidia-cublas-cu12; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform == 'win32'",
+    "httpx",
+    "pydantic>=2",
+    "python-dotenv",
+    "tzdata",
+    "fastapi",
+    "uvicorn",
+    "jinja2",
+    "itsdangerous",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+# newest nvidia-cublas-cu12 has no Windows wheel; only accept versions that do
+environments = ["sys_platform == 'win32'"]
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]

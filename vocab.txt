@@ -1,0 +1,195 @@
+# Words the bot must spell correctly. People come from people.csv, not from here.
+# One per line:   Correct term
+#            or   Correct term = ways it gets misheard, separated by commas
+# Lines starting with ! are the hardest words: the speech model is told to listen for them.
+# Lines starting with @ are our own boards and programs: only these, or codes like A12, fill a ticket's Program.
+# Spacing and hyphens are handled already: "System Verilog", "DDR-4" and "U V M" need no entry of their own.
+# Terms in capitals never change an ordinary word: "CAN" leaves "can" alone.
+# Changes work from the next voice note. No restart needed.
+# Boards, customers and anything confidential go in vocab.private.txt, written the same way. Git ignores that file.
+
+# --- FPGA parts and tools ---
+FPGA
+CPLD
+SoC
+MPSoC
+!RFSoC
+!Zynq = Zinc, Zync, Zink
+!UltraScale+ = Ultrascale plus, Ultra Scale plus
+!UltraScale
+Versal
+!Kintex = Kintech
+Virtex
+Artix = Artics
+Xilinx = Zylinx, Xylinx, Zilinx
+Altera
+Stratix
+Agilex
+PolarFire
+SmartFusion
+!Vivado = Vivdo, Vivido, Vivaldo, Vivato
+Vitis
+!Quartus = Quartas, Quarters Prime
+!Libero = Libro
+ModelSim
+QuestaSim
+PetaLinux = PATA Linux, Beta Linux
+!MicroBlaze
+SignalTap
+!ILA
+VIO
+bitstream = bit stream
+
+# --- RTL design and verification ---
+!RTL
+Verilog = Very log, Vera log, Veri log
+!SystemVerilog = system very log
+!VHDL
+HLS
+!UVM
+SVA
+testbench = test bench
+DUT
+!CDC
+RDC
+FSM
+!FIFO = fie foe, fife oh
+!BRAM = block RAM
+!URAM = ultra RAM
+LUT
+PLL
+!MMCM
+WNS
+TNS
+STA
+XDC
+SDC
+!PrimeTime
+synchronizer = synchroniser
+metastability = meta stability
+netlist = net list
+floorplan = floor plan
+
+# --- VLSI and ASIC ---
+!VLSI
+ASIC
+GDSII = GDS2, GDS 2, GDS two
+!tape-out = tapeout
+!DRC
+!LVS
+ERC
+!DFT
+!ATPG
+BIST
+scan chain
+EDA
+Cadence
+!Virtuoso
+Innovus
+Genus
+Synopsys
+!Calibre = Caliber, Calibur
+HSPICE = H SPICE
+PDK
+IR drop
+PVT
+CTS
+SPEF
+FinFET
+CMOS = C MOS
+
+# --- Interfaces ---
+!AXI = ax-e
+AXI-Stream = axis stream
+AXI4-Lite = AXI 4 Lite, AXI for Lite
+AHB
+APB
+!SPI
+!I2C = I squared C, I square C, I-squared-C
+!UART = URT, U-ART
+RS-422
+RS-485
+PCIe = PCI Express, PCI-E, PCI E
+!SerDes = Sir Des, Sir Dez, Surdas, Surdes
+GTX
+GTH
+GTY
+!JESD204B = JES204B, JES 204B, JACE204B, JESD two zero four B
+JESD204C = JES204C, JES 204C, JESD two zero four C
+!LVDS
+QSPI
+DMA
+DDR3 = DDR three
+DDR4 = DDR four
+GPIO
+SRIO
+ARINC 429
+MIL-STD-1553 = mil standard 1553, mill standard 1553, military standard 1553
+VPX = WPX
+!JTAG = J-tag, Jay tag, gel tag
+
+# --- RF and signal processing ---
+ADC
+DAC
+DDC
+DUC
+FFT
+FIR
+IIR
+CIC
+!NCO
+DDS
+LNA
+SNR
+!SFDR
+ENOB
+EVM
+dBm
+MHz
+GHz
+kHz
+AoA
+!channelizer = channeliser, channel riser
+polyphase = Polyface, poly face
+CORDIC
+beamforming = beam forming
+I/Q = I and Q
+VSWR
+SDR
+
+# --- Qualification tests and standards ---
+LRU
+!ATP
+QTP
+FAT
+SAT
+ESS
+EMI
+EMC
+MIL-STD-461 = mil standard 461, mill standard 461, military standard 461
+MIL-STD-810 = mil standard 810, mill standard 810, military standard 810
+DO-254
+DO-178C
+
+# --- Boards, test and paperwork ---
+PCB
+Altium = Altheum
+OrCAD
+Gerber
+BOM
+FMC
+SMA
+LDO
+LRM
+ATE
+LabVIEW
+Qt
+Python
+GUI
+RF
+ICD
+SRS
+SDD
+RTM
+PDR
+CDR

@@ -1,0 +1,448 @@
+"""Dashboard. Admins see and change everything; everyone else sees only the tickets they raised or own."""
+
+import asyncio
+import csv
+import io
+import logging
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import time
+from datetime import date, datetime
+from typing import Literal
+
+import uvicorn
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from itsdangerous import BadSignature, URLSafeTimedSerializer
+from pydantic import BaseModel, ConfigDict, Field
+
+import store
+from ticket import IST, Ticket
+
+PORT = 8000
+LINK_SECONDS = 10 * 60
+COOKIE_SECONDS = 30 * 24 * 3600
+WAIT_SECONDS = 25  # how long a page's question may stay open; tunnels and phones cut much longer ones off
+MAX_FILE = 25_000_000
+MAX_BODY = 65_536  # everything except files is a short form
+KEEP_FREE = 5_000_000_000  # a full disk would stop the bot and the backups too
+SHOWN_INLINE = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # anything else is only ever downloaded
+CODE = store.HERE  # templates and static files stay here even when tests move the data
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=CODE / "static"), name="static")
+app.state.bot = None  # the bot's Telegram username, set once it has connected
+pages = Jinja2Templates(CODE / "templates")
+
+
+@app.middleware("http")
+async def protect(request: Request, call_next):
+    # another website can make a browser send a form here, but not with this header
+    if request.method not in ("GET", "HEAD"):
+        if request.headers.get("x-board") != "1":
+            return Response("Refused", status_code=403)
+        if not re.fullmatch(r"/api/ticket/\d+/file", request.scope["path"]):  # add_file() checks who is asking before it reads anything
+            body = bytearray()
+            async for part in request.stream():
+                body += part
+                if len(body) > MAX_BODY:
+                    return Response("Too large", status_code=413)
+            request._body = bytes(body)
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    # shared computers must not keep tickets after someone signs out
+    response.headers["Cache-Control"] = "no-cache" if request.url.path.startswith("/static/") else "private, no-store"
+    if https():
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
+
+# --- signing in -------------------------------------------------------------
+
+
+def _signer(purpose: str) -> URLSafeTimedSerializer:
+    file = store.HERE / ".secret"
+    if not file.exists():
+        file.write_text(secrets.token_hex(32), encoding="utf-8")
+    return URLSafeTimedSerializer(file.read_text(encoding="utf-8"), salt=purpose)
+
+
+def https() -> bool:
+    """True when people reach the dashboard through a tunnel that ends on this PC, instead of over the office network."""
+    return os.getenv("DASHBOARD_URL", "").startswith("https:")
+
+
+def base_url() -> str:
+    if url := os.getenv("DASHBOARD_URL"):
+        return url.rstrip("/")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("8.8.8.8", 80))  # sends nothing; only asks Windows which address it would use
+        return f"http://{probe.getsockname()[0]}:{PORT}"
+
+
+def login_link(person: sqlite3.Row, ticket_id: int | None = None) -> str:
+    return f"{base_url()}/login?t={_signer('link').dumps([person['id'], person['session'], ticket_id])}"
+
+
+def database():
+    db = store.open_db()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _person(db, purpose: str, text: str, seconds: int) -> tuple:
+    """Who a link or cookie was made for, checked against the people list every time. Raises 401 if it no longer counts."""
+    try:
+        person_id, session, *rest = _signer(purpose).loads(text, max_age=seconds)
+    except (BadSignature, TypeError, ValueError):  # the last two: made by an older version
+        raise HTTPException(401)
+    person = store.person(db, person_id)
+    if not person or person["session"] != session or person["telegram_id"] is None:  # signed out, or a lost phone cut off
+        raise HTTPException(401)
+    return person, *rest
+
+
+def signed_in(request: Request, db=Depends(database)):
+    return _person(db, "cookie", request.cookies.get("who", ""), COOKIE_SECONDS)[0]
+
+
+def admin(viewer=Depends(signed_in)):
+    if viewer["role"] != "admin":
+        raise HTTPException(403, "Only admins can do that.")
+    return viewer
+
+
+SIGN_IN = "Send /dashboard to the bot in Telegram and open the link it gives you."
+
+
+def _message(request: Request, text: str) -> HTMLResponse:
+    return pages.TemplateResponse(request, "message.html", {"text": text}, status_code=401)
+
+
+@app.get("/login")
+def login(request: Request, t: str = "", db=Depends(database)):
+    try:
+        person, ticket_id = _person(db, "link", t, LINK_SECONDS)
+    except HTTPException:
+        return _message(request, f"This link has expired. {SIGN_IN}")
+    reply = RedirectResponse(f"/?ticket={ticket_id}" if ticket_id else "/", status_code=303)
+    cookie = _signer("cookie").dumps([person["id"], person["session"]])
+    reply.set_cookie("who", cookie, max_age=COOKIE_SECONDS, httponly=True, samesite="lax", secure=https())
+    return reply
+
+
+@app.post("/logout")
+def logout(response: Response, db=Depends(database), viewer=Depends(signed_in)):
+    store.sign_out(db, viewer["id"])
+    response.delete_cookie("who")
+    return {"ok": True}
+
+
+@app.get("/")
+def page(request: Request, db=Depends(database)):
+    try:
+        signed_in(request, db)
+    except HTTPException:
+        return _message(request, SIGN_IN)
+    return pages.TemplateResponse(request, "app.html", {"company": os.getenv("COMPANY") or "Tel-a-Ticket"})
+
+
+# --- what the page shows ----------------------------------------------------
+
+
+def _visible(db, viewer) -> list:
+    # shortcut: every ticket goes to the browser, add paging when there are more than about 5,000
+    # a cancelled ticket stays, so it can be reopened; a draft that was dropped before sending never was one
+    was_sent = "(assigned_at IS NOT NULL OR EXISTS (SELECT 1 FROM history WHERE ticket_id = tickets.id AND kind = 'raised'))"
+    rows = db.execute(f"SELECT * FROM tickets WHERE status != 'draft' AND ticket != '' AND (status != 'cancelled' OR {was_sent})")
+    return [row for row in rows if store.may_see(viewer, row)]
+
+
+def _card(row) -> dict:
+    ticket = Ticket.model_validate_json(row["ticket"])
+    return {
+        "id": row["id"], "status": row["status"], "title": ticket.title, "details": ticket.details,
+        "project": (ticket.project_code or "").upper(), "priority": ticket.priority, "due": ticket.due_date,
+        "owner": row["owner_id"], "requester": row["requester_id"], "reason": row["blocked_reason"],
+        "created": row["created_at"], "assigned": row["assigned_at"], "started": row["started_at"],
+        "done": row["done_at"] or (row["updated_at"] if row["status"] == "done" else None), "updated": row["updated_at"] or row["created_at"],
+    }  # fmt: skip
+
+
+def _version(db) -> str:
+    """Changes whenever anything on the page would."""
+    last = db.execute("SELECT max(id) FROM history").fetchone()[0]
+    team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, telegram_id FROM people")]
+    asking = db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0]
+    unsent = db.execute("SELECT count(*) FROM outbox WHERE sent_at IS NULL").fetchone()[0]
+    return f"{last}-{hash(tuple(team))}-{asking}-{unsent}-{datetime.now(IST).date()}"
+
+
+@app.get("/api/board")
+async def board(request: Request, version: str = "", db=Depends(database), viewer=Depends(signed_in)):
+    """Answers as soon as there is something the page doesn't show yet, so the page never has to keep asking."""
+    seen = None
+    for _ in range(int(WAIT_SECONDS / 0.25)):
+        if (changed := db.execute("PRAGMA data_version").fetchone()[0]) != seen:  # costs next to nothing
+            seen = changed
+            if (latest := _version(db)) != version:
+                return await asyncio.to_thread(_everything, db, signed_in(request, db), latest)
+        await asyncio.sleep(0.25)
+    return Response(status_code=204)
+
+
+def _everything(db, viewer, version: str) -> dict:
+    tickets = [_card(row) for row in _visible(db, viewer)]
+    is_admin = viewer["role"] == "admin"
+    on_them = {viewer["id"]} | {ticket[who] for ticket in tickets for who in ("owner", "requester")}
+    team = [
+        {"id": p["id"], "name": p["name"], "team": p["team"], "admin": p["role"] == "admin", "active": bool(p["active"]), "joined": p["telegram_id"] is not None}
+        for p in db.execute("SELECT * FROM people ORDER BY name")
+        if p["id"] in on_them or (is_admin and p["active"])
+    ]
+    return {
+        "version": version, "me": {"id": viewer["id"], "name": viewer["name"], "admin": is_admin},
+        "today": datetime.now(IST).date(), "people": team, "tickets": tickets, "recent": _recent(db, tickets),
+        "projects": sorted({ticket["project"] for ticket in tickets if ticket["project"]} | (set(store.words(db).projects) if is_admin else set())),
+        "busy": store.BUSY, "overloaded": store.OVERLOADED,
+        "asking": db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0] if is_admin else 0,
+    }  # fmt: skip
+
+
+def _recent(db, tickets: list[dict]) -> list[dict]:
+    seen = {ticket["id"] for ticket in tickets}
+    recent = []
+    for row in db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 500"):
+        if row["ticket_id"] in seen:
+            recent.append({"ticket": row["ticket_id"], "who": row["person_id"], "at": row["at"], "kind": row["kind"], "text": row["text"]})
+        if len(recent) == 15:
+            break
+    return recent
+
+
+def _find(db, viewer, ticket_id: int):
+    row = store.get(db, ticket_id)
+    if not row or row["status"] == "draft" or not row["ticket"] or not store.may_see(viewer, row):
+        raise HTTPException(404, "Ticket not found.")  # the same answer either way, so nobody learns it exists
+    return row
+
+
+@app.get("/api/ticket/{ticket_id}")
+def ticket(ticket_id: int, db=Depends(database), viewer=Depends(signed_in)):
+    row = _find(db, viewer, ticket_id)
+    history = db.execute(
+        """SELECT person_id AS who, at, kind, text, files.id AS file FROM history LEFT JOIN files ON history_id = history.id
+           WHERE history.ticket_id = ? ORDER BY history.id""",
+        (ticket_id,),
+    )
+    card = db.execute(
+        "SELECT sent_at, problem FROM outbox WHERE ticket_id = ? AND person_id = ? AND text IS NULL ORDER BY id DESC", (ticket_id, row["owner_id"])
+    ).fetchone()
+    undelivered = card and row["status"] in store.OPEN and ("waiting" if not card["sent_at"] else "blocked" if card["problem"] else None)
+    return {**_card(row), "said": row["source"], "history": [dict(line) for line in history], "may_edit": store.may_edit(viewer, row), "undelivered": undelivered or None}
+
+
+@app.get("/api/file/{file_id}")
+def read_file(file_id: int, db=Depends(database), viewer=Depends(signed_in)):
+    file = db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+    if not file:
+        raise HTTPException(404, "File not found.")
+    _find(db, viewer, file["ticket_id"])
+    kind = mimetypes.guess_type(file["name"])[0]
+    inline = kind in SHOWN_INLINE
+    return FileResponse(
+        store.HERE / "files" / str(file_id), filename=file["name"],
+        media_type=kind if inline else "application/octet-stream", content_disposition_type="inline" if inline else "attachment",
+    )  # fmt: skip
+
+
+# --- what the page can change -----------------------------------------------
+
+
+class Fields(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    details: str = Field(max_length=8000)
+    owner: int | None
+    project: str = Field(max_length=40)
+    priority: Literal["P1", "P2", "P3"] | None
+    due: date | None
+
+
+class Status(BaseModel):
+    status: Literal["assigned", "in_progress", "blocked", "done", "cancelled"]
+    reason: str = Field("", max_length=1000)
+
+
+class Comment(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+def _as_ticket(db, fields: Fields) -> tuple[Ticket, object]:
+    owner = store.person(db, fields.owner)
+    if fields.owner and not owner:
+        raise HTTPException(422, "That person is no longer on the team.")
+    ticket = Ticket(
+        title=fields.title.strip(), details=fields.details.strip(), owner=owner["name"] if owner else None,
+        project_code=fields.project.strip() or None, priority=fields.priority, due_date=fields.due,
+    )  # fmt: skip
+    return ticket, owner
+
+
+@app.post("/api/ticket")
+def add(fields: Fields, db=Depends(database), viewer=Depends(admin)):
+    ticket, owner = _as_ticket(db, fields)
+    ticket_id = store.add_draft(db, viewer["id"], f"{ticket.title}. {ticket.details}", 0)
+    store.update(db, ticket_id, ticket=ticket.model_dump_json())
+    store.confirm(db, ticket_id)
+    if owner:
+        store.assign(db, ticket_id, owner, viewer["id"])
+    return {"id": ticket_id}
+
+
+@app.put("/api/ticket/{ticket_id}")
+def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(signed_in)):
+    row = _find(db, viewer, ticket_id)
+    if not store.may_edit(viewer, row):
+        raise HTTPException(403, "Only the person who raised this ticket, or an admin, can edit it.")
+    after, owner = _as_ticket(db, fields)
+    store.edit(db, ticket_id, after, viewer["id"], owner=owner)
+    return {"ok": True}
+
+
+@app.post("/api/ticket/{ticket_id}/status")
+def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signed_in)):
+    row = _find(db, viewer, ticket_id)
+    if "cancelled" in (new.status, row["status"]) and not store.may_edit(viewer, row):
+        raise HTTPException(403, "Only the person who raised this ticket, or an admin, can cancel or reopen it.")
+    if not row["owner_id"] and new.status != "cancelled":
+        raise HTTPException(409, "Choose who should do it first.")
+    store.set_status(db, ticket_id, new.status, viewer["id"], new.reason.strip() or None)
+    return {"ok": True}
+
+
+@app.post("/api/ticket/{ticket_id}/comment")
+def comment(ticket_id: int, words: Comment, db=Depends(database), viewer=Depends(signed_in)):
+    _find(db, viewer, ticket_id)
+    store.comment(db, ticket_id, words.text.strip(), viewer["id"])
+    return {"ok": True}
+
+
+@app.post("/api/ticket/{ticket_id}/file")
+async def add_file(ticket_id: int, request: Request, name: str = "file", db=Depends(database), viewer=Depends(signed_in)):
+    _find(db, viewer, ticket_id)
+    if shutil.disk_usage(store.HERE).free < KEEP_FREE:
+        raise HTTPException(507, "The server's disk is nearly full, so files can't be added. Please tell an admin.")
+    contents = bytearray()
+    async for part in request.stream():
+        contents += part
+        if len(contents) > MAX_FILE:
+            raise HTTPException(413, "Files can be up to 25 MB.")
+    store.add_file(db, ticket_id, name, bytes(contents), viewer["id"])
+    return {"ok": True}
+
+
+# --- the team ---------------------------------------------------------------
+
+
+class Person(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=2, max_length=80)
+    role: Literal["admin", ""] = ""
+    team: str = Field("", max_length=60)
+    also_called: str = Field("", max_length=300)
+
+
+class Approval(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    person: int | None = None  # someone already on the list, or
+    name: str = Field("", max_length=80)  # a new name
+    role: Literal["admin", ""] = ""
+
+
+@app.exception_handler(store.NotAllowed)
+def not_allowed(request: Request, error: store.NotAllowed):
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
+
+@app.get("/api/team")
+def team(db=Depends(database), viewer=Depends(admin)):
+    link = lambda p: f"https://t.me/{app.state.bot}?start={p['invite_code']}" if app.state.bot and p["invite_code"] else None
+    return {
+        "people": [{key: p[key] for key in ("id", "name", "role", "team", "also_called")} | {"joined": p["telegram_id"] is not None, "link": link(p)} for p in store.people(db)],
+        "asking": [dict(row) for row in db.execute("SELECT telegram_id AS id, name, username, at FROM pending WHERE NOT refused ORDER BY at")],
+    }  # fmt: skip
+
+
+@app.post("/api/person")
+def add_person(person: Person, db=Depends(database), viewer=Depends(admin)):
+    return {"id": store.add_person(db, person.name, person.role, person.team, person.also_called)}
+
+
+@app.put("/api/person/{person_id}")
+def change_person(person_id: int, person: Person, db=Depends(database), viewer=Depends(admin)):
+    store.change_person(db, person_id, person.name, person.role, person.team, person.also_called)
+    return {"ok": True}
+
+
+@app.post("/api/person/{person_id}/{action}")
+def disconnect(person_id: int, action: Literal["relink", "remove"], db=Depends(database), viewer=Depends(admin)):
+    if action == "remove" and person_id == viewer["id"]:
+        raise HTTPException(409, "Ask another admin to remove you.")
+    store.disconnect(db, person_id, viewer["id"], leave=action == "remove")
+    return {"ok": True}
+
+
+@app.post("/api/asking/{telegram_id}")
+def approve(telegram_id: int, approval: Approval, db=Depends(database), viewer=Depends(admin)):
+    if not approval.person and len(approval.name) < 2:
+        raise HTTPException(422, "Type their name first.")
+    person_id = approval.person or store.add_person(db, approval.name, approval.role)
+    store.approve(db, telegram_id, person_id)
+    return {"ok": True}
+
+
+@app.delete("/api/asking/{telegram_id}")
+def refuse(telegram_id: int, db=Depends(database), viewer=Depends(admin)):
+    store.refuse(db, telegram_id)
+    return {"ok": True}
+
+
+@app.get("/export.csv")
+def export(db=Depends(database), viewer=Depends(signed_in)):
+    names = {p["id"]: p["name"] for p in db.execute("SELECT id, name FROM people")}
+    # Excel runs cells that start with these as formulas
+    safe = lambda text: f"'{text}" if str(text or "").startswith(("=", "+", "-", "@", "\t", "\r")) else text
+    sheet = io.StringIO()
+    rows = csv.writer(sheet)
+    rows.writerow(["Ticket", "Title", "Status", "Priority", "Program", "Owner", "Raised by", "Due", "Raised", "Started", "Done", "Blocked on", "Details"])
+    for row in _visible(db, viewer):
+        t = _card(row)
+        line = [t["id"], t["title"], store.LABELS[t["status"]], t["priority"], t["project"], names.get(t["owner"]), names[t["requester"]], t["due"]]
+        rows.writerow([safe(cell) for cell in [*line, t["created"], t["started"], t["done"], t["reason"], t["details"]]])
+    name = f"tickets-{datetime.now(IST):%Y-%m-%d}.csv"
+    return Response("\ufeff" + sheet.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+def serve() -> None:
+    """Runs for as long as the bot does, and starts again if it ever stops."""
+    # access log off: it would write the sign-in links to the log
+    # with a tunnel, only the tunnel may connect; plain http on the office network would expose the sign-ins
+    config = uvicorn.Config(app, host="127.0.0.1" if https() else "0.0.0.0", port=PORT, log_level="warning", access_log=False)
+    while True:
+        try:
+            # Windows' default loop stops taking visitors for good if one phone drops off the Wi-Fi while connecting
+            asyncio.run(uvicorn.Server(config).serve(), loop_factory=asyncio.SelectorEventLoop)
+        except (SystemExit, OSError) as error:
+            logging.getLogger("web").error("The dashboard stopped (%s). Is port %s already in use? Trying again.", error, PORT)
+        time.sleep(2)
