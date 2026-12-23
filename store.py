@@ -34,9 +34,15 @@ CREATE INDEX IF NOT EXISTS history_ticket ON history(ticket_id);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id),
     ticket_id INTEGER REFERENCES tickets(id),  -- empty: news about the team, not a ticket
-    text TEXT,  -- empty: the whole ticket with its buttons, written when it is sent
+    text TEXT,  -- empty: their message about this ticket, written when it is sent
     created_at TEXT NOT NULL, sent_at TEXT, problem TEXT);
 CREATE INDEX IF NOT EXISTS outbox_waiting ON outbox(person_id) WHERE sent_at IS NULL;
+CREATE TABLE IF NOT EXISTS cards (  -- the one Telegram message each person has about a ticket
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id), person_id INTEGER NOT NULL REFERENCES people(id),
+    message_id INTEGER NOT NULL,
+    question_id INTEGER,  -- a question the bot asked about it that isn't answered yet
+    stale INTEGER NOT NULL DEFAULT 0,  -- the ticket changed since the message was written
+    PRIMARY KEY (ticket_id, person_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pending (  -- strangers who sent /start and wait for an admin
     telegram_id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT, at TEXT NOT NULL, refused INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS files (  -- the contents are in the files folder, named by id
@@ -46,7 +52,14 @@ CREATE TABLE IF NOT EXISTS imported (name TEXT PRIMARY KEY);  -- names already t
 """
 ADDED = {  # columns that older databases lack; `session` is part of every sign-in, so a new value signs the person out
     "people": {name: "TEXT NOT NULL DEFAULT ''" for name in ("role", "team", "also_called", "session")},
-    "tickets": {"revision": "TEXT", "started_at": "TEXT", "done_at": "TEXT"},
+    "tickets": {"revision": "TEXT", "started_at": "TEXT", "done_at": "TEXT", "note": "TEXT"},  # note: what to check before sending it
+    "outbox": {"history_id": "INTEGER", "read_at": "TEXT"},  # what the news is, and when the person saw it
+}
+ONCE = {  # for databases that lack the column: what was there before counts as read, and open drafts keep their message
+    "read_at": """UPDATE outbox SET read_at = created_at;
+        INSERT OR IGNORE INTO cards (ticket_id, person_id, message_id)
+        SELECT id, requester_id, draft_message_id FROM tickets WHERE status = 'draft' AND draft_message_id
+        AND datetime(created_at) > datetime('now', '-1 day');""",  # an abandoned draft must not catch what they type next
 }
 BUSY, OVERLOADED = 4, 7  # open tickets at which a person is shown as busy, and as overloaded
 PENDING_SHOWN = 50  # more requests than this is someone playing with the bot
@@ -70,6 +83,7 @@ def open_db(path: str | Path = DB_FILE) -> sqlite3.Connection:
         for name, kind in columns.items():
             if name not in have:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+                db.executescript(ONCE.get(name, ""))
     return db
 
 
@@ -141,9 +155,11 @@ def change_person(db: sqlite3.Connection, person_id: int, name: str, role: str, 
         ).rowcount
         if not done:
             raise NotAllowed(LAST_ADMIN)
+        db.execute("UPDATE cards SET stale = 1 WHERE person_id = ?", (person_id,))  # they may have lost sight of some tickets
         for row in db.execute("SELECT id, ticket FROM tickets WHERE owner_id = ?", (person_id,)).fetchall():
             ticket = Ticket.model_validate_json(row["ticket"]).model_copy(update={"owner": name})
             db.execute("UPDATE tickets SET ticket = ? WHERE id = ?", (ticket.model_dump_json(), row["id"]))
+            _changed(db, row["id"])
 
 
 def sign_out(db: sqlite3.Connection, person_id: int) -> None:
@@ -162,6 +178,8 @@ def disconnect(db: sqlite3.Connection, person_id: int, by: int, leave: bool = Fa
                 WHERE id = :id AND active AND (role != 'admin' OR {ANOTHER_ADMIN})""",
             {"id": person_id, "active": not leave, "code": None if leave else secrets.token_urlsafe(9)},
         ).rowcount
+        if done:  # the messages are in a chat that is no longer theirs
+            db.execute("DELETE FROM cards WHERE person_id = ?", (person_id,))
         if done and leave:  # someone must still hear that the work they asked for is blocked or finished
             db.execute(f"UPDATE tickets SET requester_id = ? WHERE requester_id = ? AND status IN {OPEN}", (by, person_id))
     if not done:
@@ -206,7 +224,7 @@ def refuse(db: sqlite3.Connection, telegram_id: int) -> None:
 
 def send_open_tickets(db: sqlite3.Connection, person_id: int) -> None:
     for row in db.execute(f"SELECT id FROM tickets WHERE owner_id = ? AND status IN {OPEN}", (person_id,)).fetchall():
-        tell(db, person_id, row["id"], person_id)
+        tell(db, person_id, row["id"], person_id, own=True)
 
 
 def people(db: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -282,6 +300,36 @@ def update(db: sqlite3.Connection, ticket_id: int, **fields) -> None:
     names = ", ".join(f"{name} = ?" for name in fields)  # names come from our own code, never from users
     with db:
         db.execute(f"UPDATE tickets SET {names} WHERE id = ?", (*fields.values(), ticket_id))
+        _changed(db, ticket_id)
+
+
+def _changed(db: sqlite3.Connection, ticket_id: int) -> None:
+    db.execute("UPDATE cards SET stale = 1 WHERE ticket_id = ?", (ticket_id,))
+
+
+# --- the message each person has about a ticket -----------------------------
+
+
+def card(db: sqlite3.Connection, ticket_id: int, person_id: int) -> sqlite3.Row | None:
+    return db.execute("SELECT * FROM cards WHERE ticket_id = ? AND person_id = ?", (ticket_id, person_id)).fetchone()
+
+
+def set_card(db: sqlite3.Connection, ticket_id: int, person_id: int, **fields) -> None:
+    """message_id=... for a new message; question_id=... or stale=... for the one they have."""
+    names, marks = ", ".join(fields), ", ".join("?" * len(fields))
+    with db:
+        if "message_id" in fields:
+            sets = ", ".join(f"{name} = excluded.{name}" for name in fields)
+            values = (ticket_id, person_id, *fields.values())
+            db.execute(f"INSERT INTO cards (ticket_id, person_id, {names}) VALUES (?, ?, {marks}) ON CONFLICT DO UPDATE SET {sets}", values)
+        else:
+            sets = ", ".join(f"{name} = ?" for name in fields)
+            db.execute(f"UPDATE cards SET {sets} WHERE ticket_id = ? AND person_id = ?", (*fields.values(), ticket_id, person_id))
+
+
+def drop_card(db: sqlite3.Connection, ticket_id: int, person_id: int) -> None:
+    with db:
+        db.execute("DELETE FROM cards WHERE ticket_id = ? AND person_id = ?", (ticket_id, person_id))
 
 
 # --- changes that other people hear about -----------------------------------
@@ -290,21 +338,55 @@ def update(db: sqlite3.Connection, ticket_id: int, **fields) -> None:
 
 def log(db: sqlite3.Connection, ticket_id: int, by: int, kind: str, text: str) -> int:
     with db:
+        _changed(db, ticket_id)
         return db.execute("INSERT INTO history (ticket_id, person_id, at, kind, text) VALUES (?, ?, ?, ?, ?)", (ticket_id, by, now(), kind, text)).lastrowid
 
 
-def tell(db: sqlite3.Connection, person_id: int | None, ticket_id: int | None, by: int, text: str | None = None) -> None:
-    """Queue a message for the bot to send. No text means the whole ticket with its buttons."""
+def tell(db: sqlite3.Connection, person_id: int | None, ticket_id: int | None, by: int, text: str | None = None, own: bool = False) -> None:
+    """Queue news for someone. Their message about the ticket moves to the bottom of their chat, or they get `text` instead."""
     someone = person(db, person_id)
-    if not someone or (person_id == by and text):
+    if not someone or person_id == by and not own:
         return
     if text and not someone["telegram_id"]:
         return  # when they join they get their tickets, not a pile of old news
-    waiting = "SELECT 1 FROM outbox WHERE person_id = ? AND ticket_id = ? AND text IS NULL AND sent_at IS NULL"
-    if not text and db.execute(waiting, (person_id, ticket_id)).fetchone():
-        return
+    about = db.execute("SELECT max(id) FROM history WHERE ticket_id = ?", (ticket_id,)).fetchone()[0]
+    read = now() if person_id == by else None
     with db:
-        db.execute("INSERT INTO outbox (person_id, ticket_id, text, created_at) VALUES (?, ?, ?, ?)", (person_id, ticket_id, text, now()))
+        db.execute(
+            "INSERT INTO outbox (person_id, ticket_id, text, created_at, history_id, read_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (person_id, ticket_id, text, now(), about, read),
+        )
+
+
+def thread(db: sqlite3.Connection, ticket_id: int) -> list[sqlite3.Row]:
+    """Everyone in the conversation: who raised it, who does it, and anyone who has joined in and may still see it."""
+    row = get(db, ticket_id)
+    joined = db.execute("SELECT DISTINCT person_id FROM history WHERE ticket_id = ? AND kind IN ('comment', 'file')", (ticket_id,))
+    everyone = sorted({row["requester_id"], row["owner_id"], *(line["person_id"] for line in joined)} - {None})
+    return [someone for person_id in everyone if (someone := person(db, person_id)) and may_see(someone, row)]
+
+
+def tell_thread(db: sqlite3.Connection, ticket_id: int, by: int) -> None:
+    for someone in thread(db, ticket_id):
+        tell(db, someone["id"], ticket_id, by)
+
+
+def unread(db: sqlite3.Connection, person_id: int) -> list[sqlite3.Row]:
+    """News this person hasn't seen yet, newest first."""
+    return db.execute(
+        """SELECT outbox.id, outbox.ticket_id, outbox.created_at AS at, outbox.text AS message, history.person_id AS who, history.kind, history.text
+           FROM outbox LEFT JOIN history ON history.id = history_id WHERE outbox.person_id = ? AND read_at IS NULL ORDER BY outbox.id DESC""",
+        (person_id,),
+    ).fetchall()
+
+
+def mark_read(db: sqlite3.Connection, person_id: int, ticket_id: int | None = None) -> None:
+    """They have seen the news about this ticket, or all of it."""
+    with db:
+        db.execute(
+            "UPDATE outbox SET read_at = ? WHERE person_id = ? AND read_at IS NULL AND (? IS NULL OR ticket_id = ?)",
+            (now(), person_id, ticket_id, ticket_id),
+        )
 
 
 def title(row: sqlite3.Row) -> str:
@@ -332,7 +414,7 @@ def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) 
     update(db, ticket_id, status=status, owner_id=owner["id"], ticket=ticket.model_dump_json(), assigned_at=now())
     log(db, ticket_id, by, "assigned", f"assigned it to {owner['name']}")
     if row["owner_id"] and row["owner_id"] != owner["id"]:
-        tell(db, row["owner_id"], ticket_id, by, f"Ticket #{ticket_id} moved to {owner['name']}. You don't need to do it: {ticket.title}")
+        tell(db, row["owner_id"], ticket_id, by, f"➡️ Ticket #{ticket_id} moved to {owner['name']}. You don't need to do it: {ticket.title}")
     tell(db, owner["id"], ticket_id, by)
 
 
@@ -347,14 +429,10 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     started = row["started_at"] or (now() if status == "in_progress" else None)
     update(db, ticket_id, status=status, blocked_reason=reason, started_at=started, done_at=now() if status == "done" else None)
     log(db, ticket_id, by, "status", f"moved it to {LABELS[status]}" + (f": {reason}" if reason else ""))
-    who, about = name(db, by), f"ticket #{ticket_id}: {title(row)}"
-    because = f"\nWaiting on: {reason}" if reason else ""
-    news = {"blocked": f"{who} is blocked on {about}{because}", "done": f"{who} finished {about}", "cancelled": f"{who} cancelled {about}"}
-    text = news.get(status, f"{who} moved {about} to {LABELS[status]}")
     if by != row["owner_id"]:
-        tell(db, row["owner_id"], ticket_id, by, f"{who} marked {about} as {LABELS[status].lower()}{because}" if status != "cancelled" else text)
+        tell(db, row["owner_id"], ticket_id, by)
     if (status != "in_progress" or row["status"] == "done") and row["requester_id"] != row["owner_id"]:
-        tell(db, row["requester_id"], ticket_id, by, text)
+        tell(db, row["requester_id"], ticket_id, by)
     return True
 
 
@@ -364,15 +442,12 @@ def set_reason(db: sqlite3.Connection, ticket_id: int, reason: str, by: int) -> 
 
 
 def comment(db: sqlite3.Connection, ticket_id: int, words: str, by: int) -> None:
-    row = get(db, ticket_id)
     update(db, ticket_id)
     log(db, ticket_id, by, "comment", words)
-    for person_id in {row["requester_id"], row["owner_id"]}:
-        tell(db, person_id, ticket_id, by, f"{name(db, by)} on ticket #{ticket_id} ({title(row)}): {words}")
+    tell_thread(db, ticket_id, by)
 
 
 def add_file(db: sqlite3.Connection, ticket_id: int, file_name: str, contents: bytes, by: int) -> None:
-    row = get(db, ticket_id)
     file_name = re.sub(r"[^\w .()+-]", "_", file_name)[-120:].strip(". ") or "file"
     line = log(db, ticket_id, by, "file", file_name)
     with db:
@@ -381,8 +456,7 @@ def add_file(db: sqlite3.Connection, ticket_id: int, file_name: str, contents: b
     folder.mkdir(exist_ok=True)
     (folder / str(file_id)).write_bytes(contents)
     update(db, ticket_id)
-    for person_id in {row["requester_id"], row["owner_id"]}:
-        tell(db, person_id, ticket_id, by, f"{name(db, by)} added a file to ticket #{ticket_id} ({title(row)}): {file_name}")
+    tell_thread(db, ticket_id, by)
 
 
 def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: str = "", owner: sqlite3.Row | None = None) -> list[str]:
@@ -402,8 +476,7 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
         assign(db, ticket_id, owner, by)
         different.append(f"Owner: {before.owner or 'none'} → {owner['name']}")
     elif different:
-        lines = "\n".join(f"• {line}" for line in different)
-        tell(db, row["owner_id"], ticket_id, by, f"✏️ {name(db, by)} changed ticket #{ticket_id}: {after.title}\n{lines}\n\n{after.details}")
+        tell(db, row["owner_id"], ticket_id, by)
     if different:
         update(db, ticket_id, revision=None)  # a change still waiting in Telegram was made from the old version
     return different

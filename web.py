@@ -180,13 +180,14 @@ def _card(row) -> dict:
     }  # fmt: skip
 
 
-def _version(db) -> str:
-    """Changes whenever anything on the page would."""
+def _version(db, person_id: int) -> str:
+    """Changes whenever anything on this person's page would."""
     last = db.execute("SELECT max(id) FROM history").fetchone()[0]
     team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, telegram_id FROM people")]
     asking = db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0]
     unsent = db.execute("SELECT count(*) FROM outbox WHERE sent_at IS NULL").fetchone()[0]
-    return f"{last}-{hash(tuple(team))}-{asking}-{unsent}-{datetime.now(IST).date()}"
+    news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (person_id,)).fetchone())
+    return f"{last}-{hash(tuple(team))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
 
 
 @app.get("/api/board")
@@ -196,7 +197,7 @@ async def board(request: Request, version: str = "", db=Depends(database), viewe
     for _ in range(int(WAIT_SECONDS / 0.25)):
         if (changed := db.execute("PRAGMA data_version").fetchone()[0]) != seen:  # costs next to nothing
             seen = changed
-            if (latest := _version(db)) != version:
+            if (latest := _version(db, viewer["id"])) != version:
                 return await asyncio.to_thread(_everything, db, signed_in(request, db), latest)
         await asyncio.sleep(0.25)
     return Response(status_code=204)
@@ -206,6 +207,8 @@ def _everything(db, viewer, version: str) -> dict:
     tickets = [_card(row) for row in _visible(db, viewer)]
     is_admin = viewer["role"] == "admin"
     on_them = {viewer["id"]} | {ticket[who] for ticket in tickets for who in ("owner", "requester")}
+    seen = {ticket["id"] for ticket in tickets}  # whoever wrote on one of these needs a name too
+    on_them |= {row["person_id"] for row in db.execute("SELECT DISTINCT ticket_id, person_id FROM history") if row["ticket_id"] in seen}
     team = [
         {"id": p["id"], "name": p["name"], "team": p["team"], "admin": p["role"] == "admin", "active": bool(p["active"]), "joined": p["telegram_id"] is not None}
         for p in db.execute("SELECT * FROM people ORDER BY name")
@@ -213,7 +216,7 @@ def _everything(db, viewer, version: str) -> dict:
     ]
     return {
         "version": version, "me": {"id": viewer["id"], "name": viewer["name"], "admin": is_admin},
-        "today": datetime.now(IST).date(), "people": team, "tickets": tickets, "recent": _recent(db, tickets),
+        "today": datetime.now(IST).date(), "people": team, "tickets": tickets, "recent": _recent(db, tickets), "news": _news(db, viewer, tickets),
         "projects": sorted({ticket["project"] for ticket in tickets if ticket["project"]} | (set(store.words(db).projects) if is_admin else set())),
         "busy": store.BUSY, "overloaded": store.OVERLOADED,
         "asking": db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0] if is_admin else 0,
@@ -231,6 +234,43 @@ def _recent(db, tickets: list[dict]) -> list[dict]:
     return recent
 
 
+def _news(db, viewer, tickets: list[dict]) -> list[dict]:
+    """One line for each ticket with something they haven't seen, newest first."""
+    titles = {ticket["id"]: ticket["title"] for ticket in tickets}
+    names = {p["id"]: p["name"] for p in db.execute("SELECT id, name FROM people")}
+    news = {}
+    for row in store.unread(db, viewer["id"]):
+        ticket_id = row["ticket_id"]
+        if ticket_id is None or ticket_id in news:  # news about the team shows on the Team page
+            continue
+        if ticket_id in titles:
+            who, line = row["who"], _happened(row, names.get(row["who"], "Someone"), viewer["name"])
+        elif row["message"]:  # no longer theirs to see: only what they were told at the time
+            who, line = None, row["message"]
+        else:
+            continue
+        news[ticket_id] = {"id": row["id"], "ticket": ticket_id, "title": titles.get(ticket_id), "who": who, "line": line, "at": row["at"]}
+    return list(news.values())
+
+
+def _happened(row, who: str, me: str) -> str:
+    kind, text = row["kind"], row["text"]
+    if kind == "comment":
+        return f"{who}: {text}"
+    if kind == "file":
+        return f"{who} added {text}"
+    if kind == "edited":
+        fields = re.findall(r"(?:^|; )(Title|Owner|Program|Priority|Due|Details)(?=:| changed)", text)
+        return f"{who} changed {', '.join(fields) or 'this'}"
+    if kind == "assigned":
+        return f"{who} {'assigned it to you' if text == f'assigned it to {me}' else text}"
+    if kind == "status":
+        for start, words in (("moved it to Done", "finished this"), ("moved it to Cancelled", "cancelled this"), ("moved it to Blocked", "marked this blocked")):
+            if text.startswith(start):
+                return f"{who} {words}{text.removeprefix(start)}"
+    return f"{who} {text}" if text else "There is news on this ticket"
+
+
 def _find(db, viewer, ticket_id: int):
     row = store.get(db, ticket_id)
     if not row or row["status"] == "draft" or not row["ticket"] or not store.may_see(viewer, row):
@@ -246,11 +286,14 @@ def ticket(ticket_id: int, db=Depends(database), viewer=Depends(signed_in)):
            WHERE history.ticket_id = ? ORDER BY history.id""",
         (ticket_id,),
     )
-    card = db.execute(
+    last = db.execute(
         "SELECT sent_at, problem FROM outbox WHERE ticket_id = ? AND person_id = ? AND text IS NULL ORDER BY id DESC", (ticket_id, row["owner_id"])
     ).fetchone()
-    undelivered = card and row["status"] in store.OPEN and ("waiting" if not card["sent_at"] else "blocked" if card["problem"] else None)
-    return {**_card(row), "said": row["source"], "history": [dict(line) for line in history], "may_edit": store.may_edit(viewer, row), "undelivered": undelivered or None}
+    # once the owner has the ticket in their chat, a later change still on its way is nothing to warn about
+    waiting = last and not last["sent_at"] and not store.card(db, ticket_id, row["owner_id"])
+    undelivered = last and row["status"] in store.OPEN and ("waiting" if waiting else "blocked" if last["problem"] else None)
+    tells = [p["name"] for p in store.thread(db, ticket_id) if p["id"] != viewer["id"] and p["telegram_id"] is not None]
+    return {**_card(row), "tells": tells, "said": row["source"], "history": [dict(line) for line in history], "may_edit": store.may_edit(viewer, row), "undelivered": undelivered or None}
 
 
 @app.get("/api/file/{file_id}")
@@ -286,6 +329,10 @@ class Status(BaseModel):
 
 class Comment(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
+
+
+class Seen(BaseModel):
+    ticket: int | None  # None: everything. It must be said, so an empty request clears nothing
 
 
 def _as_ticket(db, fields: Fields) -> tuple[Ticket, object]:
@@ -349,6 +396,12 @@ async def add_file(ticket_id: int, request: Request, name: str = "file", db=Depe
         if len(contents) > MAX_FILE:
             raise HTTPException(413, "Files can be up to 25 MB.")
     store.add_file(db, ticket_id, name, bytes(contents), viewer["id"])
+    return {"ok": True}
+
+
+@app.post("/api/read")
+def read(seen: Seen, db=Depends(database), viewer=Depends(signed_in)):
+    store.mark_read(db, viewer["id"], seen.ticket)  # only ever their own news
     return {"ok": True}
 
 

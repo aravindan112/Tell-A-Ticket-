@@ -4,7 +4,7 @@ from datetime import date, datetime
 import pytest
 
 import ticket as tk
-from ticket import IST, Ticket, Words, calendar_days, calendar_lines, changes, drop_guesses, edit_gaps, find_gaps, load_words, render, settle, spoken_date, spoken_priority, tidy
+from ticket import IST, Ticket, Words, calendar_days, calendar_lines, changes, drop_guesses, edit_gaps, find_gaps, load_words, settle, spoken_date, spoken_priority, tidy
 
 tk.VOCAB_FILES = tk.VOCAB_FILES[1:]  # not the private one, so the tests pass on any PC
 
@@ -120,17 +120,6 @@ def test_fields_that_were_said_are_kept():
 )
 def test_only_spoken_fields_survive(spoken, blank):
     assert unsaid(spoken) == blank
-
-
-def test_ticket_shows_every_field_and_raised_time():
-    text = render(12, make(), datetime(2026, 12, 22, 16, 20, tzinfo=IST))
-    for part in ("#12", "K7", "Meera", "P1", "Thu 24 Dec 2026", "Tue 22 Dec 2026, 4:20 PM", "3.3 V"):
-        assert part in text
-
-
-def test_unspoken_fields_say_so():
-    text = render(1, make(owner=None, priority=None, due_date=None), datetime(2026, 12, 22, 9, 5, tzinfo=IST))
-    assert text.count("not said") == 3
 
 
 def test_calendar_gives_model_real_dates():

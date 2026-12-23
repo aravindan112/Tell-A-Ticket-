@@ -17,6 +17,7 @@
   <symbol id="i-calendar" viewBox="0 0 20 20"><path d="M3 5h14v12H3zM3 9h14M7 3v4M13 3v4"/></symbol>
   <symbol id="i-team" viewBox="0 0 20 20"><path d="M8 12l4-4M9 5.500l1.500-1.500a3.500 3.500 0 0 1 5 5L14 10.500M11 14.500 9.500 16a3.500 3.500 0 0 1-5-5L6 9.500"/></symbol>
   <symbol id="i-filter" viewBox="0 0 20 20"><path d="M3 5h14M6 10h8M8.500 15h3"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 20 20"><path d="M5 8a5 5 0 0 1 10 0v3.500l1.500 2.500h-13L5 11.500zM8.500 17h3"/></symbol>
   <symbol id="i-send" viewBox="0 0 20 20"><path d="M3 10l14-6-5 13-3-5.500zM9 11.500L17 4"/></symbol>
   <symbol id="i-clip" viewBox="0 0 20 20"><path d="M15.500 9.500l-6 6a3.500 3.500 0 0 1-5-5L11 4a2.400 2.400 0 0 1 3.400 3.400L8 13.800a1.200 1.200 0 0 1-1.700-1.700L12 6.500"/></symbol>
   <symbol id="i-inbox" viewBox="0 0 20 20"><path d="M3 11l2.500-7h9L17 11v5H3zM3 11h4l1 2h4l1-2h4"/></symbol>
@@ -35,9 +36,11 @@
   <symbol id="i-right" viewBox="0 0 20 20"><path d="M8 5l5 5-5 5"/></symbol>
 </svg>
 <aside id="side"></aside>
+<button id="bell" class="btn icon" type="button" aria-haspopup="dialog" hidden><svg class="i" aria-hidden="true"><use href="#i-bell"/></svg><span class="count num" hidden></span></button>
 <main id="main"><p class="loading">Loading the board…</p></main>
 <dialog id="panel" class="panel" tabindex="-1"></dialog>
 <dialog id="form" class="modal"></dialog>
+<dialog id="news" class="modal"></dialog>
 <div id="tip" role="tooltip" hidden></div>
 <div id="toasts" role="status" aria-live="polite"></div>
 <noscript>This page needs JavaScript.</noscript>

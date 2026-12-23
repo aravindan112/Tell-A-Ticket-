@@ -23,7 +23,8 @@ $action = New-ScheduledTaskAction -Execute $uvw -Argument 'run --no-sync bot.py 
 $signIn = New-ScheduledTaskTrigger -AtLogOn -User $me
 # a second start is ignored while the bot runs, so this only matters after a crash
 $again = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit 0 -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+# without -Priority 4 Windows gives a task less processor, disk and memory than other programs, and the dashboard freezes when the PC is busy
+$settings = New-ScheduledTaskSettingsSet -Priority 4 -MultipleInstances IgnoreNew -ExecutionTimeLimit 0 -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $who = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $name -Action $action -Trigger $signIn, $again -Settings $settings -Principal $who -Force | Out-Null
 Start-ScheduledTask -TaskName $name

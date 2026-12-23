@@ -6,7 +6,7 @@ import re
 import sysconfig
 from calendar import month_abbr, month_name
 from datetime import date, datetime, timedelta
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Literal, NamedTuple
 from zoneinfo import ZoneInfo
@@ -187,8 +187,13 @@ def _whisper():
     nvidia = Path(sysconfig.get_paths()["purelib"]) / "nvidia"
     os.environ["PATH"] = os.pathsep.join([*map(str, nvidia.glob("*/bin")), os.environ["PATH"]])
     from faster_whisper import WhisperModel
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    return WhisperModel(os.getenv("WHISPER_MODEL", "large-v3"), device="cuda", compute_type="int8_float16")
+    load = partial(WhisperModel, os.getenv("WHISPER_MODEL", "large-v3"), device="cuda", compute_type="int8_float16")
+    try:
+        return load(local_files_only=True)  # else each start asks huggingface.co for a newer one, and waits if that is slow
+    except LocalEntryNotFoundError:
+        return load()
 
 
 def _batches(hints: list[str]) -> list[list[str]]:
@@ -266,8 +271,8 @@ def calendar_lines(today: date, days: int = 15) -> list[str]:
 
 def _ask_model(timeout: int, **request) -> httpx.Response:
     options = {"temperature": 0, "num_ctx": 8192}
-    # kept loaded for 30 minutes: loading takes longer than writing the ticket
-    request |= {"model": os.getenv("LLM_MODEL", "qwen3:8b"), "keep_alive": "30m", "stream": False, "options": options}
+    # always kept loaded: loading takes longer than writing the ticket
+    request |= {"model": os.getenv("LLM_MODEL", "qwen3:8b"), "keep_alive": -1, "stream": False, "options": options}
     response = httpx.post(os.getenv("OLLAMA_URL", "http://localhost:11434") + "/api/chat", timeout=timeout, json=request)
     response.raise_for_status()
     return response
@@ -601,23 +606,3 @@ def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], lis
         if _has(written, word) and not _has(source, word):
             invented.append(word)
     return missing, invented + _made_up(source, ticket.details)
-
-
-# --- layout -----------------------------------------------------------------
-
-
-def render(ticket_id: int, ticket: Ticket, raised: datetime) -> str:
-    clock = f"{raised:%I:%M %p}".lstrip("0")
-    return "\n".join(
-        [
-            f"Ticket #{ticket_id}: {ticket.title}",
-            "",
-            f"Program: {ticket.project_code or 'not said'}",
-            f"Owner: {ticket.owner or 'not said'}",
-            f"Priority: {ticket.priority or 'not said'}",
-            f"Due: {f'{ticket.due_date:%a %d %b %Y}' if ticket.due_date else 'not said'}",
-            f"Raised: {raised:%a %d %b %Y}, {clock}",
-            "",
-            ticket.details,
-        ]
-    )

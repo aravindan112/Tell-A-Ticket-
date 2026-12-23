@@ -153,8 +153,8 @@ dialog[open]::backdrop{opacity:1}
 .talk{border-top:1px solid var(--line);padding-top:18px;display:grid;gap:12px}
 .message{display:flex;gap:9px;align-items:flex-start;max-width:88%}.message>div{min-width:0}.message.mine{margin-left:auto;text-align:right}
 .message.mine .said{background:var(--power-wash);border-radius:14px 4px 14px 14px;text-align:left}
-.composer{position:sticky;bottom:0;display:flex;gap:8px;align-items:flex-end;padding:12px 22px calc(12px + env(safe-area-inset-bottom));background:color-mix(in srgb,var(--card) 88%,transparent);backdrop-filter:blur(10px);border-top:1px solid var(--line)}
-.composer textarea{flex:1;min-height:42px;max-height:150px;field-sizing:content;resize:none}.composer .btn.icon{height:42px;width:42px;justify-content:center}
+.composer{position:sticky;bottom:0;display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;padding:12px 22px calc(12px + env(safe-area-inset-bottom));background:color-mix(in srgb,var(--card) 88%,transparent);backdrop-filter:blur(10px);border-top:1px solid var(--line)}
+.composer textarea{flex:1;min-height:42px;max-height:150px;field-sizing:content;resize:none}.composer .btn.icon{height:42px;width:42px;justify-content:center}.composer p{width:100%;margin-top:-2px}
 .spark{position:fixed;z-index:80;width:7px;height:7px;border-radius:50%;background:var(--tone);pointer-events:none}
 .inside h1{font-size:1.350rem;overflow-wrap:anywhere}.text{white-space:pre-line;overflow-wrap:anywhere}
 .steps{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;background:var(--wash);border-radius:11px;padding:3px}
@@ -181,6 +181,22 @@ label.btn{display:inline-flex;font-size:inherit}label.btn input{position:absolut
 #toasts{position:fixed;right:20px;bottom:20px;z-index:95;display:grid;gap:8px}
 .toast{background:var(--ink);color:var(--page);padding:11px 16px;border-radius:11px;box-shadow:var(--lift);animation:toast .35s var(--ease)}.toast.bad{background:var(--late);color:#fff}
 
+/* news: the bell, its list, the mark on a ticket and the message that pops up */
+#bell{position:absolute;top:26px;right:max(clamp(16px,2.600vw,36px),calc(100% - 1984px + 36px));z-index:5;width:40px;height:40px;justify-content:center}
+body:has(.hero) #bell{top:40px;margin-right:14px}
+.top{padding-right:52px}
+#bell .count{position:absolute;top:-6px;right:-6px;min-width:19px;padding:0 5px;border-radius:10px;font-size:.72rem;line-height:19px;text-align:center;background:var(--power-ink);color:#fff}
+.chip.fresh{background:var(--power-ink);color:#fff}
+:root[data-theme=dark] :is(#bell .count,.chip.fresh){background:var(--power);color:#04110e}
+.ticket{position:relative}.ticket.unread{border-color:var(--power)}.ticket .fresh{position:absolute;top:-7px;right:10px}
+.a-title .fresh{margin-right:7px}
+#news{margin:74px max(16px,2.600vw) auto auto;width:min(420px,94vw)}
+#news .inside{grid-template-columns:minmax(0,1fr);padding:16px;gap:12px}#news ul{list-style:none;margin:0 -8px;padding:0}#news li+li{border-top:1px solid var(--line)}#news div.item:hover{background:none}
+.gist{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+#news time{white-space:nowrap}
+.toast button{display:grid;gap:2px;min-width:0;width:100%}.toast:has(.gist){width:min(360px,100%);justify-self:end}
+.panel #toasts{bottom:130px}
+
 /* movement: plays when a view opens, never when live data arrives */
 @keyframes toast{from{opacity:0;translate:0 14px}}
 @keyframes rise{from{opacity:0;translate:0 14px}}
@@ -197,6 +213,8 @@ label.btn{display:inline-flex;font-size:inherit}label.btn input{position:absolut
   body{grid-template-columns:72px minmax(0,1fr)}#side{padding:18px 12px}.brand{padding:0 7px 16px}.brand span,.nav .wide,.nav .count.num:not(.chip),.who div{display:none}
   .nav{justify-content:center;position:relative}.nav .chip{position:absolute;top:-3px;right:-3px;padding:0 6px}.who{flex-direction:column;padding:0}}
 @media (max-width:860px){ /* phones: header on top, pages under the thumb */
+  #bell,body:has(.hero) #bell{position:fixed;top:4px;right:90px;margin:0;z-index:31;width:44px;height:44px;background:none;border-color:transparent;box-shadow:none;color:var(--side-soft)}
+  #bell svg.i{width:20px;height:20px}#bell .count{top:1px;right:1px}.top{padding-right:0}#news{margin:auto 0 0;width:100vw}.toast:has(.gist){width:auto;justify-self:stretch}.panel #toasts{bottom:150px}
   body{display:block}main{padding:70px 14px calc(156px + env(safe-area-inset-bottom))}
   input,select,textarea,label input,label select,label textarea{font-size:16px} /* smaller text makes iPhones zoom in */
   #side{position:static;height:auto;display:block;padding:0;background:none;overflow:visible}#side .traces,.who .face,.who div,main .wide.btn{display:none}

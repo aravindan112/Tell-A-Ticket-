@@ -156,7 +156,7 @@ def test_when_a_senior_leaves_another_hears_about_their_open_tickets(db):
     ticket_id, asha, ben = add(db, by="Chitra"), who(db, "Asha")["id"], who(db, "Ben")["id"]
     store.disconnect(db, who(db, "Chitra")["id"], asha, leave=True)
     store.set_status(db, ticket_id, "blocked", ben, "No clock board")
-    assert "Ben is blocked" in messages(db, "Asha")[-1]
+    assert lines(db, "Asha") == ["Ben marked this blocked: No clock board"]
 
 
 def test_joining_by_link_clears_an_earlier_request(db):
@@ -315,7 +315,7 @@ def test_new_ticket_and_edit_reach_the_owner(db):
     ticket_id = asha.post("/api/ticket", json=fields).json()["id"]
     assert messages(db, "Ben") == [None]  # None: the whole ticket, written when it is sent
     asha.put(f"/api/ticket/{ticket_id}", json=fields | {"priority": "P2"})
-    assert "Priority: P1 → P2" in messages(db, "Ben")[-1]
+    assert messages(db, "Ben") == [None, None] and lines(db, "Ben") == ["Asha changed Priority"]
     asha.put(f"/api/ticket/{ticket_id}", json=fields | {"priority": "P2", "owner": chitra})
     assert "You don't need to do it" in messages(db, "Ben")[-1] and messages(db, "Chitra") == [None]
     history = asha.get(f"/api/ticket/{ticket_id}").json()["history"]
@@ -334,6 +334,15 @@ def test_undelivered_note_is_about_the_present_owner(db):
     db.execute("UPDATE outbox SET problem = 'blocked the bot'")
     db.commit()
     assert state() == "blocked"
+
+
+def test_a_comment_still_on_its_way_is_not_reported_as_an_undelivered_ticket(db):
+    ticket_id, asha = add(db), browser(db, "Asha")
+    store.set_card(db, ticket_id, who(db, "Ben")["id"], message_id=5)  # he has the ticket already
+    db.execute("UPDATE outbox SET sent_at = 'now'")
+    db.commit()
+    asha.post(f"/api/ticket/{ticket_id}/comment", json={"text": "Any update?"})
+    assert asha.get(f"/api/ticket/{ticket_id}").json()["undelivered"] is None
 
 
 def test_change_waiting_in_telegram_is_dropped_when_the_ticket_changes_here(db):
@@ -357,8 +366,8 @@ def test_full_disk_refuses_files(db, monkeypatch):
 def test_comment_reaches_the_other_person_only(db):
     ticket_id = add(db)
     browser(db, "Ben").post(f"/api/ticket/{ticket_id}/comment", json={"text": "Which clock?"})
-    assert messages(db, "Asha") == [f"Ben on ticket #{ticket_id} (Fix clock): Which clock?"]
-    assert messages(db, "Ben") == [None] and messages(db, "Chitra") == []
+    assert lines(db, "Asha") == ["Ben: Which clock?"]
+    assert lines(db, "Ben") == ["Asha assigned it to you"] and messages(db, "Chitra") == []
 
 
 def test_file_comes_back_unchanged_and_web_pages_are_only_downloaded(db):
@@ -380,3 +389,85 @@ def test_page_is_told_only_when_something_changed(db):
     assert asha.get(f"/api/board?version={version}").status_code == 204
     store.comment(db, ticket_id, "Started", who(db, "Ben")["id"])
     assert asha.get(f"/api/board?version={version}").status_code == 200
+
+
+# --- news -------------------------------------------------------------------
+
+
+def lines(db, name):
+    return [item["line"] for item in browser(db, name).get("/api/board").json()["news"]]
+
+
+def say(db, name, ticket_id, text):
+    assert browser(db, name).post(f"/api/ticket/{ticket_id}/comment", json={"text": text}).status_code == 200
+
+
+def test_news_is_one_line_per_ticket_newest_first_in_plain_words(db):
+    first, second = add(db, title="Clock"), add(db, title="Board")
+    say(db, "Asha", first, "Which clock?")
+    news = browser(db, "Ben").get("/api/board").json()["news"]
+    assert [(item["ticket"], item["title"], item["line"]) for item in news] == [
+        (first, "Clock", "Asha: Which clock?"), (second, "Board", "Asha assigned it to you")]  # fmt: skip
+    store.set_status(db, second, "done", who(db, "Ben")["id"])
+    store.add_file(db, first, "plan.pdf", b"x", who(db, "Ben")["id"])
+    assert lines(db, "Asha") == ["Ben added plan.pdf", "Ben finished this"]
+
+
+def test_reading_a_ticket_clears_it_for_that_person_only_and_looking_up_does_not(db):
+    first, second = add(db, by="Chitra"), add(db, by="Chitra")
+    say(db, "Asha", first, "When?")
+    ben = browser(db, "Ben")
+    ben.get(f"/api/ticket/{first}")
+    assert len(lines(db, "Ben")) == 2
+    assert ben.post("/api/read", json={}).status_code == 422  # an empty request must not clear everything
+    ben.post("/api/read", json={"ticket": first})
+    assert lines(db, "Ben") == ["Chitra assigned it to you"] and lines(db, "Chitra") == ["Asha: When?"]
+    ben.post("/api/read", json={"ticket": None})
+    assert lines(db, "Ben") == [] and lines(db, "Chitra") == ["Asha: When?"]
+
+
+def test_news_about_a_ticket_no_longer_theirs_shows_only_what_they_were_told(db):
+    ticket_id = add(db, title="Clock")
+    store.assign(db, ticket_id, who(db, "Chitra"), who(db, "Asha")["id"])
+    say(db, "Chitra", ticket_id, "Secret answer")
+    answer = browser(db, "Ben").get("/api/board")
+    assert [(item["title"], item["who"]) for item in answer.json()["news"]] == [(None, None)]
+    assert "You don't need to do it" in answer.json()["news"][0]["line"] and "Secret" not in answer.text
+    browser(db, "Ben").post("/api/read", json={"ticket": ticket_id})
+    assert lines(db, "Ben") == []
+
+
+def test_reading_on_one_device_reaches_the_others_and_nobody_else(db):
+    add(db)
+    ben, asha = browser(db, "Ben"), browser(db, "Asha")
+    mine, theirs = ben.get("/api/board").json()["version"], asha.get("/api/board").json()["version"]
+    browser(db, "Ben").post("/api/read", json={"ticket": None})
+    assert ben.get(f"/api/board?version={mine}").json()["news"] == []
+    assert asha.get(f"/api/board?version={theirs}").status_code == 204
+
+
+def test_an_admin_who_joined_the_thread_hears_the_answer_and_nobody_else_does(db):
+    ticket_id = add(db, by="Chitra")
+    store.change_person(db, who(db, "Chandra")["id"], "Chandra", "admin", "", "")  # sees it, but never joined in
+    say(db, "Asha", ticket_id, "Which clock?")
+    say(db, "Ben", ticket_id, "The 100 MHz one")
+    assert lines(db, "Asha") == lines(db, "Chitra") == ["Ben: The 100 MHz one"]
+    assert messages(db, "Chandra") == []
+
+
+def test_page_names_only_those_who_will_get_the_message_in_telegram(db):
+    ticket_id = add(db, by="Chitra")
+    tells = lambda name: browser(db, name).get(f"/api/ticket/{ticket_id}").json()["tells"]
+    assert tells("Ben") == ["Chitra"]
+    say(db, "Asha", ticket_id, "Looking")
+    assert tells("Ben") == ["Asha", "Chitra"]
+    db.execute("UPDATE people SET telegram_id = NULL WHERE name = 'Chitra'")
+    db.commit()
+    assert tells("Ben") == ["Asha"]
+
+
+def test_employee_gets_the_name_of_an_admin_who_wrote_on_their_ticket(db):
+    ticket_id = add(db, by="Chitra")
+    say(db, "Asha", ticket_id, "Looking")
+    store.assign(db, ticket_id, who(db, "Ben"), who(db, "Chitra")["id"])
+    assert "Asha" in {p["name"] for p in browser(db, "Ben").get("/api/board").json()["people"]}

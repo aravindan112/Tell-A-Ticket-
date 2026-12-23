@@ -12,21 +12,17 @@ You send a voice note:
 
 > "Meera, on the ORION board J3 pin 14 is not giving any output at 3.3 volts. Please check it and update the self-test script by Thursday, high priority."
 
-The bot answers with what it heard, and this:
+The bot answers with one message:
 
 ```
 Ticket #12: Check J3 pin 14 and update self-test script
-
-Program: ORION
-Owner: Meera
-Priority: P1
-Due: Thu 24 Dec 2026
-Raised: Wed 23 Dec 2026, 4:20 PM
+Meera · P1 · due Thu 24 Dec · ORION
 
 J3 pin 14 on the ORION board is not giving any output at 3.3 V.
 Find the cause, then update the self-test script.
 
 Meera has 2 open tickets right now.
+What I heard: (tap to open)
 
 [Send to Meera]  [Edit]  [Reassign]  [Cancel]
 ```
@@ -38,7 +34,8 @@ Tap **Send** and Meera gets it privately, with **Start**, **Blocked** and **Done
 - **Hears technical speech.** It knows about 170 electronics terms and your team's names, and learns new ones from a text file. Names are matched by sound, so "Laxmi" finds Lakshmi.
 - **Never guesses.** If you didn't say a priority or a due date, it asks. If a name fits two people, it asks which one.
 - **Checks itself.** Ordinary code, not the AI model, works out dates and priorities and compares the ticket with what you said. A number, name or "not" that got lost is flagged with ⚠️ before you send.
-- **Keeps both sides informed.** Status changes, comments, photos and files travel between Telegram and the dashboard, and reach the other person within seconds.
+- **Keeps the chat short.** Each ticket is one message in your chat, however much happens to it. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
+- **Keeps everyone informed.** Status changes, comments, photos and files travel between Telegram and the dashboard within seconds. A comment reaches the person who raised the ticket, its owner, and anyone else who joined the conversation. The dashboard has a bell with what you haven't seen yet.
 - **Survives bad connections.** Every tap is saved before anything is sent, and unsent messages are retried until they arrive.
 
 | Board | Ticket and discussion |
@@ -118,6 +115,8 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 **Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works for 10 minutes; that phone or computer then stays signed in for 30 days. **Sign out** ends your sign-in on all your devices.
 
 **Add people.** They open the bot and press **Start**, and an admin approves them on the Team page. Or an admin adds them there and sends them their one-time link. For many at once, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
+
+**Make someone an admin.** On the Team page, change their role to **Admin**. It works at once, and you can change it back the same way. Admins see every ticket and can manage the team.
 
 **Someone lost their phone.** Open that person on the Team page and tap **Disconnect phone**. The old phone and browser stop working at once.
 

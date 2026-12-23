@@ -328,13 +328,14 @@ function markTab() {
 
 function card(ticket, n) {
   return h("article.ticket.rise", {
-    "data-id": ticket.id, class: ticket.status, tabindex: 0, role: "button", style: { "--n": Math.min(n, 10) },
+    "data-id": ticket.id, class: `${ticket.status}${unread(ticket.id) ? " unread" : ""}`, tabindex: 0, role: "button", style: { "--n": Math.min(n, 10) },
     onpointerdown: (event) => pickUp(event, ticket), onclick: () => openTicket(ticket.id),
     onkeydown: press(() => openTicket(ticket.id)),
   },
     h(".row", h("span.id", `#${ticket.id}`), ticket.project && h("span.chip.code", ticket.project), h("span.grow"), urgency(ticket.priority)),
     h("h3", ticket.title),
     ticket.status === "blocked" && h("p.why", icon("stop"), ticket.reason || "No reason given yet"),
+    newMark(ticket.id),
     h(".row", dueChip(ticket) || h("span.small.soft", ticket.status === "done" ? "" : "No due date"), h("span.grow"), face(ticket.owner)));
 }
 
@@ -445,12 +446,12 @@ function list() {
   const value = COLUMNS.find(([key]) => key === sort.by)[2];
   const all = shown().sort((a, b) => isOpen(b) - isOpen(a) || (value(a) < value(b) ? -1 : value(a) > value(b) ? 1 : 0) * (sort.down ? -1 : 1));
   const tickets = whole ? all : all.slice(0, LIST_SHOWN);
-  return [heading("All tickets", h("a.btn", { href: "/export.csv", download: true }, icon("export"), "Export for Excel")), filterBar(),
+  return [heading(viewName("list"), h("a.btn", { href: "/export.csv", download: true }, icon("export"), "Export for Excel")), filterBar(),
     h(".box.sheet.tickets", h("table",
       h("thead", h("tr", COLUMNS.map(([key, label]) => h("th", { "aria-sort": sort.by === key ? (sort.down ? "descending" : "ascending") : undefined },
         h("button", { onclick: () => { sort = { by: key, down: sort.by === key && !sort.down }; draw(); } }, label, sort.by === key ? (sort.down ? " ↓" : " ↑") : ""))))),
       h("tbody", tickets.map((ticket) => h("tr", { "data-id": ticket.id, tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
-        h("td.a-id", h("span.id", `#${ticket.id}`)), h("td.a-title", ticket.title), h("td", statusChip(ticket.status)), h("td", urgency(ticket.priority) || h("span.soft.wide", "Not set")),
+        h("td.a-id", h("span.id", `#${ticket.id}`)), h("td.a-title", newMark(ticket.id), ticket.title), h("td", statusChip(ticket.status)), h("td", urgency(ticket.priority) || h("span.soft.wide", "Not set")),
         h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td", ticket.project && h("span.chip.code", ticket.project)),
         h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
       all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
@@ -620,7 +621,7 @@ async function openTicket(id) {
   if (wanted !== id) return; // they closed it or opened another one meanwhile
   if (!ticket) return void (panel.open && panel.dataset.id === String(id) && !offline && panel.close()); // it went to someone else
   const same = panel.dataset.id === String(id), reading = same && panel.open, scrolled = panel.scrollTop, fresh = JSON.stringify(ticket);
-  if (reading && panel.dataset.shown === fresh) return; // nothing new, so don't disturb someone who is reading
+  if (reading && panel.dataset.shown === fresh) return readOpen(); // nothing new, so don't disturb someone who is reading
   const talk = ticket.history.filter((line) => ["comment", "file"].includes(line.kind)), talked = reading ? panel.querySelectorAll(".message").length : talk.length;
   panel.dataset.shown = fresh;
   panel.dataset.id = id;
@@ -653,7 +654,9 @@ async function openTicket(id) {
     if (reading) inside.querySelectorAll("details").forEach((part, i) => (part.open = unfolded[i]));
     old.replaceWith(inside);
     present(panel, label);
+    $("tells").textContent = tellsText(ticket.tells);
   }
+  readOpen();
   if (reading) panel.scrollTop = talked < talk.length ? panel.scrollHeight : scrolled;
   else panel.focus(), (panel.scrollTop = 0);
 }
@@ -662,7 +665,7 @@ async function openTicket(id) {
 function discussion(ticket) {
   const talk = ticket.history.filter((line) => ["comment", "file"].includes(line.kind));
   return h("section.talk", { "aria-label": "Discussion" }, h("h2", "Discussion"),
-    !talk.length && h("p.soft.small", "No messages yet. Ask a question or add a file. The other person gets it on Telegram and can reply from there."),
+    !talk.length && h("p.soft.small", "No messages yet. Ask a question or add a file."),
     talk.map((line) => h(".message", { class: line.who === data.me.id ? "mine" : "" }, line.who !== data.me.id && face(line.who),
       h("div", h(".small.soft", line.who === data.me.id ? "You" : nameOf(line.who), ", ", since(line.at)), line.file ? attachment(line) : h(".said", line.text)))));
 }
@@ -679,10 +682,13 @@ function composer(ticket) {
   };
   return h("form.composer", { onsubmit: submit },
     h("label.btn.icon", { "data-tip": "Attach files" }, h("input", { name: "files", type: "file", multiple: true, "aria-label": "Attach files", onchange: (event) => upload(ticket.id, event.target) }), icon("clip")),
-    h("textarea", { name: "words", rows: 1, maxlength: 4000, "aria-label": "Message", placeholder: "Write a message",
+    h("textarea", { name: "words", rows: 1, maxlength: 4000, "aria-label": "Message", "aria-describedby": "tells", placeholder: "Write a message",
       onkeydown: (event) => event.key === "Enter" && !event.shiftKey && matchMedia("(pointer: fine)").matches && (event.preventDefault(), event.target.form.requestSubmit()) }),
-    h("button.btn.main.icon", { "aria-label": "Send message" }, icon("send")));
+    h("button.btn.main.icon", { "aria-label": "Send message" }, icon("send")),
+    h("p.small.soft", { id: "tells" }, tellsText(ticket.tells)));
 }
+
+const tellsText = (names) => names.length ? `${new Intl.ListFormat("en-GB").format(names)} ${names.length > 1 ? "get" : "gets"} this in Telegram` : "Nobody else gets this in Telegram";
 
 function attachment(line) {
   const address = `/api/file/${line.file}`, picture = /\.(png|jpe?g|gif|webp)$/i.test(line.text);
@@ -741,6 +747,72 @@ function openForm(ticket) {
   form.querySelector(ticket && !ticket.owner ? "[name=owner]" : "[name=title]").focus();
 }
 
+// --- news: what happened that they haven't seen ------------------------------
+
+let announced = null; // ids of news that has had its message, or was there when the page opened
+
+const unread = (id) => data.news.some((item) => item.ticket === id);
+const newMark = (id) => unread(id) && h("span.chip.fresh", "New");
+/** The ticket they are looking at right now. */
+const watched = () => (!document.hidden && $("panel").open ? Number($("panel").dataset.id) : null);
+
+/** `ticket` null: all of it. The page changes at once, and the server tells their other devices. */
+function markRead(ticket) {
+  data.news = ticket === null ? [] : data.news.filter((item) => item.ticket !== ticket);
+  drawNews();
+  update();
+  send("/api/read", "POST", { ticket });
+}
+
+const readOpen = () => unread(watched()) && markRead(watched());
+
+/** The bell, the tab's title and the list if it is open. */
+function drawNews() {
+  const count = data.news.length, bell = $("bell"), badge = bell.querySelector(".count");
+  bell.hidden = false;
+  bell.setAttribute("aria-label", count ? `Notifications, ${plural(count, "ticket")} with news` : "Notifications, nothing new");
+  badge.hidden = !count;
+  badge.textContent = count > 99 ? "99+" : String(count);
+  retitle();
+  if ($("news").open) fillNews();
+}
+
+const retitle = () => (document.title = `${data.news.length ? `(${data.news.length}) ` : ""}${viewName(place().view)} · ${COMPANY}`);
+
+function fillNews() {
+  const box = $("news"), had = box.contains(document.activeElement), on = document.activeElement.dataset.id;
+  box.replaceChildren(h(".inside",
+    h(".row", h("h2.grow", "Notifications"), data.news.length > 0 && h("button.btn", { onclick: () => markRead(null) }, "Mark all as read"),
+      h("button.btn.icon", { onclick: () => box.close(), "aria-label": "Close" }, icon("close"))),
+    data.news.length ? h("ul", data.news.map((item) => h("li", item.title === null
+      ? h(".item", h("span.grow", item.line, h(".small.soft", since(item.at))), h("button.btn", { "data-id": `news-${item.ticket}`, onclick: () => markRead(item.ticket) }, "Mark read"))
+      : h("button.item", { "data-id": `news-${item.ticket}`, onclick: () => openNews(item) }, h("span", { "aria-hidden": "true" }, face(item.who)),
+        h("span.grow", h("span.gist", item.line), h("span.row.small.soft", h("span.cut.grow", `#${item.ticket} ${item.title}`), since(item.at))))))
+    ) : h("p.soft", "Nothing new. You're all caught up.")));
+  if (had) (box.querySelector(`[data-id="${on}"]`) || box.querySelector("button")).focus(); // the list was rebuilt under them
+}
+
+function openNews(item) {
+  $("news").close();
+  openTicket(item.ticket);
+}
+
+/** A short message for news that arrives while they are on the page, once each. */
+function announce() {
+  if (document.hidden || $("form").open) return; // said when they are back
+  const fresh = data.news.filter((item) => !announced.has(item.id));
+  fresh.forEach((item) => announced.add(item.id));
+  if ($("news").open) return;
+  for (const item of fresh.filter((item) => item.ticket !== watched()).slice(0, 3)) {
+    const words = [h("span.gist", item.line), item.title !== null && h("span.small.cut", `#${item.ticket} ${item.title}`)];
+    const toast = say(item.title === null ? h("div", words) : h("button", { onclick: () => { toast.remove(); openNews(item); } }, words), false, true);
+    const leave = () => setTimeout(() => (toast.matches(":hover, :focus-within") ? leave() : toast.remove()), 8000);
+    leave();
+  }
+}
+
+$("bell").addEventListener("click", () => (present($("news"), "Notifications"), fillNews()));
+
 // --- frame, live updates and movement ---------------------------------------
 
 const VIEWS = {
@@ -749,6 +821,7 @@ const VIEWS = {
 };
 
 const ADMIN_VIEWS = ["people", "team"];
+const viewName = (view) => (view === "list" && !data.me.admin ? "My tickets" : VIEWS[view][0]);
 
 function sideBar(view) {
   const open = data.tickets.filter(isOpen).length;
@@ -757,8 +830,8 @@ function sideBar(view) {
   $("side").replaceChildren(...[
     drawing("0 0 224 400", "traces", [...traces, ...pads]),
     h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),
-    h("nav", { "aria-label": "Pages" }, Object.entries(VIEWS).filter(([key]) => data.me.admin || !ADMIN_VIEWS.includes(key)).map(([key, [label, , short]]) =>
-      h("button.nav", { "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": label + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", label), h("span.short", short), key === "board" && h("span.count.num", String(open)), key === "team" && data.asking > 0 && h("span.chip.blocked.count.num", { "data-tip": "Waiting for approval" }, String(data.asking))))),
+    h("nav", { "aria-label": "Pages" }, Object.entries(VIEWS).filter(([key]) => data.me.admin || !ADMIN_VIEWS.includes(key)).map(([key, [, , short]]) =>
+      h("button.nav", { "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": viewName(key) + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", viewName(key)), h("span.short", short), key === "board" && h("span.count.num", String(open)), key === "team" && data.asking > 0 && h("span.chip.blocked.count.num", { "data-tip": "Waiting for approval" }, String(data.asking))))),
     h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", data.me.admin ? "Admin" : "Employee")),
       h("button", { onclick: () => { const dark = document.documentElement.dataset.theme !== "dark"; setTheme(dark ? "dark" : "light"); localStorage.theme = dark ? "dark" : "light"; }, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
       h("button", { onclick: async () => (await send("/logout", "POST", {})) && location.reload(), "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))),
@@ -801,8 +874,8 @@ function draw({ enter = false, from = null, news = false } = {}) {
     bar.before(...fresh.slice(0, at)), bar.after(...fresh.slice(at + 1));
     stale = true; // the bar itself catches up when they leave the box
   } else main.replaceChildren(...fresh);
-  document.title = `${VIEWS[view][0]} · ${COMPANY}`;
-  if (scroll) main.querySelector(".board").scrollLeft = scroll;
+  retitle();
+  if (scroll && view === "board") main.querySelector(".board").scrollLeft = scroll;
   if (focused && !inBar) document.querySelector(focused)?.focus({ preventScroll: true });
   hideTip();
   if (view === "board") markTab();
@@ -870,10 +943,11 @@ const send = (path, method, body) => request(path, { method, headers: { "content
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 let question = null; // the request that is waiting for news
 
-/** Keeps one request open that the server answers when something changes. A hidden tab asks nothing. */
+/** Keeps one request open that the server answers when something changes. */
 async function follow() {
   for (;;) {
-    if (document.hidden) await new Promise((seen) => document.addEventListener("visibilitychange", seen, { once: true }));
+    // a hidden tab looks only once a minute, enough to keep the count in its title
+    if (document.hidden) await new Promise((seen) => (document.addEventListener("visibilitychange", seen, { once: true }), setTimeout(seen, 60000)));
     question = new AbortController();
     const limit = setTimeout(() => question.abort(), 40000);
     const latest = await request(`/api/board?version=${encodeURIComponent(data?.version || "")}`, { signal: question.signal });
@@ -887,10 +961,14 @@ async function follow() {
 function show(latest) {
   const first = !data;
   data = latest;
+  announced ??= new Set(data.news.map((item) => item.id));
+  readOpen(); // a reply to the ticket in front of them never counts as unread
   if (place().view === "team") loadTeam();
   else crew = null;
   if (first) (lastView = place().view), draw({ enter: true });
   else update();
+  drawNews();
+  announce();
   const asked = Number(new URLSearchParams(location.search).get("ticket")); // a link the bot made for one ticket
   if (first && asked) history.replaceState(null, "", `/${location.hash}`), openTicket(asked);
   if (!first && !$("form").open) refreshPanel();
@@ -936,12 +1014,17 @@ function showTip(event) {
 addEventListener("pointerover", showTip);
 addEventListener("focusin", showTip);
 addEventListener("scroll", hideTip, true);
-for (const dialog of [$("panel"), $("form")]) {
+for (const dialog of [$("panel"), $("form"), $("news")]) {
   // a click beside it closes a ticket, but never a form that may hold something typed
   dialog.addEventListener("click", (event) => event.target === dialog && !dialog.querySelector("form:not(.composer)") && dialog.close());
   dialog.addEventListener("close", () => (hideTip(), lift()));
 }
-$("panel").addEventListener("close", () => (wanted = null));
+$("panel").addEventListener("close", () => {
+  wanted = null;
+  // opening unread news redraws the card they came from, so the dialog has nothing to hand focus back to
+  const on = document.activeElement; // the browser may not have moved it out of the closed panel yet
+  if (on === document.body || $("panel").contains(on)) $("main").querySelector(`[data-id="${$("panel").dataset.id}"]`)?.focus({ preventScroll: true });
+});
 $("form").addEventListener("close", refreshPanel); // it wasn't updated while the form was over it
 addEventListener("keydown", (event) => {
   if (event.target.matches("input,textarea,select") || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) return;
@@ -950,7 +1033,11 @@ addEventListener("keydown", (event) => {
 });
 
 // a phone that wakes up holds a dead connection, so ask again at once
-document.addEventListener("visibilitychange", () => !document.hidden && question?.abort("awake"));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (data) data.version = ""; // ask for everything, so nothing read on another device meanwhile is announced
+  question?.abort("awake");
+});
 addEventListener("online", () => question?.abort("awake"));
 setInterval(() => document.querySelectorAll("time").forEach((one) => (one.textContent = ago(one.dataset.at))), 60000); // asks the server nothing
 follow();

@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+import html
 import io
 import json
 import logging
@@ -12,9 +13,10 @@ import sqlite3
 import sys
 import threading
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
+import httpx
 from dotenv import load_dotenv
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, Update
 from telegram.constants import ChatAction
@@ -29,6 +31,7 @@ from telegram.ext import (
     TypeHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 import store
 import ticket as tk
@@ -40,13 +43,17 @@ MAX_FILE = 20_000_000  # Telegram lets bots fetch files up to 20 MB
 MAX_SECONDS = 600  # longer notes could overflow the model's 8192-token window and lose text
 NAMES_SHOWN = 24  # Telegram refuses a message with more than 100 buttons
 CHECK_SECONDS = 3
+DRAFT_ACTIONS = ("confirm", "edit", "cancel", "who", "pick")
+CARD_MOST = 3900  # Telegram refuses a message over 4096 characters, and counts some emoji twice
+CUT = "… (the rest is on the dashboard)"
+TIMERS = set()  # asyncio forgets tasks nobody holds
 WORK_STATUS = {"start": "in_progress", "blocked": "blocked", "done": "done"}
 # questions the bot asks; a reply to one of them says what the answer is for
 CHANGE, WAITING, WHO, NOT_HEARD = "What should change?", "What are you waiting on?", "Who should do this?", "I didn't hear a "
 BLOCKED = "blocked the bot"
 MODELS = asyncio.Lock()  # the graphics card fits one note at a time; others wait their turn
 WRITING = defaultdict(asyncio.Lock)  # by ticket: corrections are applied one after the other, never to an old version
-SENDING = asyncio.Lock()
+SENDING = asyncio.Lock()  # whoever sends, moves or removes a card holds this, so none is sent twice
 
 
 def help_text(me: sqlite3.Row) -> str:
@@ -65,17 +72,6 @@ def keyboard(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton(text, callback_data=data) for text, data in row] for row in rows])
 
 
-def work_buttons(ticket_id: int, status: str) -> InlineKeyboardMarkup:
-    if status == "done":
-        return keyboard([("Reopen", f"start:{ticket_id}"), ("Open on dashboard", f"open:{ticket_id}")])
-    work = [(name, f"{name.lower()}:{ticket_id}") for name in ("Start", "Blocked", "Done")]
-    return keyboard(work, [("View and discuss on dashboard", f"open:{ticket_id}")])
-
-
-def sent_buttons(ticket_id: int) -> InlineKeyboardMarkup:
-    return keyboard([("Edit", f"change:{ticket_id}"), ("Cancel ticket", f"withdraw:{ticket_id}")])
-
-
 async def say(context: Context, telegram_id: int, text: str, **last) -> Message:
     """Telegram refuses messages over 4096 characters, so split; buttons go on the last part."""
     parts = [text[i : i + 4000] for i in range(0, len(text), 4000)]
@@ -92,83 +88,383 @@ async def quietly(call) -> None:
         log.info("Skipped a cosmetic Telegram call: %s", error)
 
 
-def when(iso: str) -> str:
-    moment = datetime.fromisoformat(iso)
-    return f"{moment:%a %d %b %Y}, {f'{moment:%I:%M %p}'.lstrip('0')}"
-
-
 def invite_link(context_or_app, person: sqlite3.Row) -> str:
     return f"https://t.me/{context_or_app.bot.username}?start={person['invite_code']}"
+
+
+# --- the card ---------------------------------------------------------------
+# Each person has one message about a ticket. It is written from the database alone, so it can be written again at any time.
+
+
+def clip(text: str, most: int, cut: str = CUT) -> str:
+    return text if len(text) <= most else text[: max(most - len(cut), 0)] + cut
+
+
+def esc(text: str) -> str:
+    return html.escape(text, quote=False)
+
+
+def who(db: sqlite3.Connection, viewer: sqlite3.Row, person_id: int) -> str:
+    return "You" if person_id == viewer["id"] else store.name(db, person_id)
+
+
+def editing(viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
+    """Their change to a sent ticket is waiting to be saved. Changes from before this was noted are the requester's."""
+    by = row["revision"] and json.loads(row["revision"]).get("by", row["requester_id"])
+    return by == viewer["id"] and store.may_edit(viewer, row)
+
+
+def moved_on(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
+    """Someone else has added to the ticket since their waiting change was written, so that is what they are looking at."""
+    seen = json.loads(row["revision"]).get("seen", 0)
+    return bool(db.execute("SELECT 1 FROM history WHERE ticket_id = ? AND id > ? AND person_id != ?", (row["id"], seen, viewer["id"])).fetchone())
+
+
+def history(db: sqlite3.Connection, ticket_id: int) -> list[sqlite3.Row]:
+    """Newest first."""
+    return db.execute("SELECT * FROM history WHERE ticket_id = ? ORDER BY id DESC", (ticket_id,)).fetchall()
+
+
+def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines: list[sqlite3.Row]) -> str:
+    """The newest thing that happened. It is the first line, which is what a phone's notification shows."""
+    line = lines[0]
+    by, kind, text = line["person_id"], line["kind"], line["text"]
+    name, mine = who(db, viewer, by), by == viewer["id"]
+    blocked = "You're blocked" if mine else f"{name} is blocked"
+    if kind == "comment":
+        if row["status"] == "blocked" and by == row["owner_id"] and text == row["blocked_reason"]:
+            return f"⛔ {blocked}: {text}"
+        return f"{name}: {text}" if mine else f"💬 {name}: {text}"
+    if kind == "file":
+        return f"📎 {name} added a file: {text}"
+    if kind == "edited":
+        return f"✏️ {name} changed it: {text}"
+    if kind == "assigned":
+        to = text.removeprefix("assigned it to ")
+        if row["owner_id"] == viewer["id"]:
+            return "📌 You took this" if mine else f"🔔 New from {name}"
+        return f"➡️ {name} sent it to {to}"
+    if kind == "status":
+        label, _, reason = text.removeprefix("moved it to ").partition(": ")
+        if label == store.LABELS["blocked"]:
+            return f"⛔ {blocked}" + (f": {reason}" if reason else "")
+        if label == store.LABELS["in_progress"]:
+            before = next((old["text"] for old in lines[1:] if old["kind"] == "status"), "")
+            return f"▶️ {name} {'reopened' if before.endswith(store.LABELS['done']) else 'started'} this"
+        said = {store.LABELS["done"]: f"✅ {name} finished this", store.LABELS["cancelled"]: f"✖️ {name} cancelled this"}
+        return said.get(label, f"{name} moved it to {label}")
+    return "You raised this" if mine else f"🔔 New from {name}"
+
+
+def facts(t: tk.Ticket, *first_and_last: str | None) -> str:
+    first, last = first_and_last
+    due = t.due_date and f"due {t.due_date:%a} {t.due_date.day} {t.due_date:%b}"
+    return " · ".join(filter(None, [first, t.priority, due, t.project_code, last]))
+
+
+def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str, InlineKeyboardMarkup | None] | None:
+    """What this person's message about the ticket says now, as HTML, and its buttons. None if they may not have one."""
+    db = context.bot_data["db"]
+    row = store.get(db, ticket_id)
+    if not store.may_see(viewer, row) or row["status"] == "draft" and row["requester_id"] != viewer["id"]:
+        return None
+    if row["status"] == "draft" and not row["ticket"]:
+        heard = f"Heard, for ticket #{ticket_id}:\n{clip(row['source'], CARD_MOST)}\n\n"
+        if WRITING[ticket_id].locked():
+            return esc(heard + "Writing the ticket…"), None
+        return esc(heard + "I couldn't write this ticket yet. Reply \"try again\", or cancel it."), keyboard([("Cancel", f"cancel:{ticket_id}")])
+    if row["status"] == "draft" or editing(viewer, row):
+        return draft_card(db, row, viewer)
+    if not row["ticket"]:
+        return esc(f"Ticket #{ticket_id} was cancelled."), None
+
+    t = tk.Ticket.model_validate_json(row["ticket"])
+    lines = history(db, ticket_id)
+    first = clip(latest(db, row, viewer, lines), 600) if lines else ""
+    title = f"Ticket #{ticket_id}: {clip(t.title, 200)}"
+    head = f"{esc(first)}\n<b>{esc(title)}</b>".lstrip()
+    mine = row["owner_id"] == viewer["id"]
+    if row["status"] not in store.OPEN:
+        reopen = mine and row["status"] == "done"
+        return head, keyboard([("Reopen", f"start:{ticket_id}")]) if reopen else None
+
+    owner = row["owner_id"] and store.person(db, row["owner_id"])
+    other = f"From {store.name(db, row['requester_id'])}" if mine and row["requester_id"] != viewer["id"] else None
+    shown_owner = other or (store.name(db, row["owner_id"]) if row["owner_id"] else None)
+    about = facts(t, shown_owner, store.LABELS[row["status"]])
+
+    thread = [line for line in lines[1:] if line["kind"] in ("comment", "file")][:3]
+    thread = [
+        f"{who(db, viewer, line['person_id'])}{' added a file' * (line['kind'] == 'file')}: {clip(' '.join(line['text'].split()), 120, '…')}"
+        for line in reversed(thread)
+    ]
+    extra = []
+    if owner and not owner["telegram_id"] and owner["invite_code"] and store.may_edit(viewer, row):
+        extra.append(f"{owner['name']} hasn't joined yet. Forward them this link:\n{invite_link(context, owner)}")
+    elif owner and not mine and store.may_edit(viewer, row):
+        sent = db.execute(
+            "SELECT problem FROM outbox WHERE ticket_id = ? AND person_id = ? AND text IS NULL ORDER BY id DESC", (ticket_id, owner["id"])
+        ).fetchone()
+        if sent and sent["problem"] == BLOCKED:
+            extra.append(f"⚠️ {owner['name']} has blocked the bot. Please tell them yourself.")
+
+    rows = []
+    if mine:
+        work = (("Start", "in_progress"), ("Blocked", "blocked"), ("Done", "done"))
+        rows.append([(name, f"{name.lower()}:{ticket_id}") for name, status in work if status != row["status"]])
+    if row["status"] == "new" and store.may_edit(viewer, row):
+        extra.append(f"{WHO} Tap a name, or reply with one.")
+        rows += name_buttons(db, viewer, f"give:{ticket_id}")
+    if row["requester_id"] == viewer["id"]:
+        rows.append([("Edit", f"change:{ticket_id}"), ("Cancel ticket", f"withdraw:{ticket_id}")])
+    rows.append([("Open on dashboard", f"open:{ticket_id}")])
+
+    after = "".join(f"\n\n{esc(part)}" for part in ["\n".join(thread), *extra] if part)
+    room = CARD_MOST - len(first) - len(title) - len(about) - len(after)
+    details = f"\n<blockquote expandable>{esc(clip(t.details, room))}</blockquote>" if t.details else ""
+    return f"{head}\n{esc(about)}{details}{after}", keyboard(*rows)
+
+
+def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) -> tuple[str, InlineKeyboardMarkup]:
+    """A new ticket to check before it is sent, or a change to a sent one before it is saved."""
+    ticket_id, is_draft = row["id"], row["status"] == "draft"
+    pending = None if is_draft else json.loads(row["revision"])
+    t = tk.Ticket.model_validate_json(row["ticket"] if is_draft else pending["ticket"])
+    note = json.loads((row["note"] if is_draft else pending.get("note")) or "{}")
+    owner = store.match(store.people(db), t.owner)
+    moved = not is_draft and tk.Ticket.model_validate_json(row["ticket"]).owner != t.owner
+
+    checks = []
+    if not is_draft:
+        different = tk.changes(tk.Ticket.model_validate_json(row["ticket"]), t)
+        checks.append(clip("\n".join(["Changed, not saved yet:", *(f"• {line}" for line in different)]), 600))
+    if note.get("missing"):
+        checks.append(clip(f"⚠️ Heard, but not in the ticket: {', '.join(note['missing'])}", 400))
+    if note.get("invented"):
+        checks.append(clip(f"⚠️ In the ticket, but not heard: {', '.join(note['invented'])}", 400))
+    if t.owner and not owner:
+        then = "I'll ask when you confirm." if is_draft else "It stays with the same person."
+        checks.append(f"⚠️ I can't tell who should do it from “{clip(t.owner, 100)}”. {then}")
+    task = t.title != "No task heard"  # the title the prompt in ticket.py asks for
+    unsaid = [name for name, value in (("task", task), ("priority", t.priority), ("due date", t.due_date)) if not value]
+    if unsaid and is_draft:
+        checks.append(f"Not heard: {', '.join(unsaid)}. Reply to add {'them' if len(unsaid) > 1 else 'it'}, or send it as it is.")
+    if owner and (is_draft or moved):
+        checks.append(workload(db, owner))
+
+    title = f"Ticket #{ticket_id}: {clip(t.title, 200)}"
+    about = facts(t, owner["name"] if owner else "No owner yet", None)
+    checks = "\n".join(checks)
+    spelled = f"\nSpelling I corrected: {', '.join(note['spelled'])}" if note.get("spelled") else ""
+    spelled = clip(spelled, 300)
+    said = row["source"] if is_draft else pending["said"]
+    news = clip(latest(db, row, viewer, history(db, ticket_id)), 600) if not is_draft and moved_on(db, viewer, row) else ""
+    room = CARD_MOST - len(news) - len(title) - len(about) - len(checks) - len(spelled)
+    details = clip(t.details, room - min(len(said), 500))
+    said = clip(said, room - len(details))
+    text = f"{esc(news)}\n<b>{esc(title)}</b>\n{esc(about)}\n\n{esc(details)}".lstrip()
+    if checks:
+        text += f"\n\n{esc(checks)}"
+    if said:
+        text += f"\n<blockquote expandable>{'What I heard' if is_draft else 'Your change'}:\n{esc(said + spelled)}</blockquote>"
+    if is_draft:
+        return text, draft_buttons(ticket_id, f"Send to {owner['name']}" if owner else "Confirm")
+    return text, keyboard([("Save changes", f"confirm:{ticket_id}")], [("Edit more", f"edit:{ticket_id}"), ("Discard", f"cancel:{ticket_id}")])
+
+
+async def remove(context: Context, chat: int, message_id: int, instead: str) -> None:
+    """Take a message out of a chat. Telegram won't delete one over 48 hours old, so that one shrinks to a line.
+    Raises if Telegram took neither call, so the message is still as it was."""
+    try:
+        await context.bot.delete_message(chat, message_id)
+    except TelegramError:
+        try:
+            await context.bot.edit_message_text(instead, chat_id=chat, message_id=message_id)
+        except BadRequest as error:  # gone already, or Telegram will never accept it
+            log.info("Left message %s as it is: %s", message_id, error)
+
+
+async def drop(context: Context, person: sqlite3.Row, ticket_id: int, instead: str) -> None:
+    """Remove this person's card. The caller holds SENDING."""
+    db = context.bot_data["db"]
+    if held := store.card(db, ticket_id, person["id"]):
+        await clear_question(context, person, ticket_id)
+        try:
+            await remove(context, person["telegram_id"], held["message_id"], instead)
+        except Forbidden:
+            return  # still noted, so /start tries again
+        except TelegramError:
+            store.set_card(db, ticket_id, person["id"], stale=1)
+            return
+        store.drop_card(db, ticket_id, person["id"])
+
+
+async def ring(context: Context, person: sqlite3.Row, ticket_id: int, shown: tuple | None = None, saved=lambda: None) -> None:
+    """Put their card at the bottom of their chat, where it notifies them, then remove the old one. The caller holds SENDING."""
+    db = context.bot_data["db"]
+    old = store.card(db, ticket_id, person["id"])
+    store.set_card(db, ticket_id, person["id"], stale=0)  # before reading, so a change made while sending isn't lost
+    from_database = shown is None
+    shown = shown or card_for(context, ticket_id, person)
+    if not shown:
+        await drop(context, person, ticket_id, f"Ticket #{ticket_id} is no longer yours.")
+        saved()
+        return
+    sent = await context.bot.send_message(
+        person["telegram_id"], shown[0], parse_mode="HTML", reply_markup=shown[1], link_preview_options=LinkPreviewOptions(is_disabled=True)
+    )
+    store.set_card(db, ticket_id, person["id"], message_id=sent.message_id)
+    saved()
+    if from_database and card_for(context, ticket_id, person) != shown:  # it changed while there was no card to mark
+        store.set_card(db, ticket_id, person["id"], stale=1)
+    if old:
+        gone = (person["telegram_id"], old["message_id"], f"Ticket #{ticket_id}: the newest message is below.")
+        try:
+            await remove(context, *gone)
+        except TelegramError:
+            # shortcut: kept in memory, so a restart before the retry leaves two cards; a table if that shows up
+            context.bot_data.setdefault("leftovers", []).append(gone)
+
+
+async def refresh(context: Context, person: sqlite3.Row, ticket_id: int) -> None:
+    """Edit their card in place, silently. The caller holds SENDING."""
+    db = context.bot_data["db"]
+    held = person and store.card(db, ticket_id, person["id"])
+    if not held:  # disconnected on the dashboard a moment ago
+        return
+    store.set_card(db, ticket_id, person["id"], stale=0)
+    shown = card_for(context, ticket_id, person)
+    if not shown:
+        await drop(context, person, ticket_id, f"Ticket #{ticket_id} is no longer yours.")
+        return
+    try:
+        await context.bot.edit_message_text(
+            shown[0], chat_id=person["telegram_id"], message_id=held["message_id"], parse_mode="HTML", reply_markup=shown[1],
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )  # fmt: skip
+    except Forbidden:
+        pass
+    except BadRequest as error:
+        if "message to edit not found" in str(error).lower():  # they deleted it; the next news sends a new one
+            await clear_question(context, person, ticket_id)
+            store.drop_card(db, ticket_id, person["id"])
+        elif "not modified" not in str(error).lower():
+            log.error("Card for ticket %s refused: %s", ticket_id, error)
+    except TelegramError:
+        store.set_card(db, ticket_id, person["id"], stale=1)
+        raise
+
+
+async def show(context: Context, person: sqlite3.Row, ticket_id: int, fresh: bool = False) -> None:
+    """Make their card say what the database says now, sending one if they have none."""
+    db = context.bot_data["db"]
+    if not fresh:
+        store.set_card(db, ticket_id, person["id"], stale=1)
+        await deliver(context)
+    async with SENDING:
+        if fresh or not store.card(db, ticket_id, person["id"]):
+            try:
+                await ring(context, person, ticket_id)
+            except (BadRequest, Forbidden):
+                raise
+            except TelegramError as error:
+                log.warning("Telegram isn't answering, will retry: %s", error)
+                store.tell(db, person["id"], ticket_id, person["id"], own=True)
 
 
 # --- messages to other people -----------------------------------------------
 
 
-def card(db: sqlite3.Connection, row: sqlite3.Row) -> str:
-    lines = [
-        f"🔔 New ticket from {store.name(db, row['requester_id'])}",
-        "",
-        tk.render(row["id"], tk.Ticket.model_validate_json(row["ticket"]), datetime.fromisoformat(row["created_at"])),
-        "",
-        f"Assigned: {when(row['assigned_at'])}",
-    ]
-    return "\n".join(lines)
+async def send_news(context: Context, item: sqlite3.Row) -> None:
+    db, person = context.bot_data["db"], store.person(context.bot_data["db"], item["person_id"])
+    ticket_id = item["ticket_id"]
+    row = store.get(db, ticket_id)
+    first_card = bool(row) and row["owner_id"] == item["person_id"] and not store.card(db, ticket_id, item["person_id"])
+
+    def saved(problem: str | None = None) -> None:
+        with db:  # several waiting rows about one ticket are one card
+            db.execute(
+                """UPDATE outbox SET sent_at = ?, problem = ? WHERE id = ?
+                   OR ? AND sent_at IS NULL AND text IS NULL AND person_id = ? AND ticket_id = ? AND id < ?""",
+                (store.now(), problem, item["id"], not item["text"], item["person_id"], ticket_id, item["id"]),
+            )
+            if not item["text"] and (problem or first_card):  # the others' cards say whether the owner can be reached
+                db.execute("UPDATE cards SET stale = 1 WHERE ticket_id = ? AND person_id != ?", (ticket_id, item["person_id"]))
+
+    try:
+        if not item["text"]:
+            await ring(context, person, ticket_id, saved=saved)
+            return
+        # someone whose ticket went to another person can't open it any more
+        may_open = not row or store.may_see(person, row)
+        where = keyboard([("Open on dashboard", f"open:{ticket_id or 0}")]) if may_open else None
+        await say(context, item["telegram_id"], item["text"], reply_markup=where)
+        saved()
+        if row and item["person_id"] not in (row["requester_id"], row["owner_id"]):
+            await drop(context, person, ticket_id, f"Ticket #{ticket_id} is no longer yours.")
+    except Forbidden:
+        saved(BLOCKED)
+    except BadRequest as error:
+        saved(str(error))  # Telegram will never accept this one, so don't retry it
+        log.error("Message %s refused: %s", item["id"], error)
 
 
 async def deliver(context: Context) -> None:
-    """Send everything queued for people who have joined. What Telegram can't take now stays for the next round."""
+    """Send the queued news, then bring changed cards up to date. What Telegram can't take now stays for the next round."""
     db = context.bot_data["db"]
     async with SENDING:
         queue = db.execute(
             """SELECT outbox.*, people.telegram_id FROM outbox JOIN people ON people.id = person_id
-               WHERE sent_at IS NULL AND telegram_id IS NOT NULL ORDER BY outbox.id"""
+               WHERE sent_at IS NULL AND telegram_id IS NOT NULL AND active ORDER BY outbox.id"""
         ).fetchall()
-        for item in queue:
-            row, problem = store.get(db, item["ticket_id"]), None
+        last = {(item["person_id"], item["ticket_id"]): item["id"] for item in queue if not item["text"]}
+        try:
+            for item in queue:
+                if item["text"] or last[item["person_id"], item["ticket_id"]] == item["id"]:
+                    await send_news(context, item)
+            stale = db.execute(
+                "SELECT ticket_id, person_id FROM cards JOIN people ON people.id = person_id WHERE stale AND telegram_id IS NOT NULL AND active"
+            ).fetchall()
+            for held in stale:
+                await refresh(context, store.person(db, held["person_id"]), held["ticket_id"])
+            leftovers = context.bot_data.get("leftovers", [])
+            while leftovers:
+                try:
+                    await remove(context, *leftovers[0])
+                except Forbidden:
+                    pass
+                leftovers.pop(0)
+        except TelegramError as error:
+            log.warning("Telegram isn't answering, will retry: %s", error)
+
+
+async def hand_over(context: Context, me: sqlite3.Row, ticket_id: int, owner: sqlite3.Row) -> tuple[str, bool]:
+    """Assign and send. Returns what to tell the person who did it, and whether it must not be missed."""
+    db = context.bot_data["db"]
+    store.assign(db, ticket_id, owner, me["id"])
+    name = owner["name"]
+    if owner["id"] == me["id"]:
+        return "Saved. It's yours.", False
+    if not owner["telegram_id"]:
+        return f"{name} hasn't joined yet. Forward them the link in the message.", True
+    # a tap is answered within seconds or not at all, so only this one message goes first; the caller delivers the rest
+    if SENDING.locked():
+        return f"Sending to {name}", False
+    newest = """SELECT outbox.*, telegram_id FROM outbox JOIN people ON people.id = person_id
+                WHERE ticket_id = ? AND person_id = ? AND text IS NULL ORDER BY outbox.id DESC"""
+    async with SENDING:
+        sent = db.execute(newest, (ticket_id, owner["id"])).fetchone()
+        if sent and not sent["sent_at"]:
             try:
-                if item["text"]:
-                    # someone whose ticket went to another person can't open it any more
-                    may_open = not row or store.may_see(store.person(db, item["person_id"]), row)
-                    where = keyboard([("Open on dashboard", f"open:{item['ticket_id'] or 0}")]) if may_open else None
-                    await say(context, item["telegram_id"], item["text"], reply_markup=where)
-                elif row["owner_id"] == item["person_id"] and row["status"] in store.OPEN:  # still theirs to do
-                    await say(context, item["telegram_id"], card(db, row), reply_markup=work_buttons(row["id"], row["status"]))
-            except Forbidden:
-                problem = BLOCKED
-            except BadRequest as error:
-                problem = str(error)  # Telegram will never accept this one, so don't retry it
-                log.error("Message %s refused: %s", item["id"], error)
+                await send_news(context, sent)
             except TelegramError as error:
                 log.warning("Telegram isn't answering, will retry: %s", error)
-                return
-            with db:
-                db.execute("UPDATE outbox SET sent_at = ?, problem = ? WHERE id = ?", (store.now(), problem, item["id"]))
-
-
-async def hand_over(context: Context, me: sqlite3.Row, ticket_id: int, owner: sqlite3.Row) -> None:
-    store.assign(context.bot_data["db"], ticket_id, owner, me["id"])
-    await report(context, me, ticket_id, owner)
-
-
-async def report(context: Context, me: sqlite3.Row, ticket_id: int, owner: sqlite3.Row) -> None:
-    """Send the ticket out and say whether it arrived."""
-    db = context.bot_data["db"]
-    await deliver(context)
-    sent = db.execute(
-        "SELECT * FROM outbox WHERE ticket_id = ? AND person_id = ? AND text IS NULL ORDER BY id DESC", (ticket_id, owner["id"])
-    ).fetchone()
-    if not owner["telegram_id"]:
-        text = (
-            f"Ticket #{ticket_id} is assigned to {owner['name']}, who hasn't joined the bot yet. "
-            f"Send them this link; they'll get the ticket when they press Start:\n{invite_link(context, owner)}"
-        )
-    elif not sent["sent_at"]:
-        text = f"Ticket #{ticket_id} is assigned to {owner['name']}. Telegram isn't answering right now, so I'll keep trying to reach them."
-    elif sent["problem"]:
-        text = f"Ticket #{ticket_id} is assigned to {owner['name']}, but they have blocked the bot. Please tell them yourself."
-    else:
-        text = f"Ticket #{ticket_id} sent to {owner['name']}."
-    await say(context, me["telegram_id"], text, reply_markup=sent_buttons(ticket_id))
+            sent = db.execute(newest, (ticket_id, owner["id"])).fetchone()
+    if sent and not sent["sent_at"]:
+        return f"Telegram isn't answering, so I'll keep trying to reach {name}.", True
+    if sent and sent["problem"]:
+        return f"{name} has blocked the bot. Please tell them yourself.", True
+    return f"Sent to {name}", False
 
 
 async def background(app: Application) -> None:
@@ -214,13 +510,19 @@ async def start(update: Update, context: Context) -> None:
     db = context.bot_data["db"]
     me = store.by_telegram(db, update.effective_user.id)
     with db:  # pressing Start is how someone unblocks the bot, so send what they missed
-        db.execute("UPDATE outbox SET sent_at = NULL, problem = NULL WHERE person_id = ? AND text IS NULL AND problem = ?", (me["id"], BLOCKED))
+        blocked = (me["id"], BLOCKED)
+        theirs = "SELECT ticket_id FROM outbox WHERE person_id = ? AND text IS NULL AND problem = ?"
+        # and every card of theirs, for an edit or a removal that was refused while they had the bot blocked
+        db.execute(f"UPDATE cards SET stale = 1 WHERE person_id = ? OR ticket_id IN ({theirs})", (me["id"], *blocked))
+        db.execute("UPDATE outbox SET sent_at = NULL, problem = NULL WHERE person_id = ? AND text IS NULL AND problem = ?", blocked)
     await say(context, me["telegram_id"], help_text(me))
     await deliver(context)
 
 
 async def dashboard(update: Update, context: Context) -> None:
-    await send_link(context, store.by_telegram(context.bot_data["db"], update.effective_user.id))
+    me = store.by_telegram(context.bot_data["db"], update.effective_user.id)
+    await send_link(context, me)
+    await quietly(context.bot.delete_message(me["telegram_id"], update.effective_message.message_id))
 
 
 async def send_link(context: Context, person: sqlite3.Row, ticket_id: int | None = None) -> None:
@@ -230,37 +532,105 @@ async def send_link(context: Context, person: sqlite3.Row, ticket_id: int | None
         f"Your dashboard link{where}:\n{web.login_link(person, ticket_id)}\n\n"
         f"It's yours only. Open it within 10 minutes. After that, this device stays signed in for 30 days at {web.base_url()}"
     )
-    await say(context, person["telegram_id"], text, link_preview_options=LinkPreviewOptions(is_disabled=True))
+    sent = await say(context, person["telegram_id"], text, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+    async def expire() -> None:  # a restart forgets this and the message stays, with a link that no longer works
+        await asyncio.sleep(web.LINK_SECONDS)
+        await quietly(context.bot.delete_message(person["telegram_id"], sent.message_id))
+
+    task = asyncio.create_task(expire())
+    TIMERS.add(task)
+    task.add_done_callback(TIMERS.discard)
 
 
 # --- voice notes and typed replies ------------------------------------------
 
 
-def answering(db: sqlite3.Connection, me: sqlite3.Row, message: Message) -> tuple[sqlite3.Row | None, str]:
-    """The ticket this message replies to, and what the reply is: an edit, an owner, a reason or a comment."""
-    asked = (message.reply_to_message.text or "") if message.reply_to_message else ""
-    found = re.search(r"ticket #(\d+)", asked, re.I)
-    row = store.get(db, int(found[1])) if found else None
+def lowest(db: sqlite3.Connection, me: sqlite3.Row) -> tuple[sqlite3.Row | None, str]:
+    """A message that replies to nothing goes to the card at the bottom of the chat, if that one is waiting for words.
+    An unanswered "What are you waiting on?" below every card comes first."""
+    held = db.execute("SELECT * FROM cards WHERE person_id = ? ORDER BY message_id DESC", (me["id"],)).fetchone()
+    asked = held and db.execute(
+        "SELECT ticket_id FROM cards WHERE person_id = ? AND question_id > ? ORDER BY question_id DESC", (me["id"], held["message_id"])
+    ).fetchone()
+    row = asked and store.get(db, asked["ticket_id"])
+    if row and row["status"] == "blocked" and row["owner_id"] == me["id"] and not row["blocked_reason"]:
+        return row, "reason"
+    row = held and store.get(db, held["ticket_id"])
     if not row or not store.may_see(me, row):
         return None, ""
-    if row["status"] == "draft":
-        return (row, "edit") if row["requester_id"] == me["id"] else (None, "")
-    if NOT_HEARD in asked and (message.text or message.voice or message.audio):  # its reply box stays open after Send, so a voice note about the next task lands here
-        return (row, "edit") if message.text and store.may_edit(me, row) else (None, "")
-    if CHANGE in asked and store.may_edit(me, row) or row["revision"] and row["draft_message_id"] == message.reply_to_message.message_id:
+    if row["status"] == "draft" and row["requester_id"] == me["id"] or editing(me, row) and not moved_on(db, me, row):
         return row, "edit"
-    if WHO in asked and row["status"] == "new" and store.may_edit(me, row):
-        return row, "owner"
-    if WAITING in asked and row["status"] == "blocked" and row["owner_id"] == me["id"]:
-        return row, "reason"
-    return row, "comment"
+    last = history(db, row["id"])
+    if last and last[0]["kind"] == "comment" and last[0]["person_id"] != me["id"]:
+        return row, "comment"
+    return None, ""
+
+
+def answering(db: sqlite3.Connection, me: sqlite3.Row, message: Message) -> tuple[sqlite3.Row | None, str]:
+    """The ticket this message is for, and what it is: an edit, an owner, a reason or a comment."""
+    reply = message.reply_to_message
+    if not reply:
+        row, purpose = lowest(db, me)
+    else:
+        asked = reply.text or ""
+        held = db.execute(
+            "SELECT * FROM cards WHERE person_id = ? AND (message_id = ? OR question_id = ?)", (me["id"], reply.message_id, reply.message_id)
+        ).fetchone()
+        # a card can mention other tickets, so what we remember comes first, then a line that starts with the number
+        found = re.search(r"^ticket #(\d+)", asked, re.I | re.M) or re.search(r"ticket #(\d+)", asked, re.I)
+        ticket_id = held["ticket_id"] if held else found and int(found[1])
+        row = store.get(db, ticket_id) if ticket_id else None
+        if not row or not store.may_see(me, row):
+            return None, ""
+        card = bool(held) and held["message_id"] == reply.message_id
+        question = asked if not card and asked.startswith("Ticket #") else ""
+        purpose = "comment"
+        if row["status"] == "draft":
+            purpose = "edit" if row["requester_id"] == me["id"] else ""
+        elif NOT_HEARD in question and (message.text or message.voice or message.audio):
+            # asked by the earlier bot, whose reply box stays open after Send, so a voice note about the next task lands here
+            purpose = "edit" if message.text and store.may_edit(me, row) else ""
+        elif CHANGE in question and store.may_edit(me, row) or (
+            (card or row["draft_message_id"] == reply.message_id) and editing(me, row) and not moved_on(db, me, row)
+        ):
+            purpose = "edit"
+        elif (WHO in question or card) and row["status"] == "new" and store.may_edit(me, row):
+            purpose = "owner"
+        elif WAITING in question and row["status"] == "blocked" and row["owner_id"] == me["id"]:
+            purpose = "reason"
+        if not purpose:
+            return None, ""
+    if row:
+        store.mark_read(db, me["id"], row["id"])
+    return row, purpose
+
+
+async def react(context: Context, chat: int, message: Message, emoji: str) -> None:
+    await quietly(context.bot.set_message_reaction(chat, message.message_id, emoji))
+
+
+async def fetch(sent) -> io.BytesIO:
+    """What they sent, kept in memory only. Tried for a few minutes, as asking them to send it again may not reach them either."""
+    for wait in (5, 30, 120, 0):
+        contents = io.BytesIO()
+        try:
+            await (await sent.get_file()).download_to_memory(contents)
+            contents.seek(0)
+            return contents
+        except TelegramError as error:
+            if not wait or isinstance(error, BadRequest):  # the second: Telegram will never hand it over
+                raise
+            log.warning("Couldn't fetch what someone sent, trying again in %s s: %s", wait, error)
+            await asyncio.sleep(wait)
 
 
 async def on_voice(update: Update, context: Context) -> None:
     message, db = update.effective_message, context.bot_data["db"]
     me = store.by_telegram(db, update.effective_user.id)
     chat, voice = me["telegram_id"], message.voice or message.audio
-    row, purpose = answering(db, me, message)
+    # an admin's voice note that replies to nothing is always a new ticket
+    row, purpose = answering(db, me, message) if message.reply_to_message or me["role"] != "admin" else (None, "")
     if not row and me["role"] != "admin":
         await say(context, chat, "Only admins can raise tickets. To say something about a ticket, reply to its message.")
         return
@@ -268,26 +638,28 @@ async def on_voice(update: Update, context: Context) -> None:
         await say(context, chat, "That's over 10 minutes. Please send it as shorter voice notes.")
         return
     warming = asyncio.create_task(asyncio.to_thread(tk.warm_up))
+    await react(context, chat, message, "👀")
     await quietly(context.bot.send_chat_action(chat, ChatAction.TYPING))
-    audio = io.BytesIO()  # kept in memory only, never written to disk
-    await (await voice.get_file()).download_to_memory(audio)
-    audio.seek(0)
+    audio = await fetch(voice)
     async with MODELS:
         heard, respelled = await asyncio.to_thread(tk.transcribe, audio, store.words(db))
     await warming
     if not heard:
         await say(context, chat, "I couldn't hear any words in that. Please try again.")
         return
+    # shown before the ticket is written, so the words survive if the next step fails, and a reply to this tries again
     if not row:
         row = store.get(db, store.add_draft(db, me["id"], heard, message.message_id))
+        store.update(db, row["id"], note=json.dumps({"spelled": respelled}))
+        async with WRITING[row["id"]], SENDING:  # held, or the card would say writing it had failed
+            await quietly(ring(context, me, row["id"]))  # if this is lost, the written ticket still comes
     elif purpose in ("edit", "owner"):  # deleted later; what someone said to a colleague stays
         store.add_voice_correction(db, row["id"], message.message_id)
-    # shown before the ticket is written, so the words survive if the next step fails, and a reply to this tries again
-    text = f"Heard, for ticket #{row['id']}:\n{heard}"
-    if respelled:
-        text += f"\n\nSpelling I corrected: {', '.join(respelled)}"
-    await say(context, chat, text)
-    await on_words(context, me, row, purpose, heard)
+        if purpose == "edit" and store.get(db, row["id"])["status"] != "cancelled":
+            text = f"Heard, for ticket #{row['id']}:\n{clip(heard, CARD_MOST)}\n\nWriting your change…"
+            async with SENDING:
+                await quietly(ring(context, me, row["id"], shown=(esc(text), None)))
+    await on_words(context, me, row, purpose, heard, message, respelled)
 
 
 async def on_file(update: Update, context: Context) -> None:
@@ -295,19 +667,18 @@ async def on_file(update: Update, context: Context) -> None:
     message, db = update.effective_message, context.bot_data["db"]
     me = store.by_telegram(db, update.effective_user.id)
     chat, sent = me["telegram_id"], message.document or message.photo[-1]
-    row, _ = answering(db, me, message)
+    row, _ = answering(db, me, message) if message.reply_to_message else (None, "")
     if not row or row["status"] == "draft":
         await say(context, chat, "To add a file to a ticket, send it as a reply to that ticket's message.")
         return
     if (sent.file_size or 0) > MAX_FILE:
         await say(context, chat, "Telegram only lets me fetch files up to 20 MB. Please add this one on the dashboard.")
         return
-    contents = io.BytesIO()
-    await (await sent.get_file()).download_to_memory(contents)
+    contents = await fetch(sent)
     store.add_file(db, row["id"], getattr(sent, "file_name", None) or f"photo-{store.now()[:10]}.jpg", contents.getvalue(), me["id"])
     if message.caption:
         store.comment(db, row["id"], message.caption, me["id"])
-    await quietly(say(context, chat, f"Added to ticket #{row['id']}."))
+    await react(context, chat, message, "👍")
     await deliver(context)
 
 
@@ -320,49 +691,63 @@ async def on_text(update: Update, context: Context) -> None:
     me = store.by_telegram(db, update.effective_user.id)
     row, purpose = answering(db, me, message)
     if row:
-        await on_words(context, me, row, purpose, tk.tidy(message.text, store.words(db))[0])
+        await on_words(context, me, row, purpose, tk.tidy(message.text, store.words(db))[0], message)
     else:
         await say(context, me["telegram_id"], f"{help_text(me)} To answer about a ticket, reply to its message.")
 
 
-async def on_words(context: Context, me: sqlite3.Row, row: sqlite3.Row, purpose: str, words: str) -> None:
+async def on_words(
+    context: Context, me: sqlite3.Row, row: sqlite3.Row, purpose: str, words: str, message: Message, spelled: list[str] = []
+) -> None:
     """Typed or spoken words, once we know which ticket they are for and why."""
     db, chat = context.bot_data["db"], me["telegram_id"]
     if purpose in ("", "edit"):
-        await draft(context, me, row["id"], words if purpose else "")
+        if not await draft(context, me, row["id"], words if purpose else "", spelled):
+            return
     elif purpose == "owner":
         if store.get(db, row["id"])["status"] != "new":  # cancelled or given away while this was being heard
             await say(context, chat, f"Ticket #{row['id']} has already been dealt with, so I didn't change who has it.")
-        elif owner := store.match(store.people(db), words):
-            await hand_over(context, me, row["id"], owner)
-        else:
-            await say(context, chat, f"I don't know which person that is. Tap a name above, or reply to this with the full name.\n\nTicket #{row['id']}: {WHO}")
+            return
+        if not (owner := store.match(store.people(db), words)):
+            await ask(context, me, row["id"], f"{WHO} I don't know which person that is. Reply with the full name.", "Full name")
+            return
+        await hand_over(context, me, row["id"], owner)
     elif purpose == "reason":
         store.set_reason(db, row["id"], words, me["id"])
-        await quietly(say(context, chat, "Noted. Tap Start on the ticket when you can carry on."))
     else:
         store.comment(db, row["id"], words, me["id"])
-        await quietly(say(context, chat, f"Added to ticket #{row['id']}."))
+    await clear_question(context, me, row["id"])
+    # the card shows it now. What was spoken stays, as a transcript can be wrong, and so does a comment typed without Reply,
+    # which may have been meant for another message
+    if message.text and (message.reply_to_message or purpose == "edit"):
+        await quietly(context.bot.delete_message(chat, message.message_id))
+    elif purpose in ("owner", "reason", "comment"):
+        await react(context, chat, message, "👍")
     await deliver(context)
 
 
-async def draft(context: Context, me: sqlite3.Row, ticket_id: int, correction: str) -> None:
+async def draft(context: Context, me: sqlite3.Row, ticket_id: int, correction: str, spelled: list[str] = [], fresh: bool = False) -> bool:
     """Write a ticket, or apply a correction to one, and show the result with buttons. Nobody else hears of it yet."""
+    db = context.bot_data["db"]
     async with WRITING[ticket_id]:
-        row = store.get(context.bot_data["db"], ticket_id)  # as it is now, not as it was before the listening started
+        row = store.get(db, ticket_id)  # as it is now, not as it was before the listening started
         if row["status"] == "cancelled":
             await say(context, me["telegram_id"], f"Ticket #{ticket_id} was cancelled, so I didn't change it.")
-            return
-        question = await write_draft(context, me, row, correction)
-    if question:
-        await ask(context, me["telegram_id"], ticket_id, *question)
+            return False
+        try:
+            return await write_draft(context, me, row, correction, spelled, fresh)
+        except Exception:
+            store.set_card(db, ticket_id, me["id"], stale=1)  # or the card would go on saying it is being written
+            raise
 
 
-async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, correction: str) -> tuple[str, str] | None:
-    """Returns what is still to be asked, and an example of an answer."""
+async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, correction: str, spelled: list[str], fresh: bool) -> bool:
+    """False if nothing was changed."""
     db, chat, ticket_id = context.bot_data["db"], me["telegram_id"], row["id"]
-    pending = json.loads(row["revision"]) if row["revision"] else {"said": "", "ticket": row["ticket"]}
-    unshown = row["status"] == "draft" and not row["draft_message_id"]  # sending it failed, so start afresh
+    is_draft = row["status"] == "draft"
+    pending = json.loads(row["revision"]) if editing(me, row) else {"said": "", "ticket": row["ticket"]}
+    seen = max((line["id"] for line in history(db, ticket_id)), default=0)  # before writing, so later news still shows
+    unshown = is_draft and not store.card(db, ticket_id, me["id"])  # it never arrived, so start afresh
     before = tk.Ticket.model_validate_json(pending["ticket"]) if pending["ticket"] and not unshown else None
     words = store.words(db)
     source = row["source"] + (f"\nCorrection: {pending['said']}" if pending["said"] else "")
@@ -374,50 +759,62 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
         after = await asyncio.to_thread(tk.write_ticket, source, words, today, me["name"], before, correction)
 
     if before and after == before:
-        return f"I couldn't find a change in that, so nothing is different. {CHANGE} Say it or type it.", "Pin 40, not 14"
-    text = tk.render(ticket_id, after, datetime.fromisoformat(row["created_at"]))
+        await show(context, me, ticket_id)
+        await ask(context, me, ticket_id, f"{CHANGE} I couldn't find a change in that, so nothing is different.", "Pin 40, not 14")
+        return False
     if before:
-        text += "\n\nChanged:\n" + "\n".join(f"• {line}" for line in tk.changes(before, after))
         missing, invented = tk.edit_gaps(before, correction, after, words)
     else:
         missing, invented = tk.find_gaps(source, after, words)
     missing = [word for word in missing if word not in me["name"]]  # "GM here" needn't be in the ticket
-    if missing:
-        text += f"\n\n⚠️ Heard, but not in the ticket: {', '.join(missing)}"
-    if invented:
-        text += f"\n\n⚠️ In the ticket, but not heard: {', '.join(invented)}"
-    owner = store.match(store.people(db), after.owner)
-    is_draft = row["status"] == "draft"
-    if owner and (not before or before.owner != after.owner):
-        text += f"\n\n{workload(db, owner)}"
-    if after.owner and not owner:
-        text += f"\n\n⚠️ I can't tell who should do it from “{after.owner}”. " + (
-            "I'll ask when you confirm." if is_draft else "It stays with the same person."
-        )
+    old = json.loads((row["note"] if is_draft else pending.get("note")) or "{}")
+    spelled = list(dict.fromkeys(old.get("spelled", []) + spelled))
+    note = json.dumps({"missing": missing, "invented": invented, "spelled": spelled})
+
+    latest_row = store.get(db, ticket_id)  # the dashboard and other buttons don't wait for this
+    if before and (latest_row["status"] == "cancelled" or latest_row["ticket"] != row["ticket"]):
+        await show(context, me, ticket_id)
+        await say(context, chat, f"Ticket #{ticket_id} was changed or cancelled while I was writing, so I didn't keep your change.")
+        return False
     if is_draft:
-        send = f"Send to {owner['name']}" if owner else "Confirm"
-        buttons = draft_buttons(ticket_id, send)
         if correction and before:
             source += f"\nCorrection: {correction}"
-        saved = {"source": source, "ticket": after.model_dump_json()}
+        store.update(db, ticket_id, source=source, ticket=after.model_dump_json(), note=note)
     else:
-        buttons = keyboard([("Save changes", f"confirm:{ticket_id}")], [("Edit more", f"edit:{ticket_id}"), ("Discard", f"cancel:{ticket_id}")])
         said = "\n".join(filter(None, [pending["said"], correction]))
-        saved = {"revision": json.dumps({"said": said, "ticket": after.model_dump_json()})}
-    if not before:  # if Telegram delivers it but loses the answer, its buttons must still work
-        store.update(db, ticket_id, **saved)
-    shown = await say(context, chat, text, reply_markup=buttons)
-    latest = store.get(db, ticket_id)  # the dashboard and other buttons don't wait for this
-    if before and (latest["status"] == "cancelled" or latest["ticket"] != row["ticket"]):
-        await say(context, chat, f"Ticket #{ticket_id} was changed or cancelled while I was writing, so I didn't keep the version above.")
-        return None
-    store.update(db, ticket_id, draft_message_id=shown.message_id, **saved)
+        store.update(db, ticket_id, revision=json.dumps({"said": said, "ticket": after.model_dump_json(), "by": me["id"], "note": note, "seen": seen}))
+    await show(context, me, ticket_id, fresh)  # saved first: if Telegram drops this, it is retried
+    return True
 
-    task = after.title != "No task heard"  # the title the prompt in ticket.py asks for
-    unsaid = [name for name, value in (("task", task), ("priority", after.priority), ("due date", after.due_date)) if not value]
-    if unsaid and is_draft:
-        return f"{NOT_HEARD}{' or a '.join(unsaid)}. Say it or type it here, or tap {send} to leave it blank.", "P1, due Friday"
-    return None
+
+def unshown_drafts(db: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Drafts of the last day that were heard but never shown, because the bot stopped or lost Telegram."""
+    since = (datetime.now(tk.IST) - timedelta(days=1)).isoformat(timespec="seconds")
+    return db.execute(
+        """SELECT tickets.id, requester_id, ticket FROM tickets LEFT JOIN cards ON ticket_id = tickets.id AND person_id = requester_id
+           WHERE status = 'draft' AND created_at > ? AND (ticket = '' OR message_id IS NULL) ORDER BY tickets.id""",
+        (since,),
+    ).fetchall()
+
+
+async def recover(context: Context, rows: list[sqlite3.Row]) -> None:
+    db = context.bot_data["db"]
+    with db:  # a card may still say "Writing your change…" from before the stop, with no buttons
+        db.execute(
+            """UPDATE cards SET stale = 1 WHERE ticket_id IN
+               (SELECT id FROM tickets WHERE status NOT IN ('done', 'cancelled') OR revision IS NOT NULL)"""
+        )
+    for row in rows:
+        me = store.person(db, row["requester_id"])
+        if not me or not me["telegram_id"]:
+            continue
+        try:
+            if row["ticket"]:
+                await show(context, me, row["id"], fresh=True)
+            else:
+                await draft(context, me, row["id"], "", fresh=True)
+        except Exception:
+            log.exception("Ticket %s still couldn't be shown", row["id"])
 
 
 def draft_buttons(ticket_id: int, send: str) -> InlineKeyboardMarkup:
@@ -441,9 +838,20 @@ def name_buttons(db: sqlite3.Connection, me: sqlite3.Row, action: str) -> list[l
     return [names[i : i + 2] for i in range(0, len(names), 2)]
 
 
-async def ask(context: Context, chat: int, ticket_id: int, text: str, example: str) -> None:
-    # the reply carries "Ticket #n" back to us, so nothing has to be remembered between messages
-    await say(context, chat, f"Ticket #{ticket_id}: {text}", reply_markup=ForceReply(input_field_placeholder=example))
+async def clear_question(context: Context, me: sqlite3.Row, ticket_id: int) -> None:
+    db = context.bot_data["db"]
+    held = store.card(db, ticket_id, me["id"])
+    if held and held["question_id"]:
+        store.set_card(db, ticket_id, me["id"], question_id=None)
+        await quietly(context.bot.delete_message(me["telegram_id"], held["question_id"]))
+
+
+async def ask(context: Context, me: sqlite3.Row, ticket_id: int, text: str, example: str) -> None:
+    """A question that opens the keyboard. It is removed once answered, or when the next one replaces it."""
+    # the reply carries "Ticket #n" back to us, so it works even if the question was never noted
+    sent = await say(context, me["telegram_id"], f"Ticket #{ticket_id}: {text}", reply_markup=ForceReply(input_field_placeholder=example))
+    await clear_question(context, me, ticket_id)
+    store.set_card(context.bot_data["db"], ticket_id, me["id"], question_id=sent.message_id)
 
 
 # --- buttons ----------------------------------------------------------------
@@ -454,15 +862,40 @@ async def on_button(update: Update, context: Context) -> None:
     query, db = update.callback_query, context.bot_data["db"]
     action, ticket_id, *rest = query.data.split(":")
     me, row = store.by_telegram(db, query.from_user.id), store.get(db, int(ticket_id))
-    if action == "open" and (not row or store.may_see(me, row)):
+    if action == "open" and not row:
         await quietly(query.answer())
-        await send_link(context, me, row and row["id"])
-    elif not row or not store.may_see(me, row):
+        await send_link(context, me)
+        return
+    if not row or not store.may_see(me, row):
         await quietly(query.answer("You can't open that ticket."))
+        return
+    store.mark_read(db, me["id"], row["id"])
+    chat, tapped, held = me["telegram_id"], query.message.message_id, store.card(db, row["id"], me["id"])
+
+    if action in DRAFT_ACTIONS:
+        current = held["message_id"] if held else row["draft_message_id"]
+        if WRITING[row["id"]].locked():
+            await quietly(query.answer("I'm still writing your change. Use the new version when it comes.", show_alert=True))
+        elif not (row["status"] == "draft" and row["requester_id"] == me["id"]) and not editing(me, row):
+            await quietly(query.answer("That ticket has already been dealt with."))
+        elif current not in (None, tapped):
+            await quietly(query.answer("This is an older version. Use the newest one.", show_alert=True))
+        else:
+            store.set_card(db, row["id"], me["id"], message_id=tapped)
+            await on_draft(query, context, me, row, action, *map(int, rest))
+        return
+
+    # buttons on messages from before there were cards
+    if not held and (row["status"] != "draft" or row["requester_id"] == me["id"]):
+        store.set_card(db, row["id"], me["id"], message_id=tapped)
+    elif held and tapped < held["message_id"]:  # a newer one is their card still being sent
+        await quietly(remove(context, chat, tapped, f"Ticket #{row['id']}: see my newer message about it."))
+
+    if action == "open":
+        await quietly(query.answer())
+        await send_link(context, me, row["id"])
     elif action in WORK_STATUS:
         await on_work(query, context, me, row, WORK_STATUS[action])
-    elif action in ("confirm", "edit", "cancel", "who", "pick"):
-        await on_draft(query, context, me, row, action, *map(int, rest))
     elif not store.may_edit(me, row) or row["status"] in ("draft", "cancelled"):
         await quietly(query.answer("That ticket has already been dealt with."))
     elif action == "give":
@@ -470,78 +903,73 @@ async def on_button(update: Update, context: Context) -> None:
         if row["status"] != "new" or not owner:
             await quietly(query.answer("That ticket has already been given to someone."))
             return
-        await hand_over(context, me, row["id"], owner)
-        await quietly(query.answer())
-        await quietly(query.edit_message_reply_markup(None))
+        said, alert = await hand_over(context, me, row["id"], owner)
+        await quietly(query.answer(said, show_alert=alert))
+        await deliver(context)
     elif action == "change":
-        await ask(context, me["telegram_id"], row["id"], f"{CHANGE} Say it or type it.", "Pin 40, not 14")
         await quietly(query.answer())
+        await ask(context, me, row["id"], f"{CHANGE} Say it or type it.", "Pin 40, not 14")
     elif action == "withdraw":
-        buttons = keyboard([("Yes, cancel it", f"drop:{row['id']}")])
-        await say(context, me["telegram_id"], f"Cancel ticket #{row['id']} ({store.title(row)})? If not, ignore this.", reply_markup=buttons)
-        await quietly(query.answer())
+        await quietly(query.answer(f"Cancel ticket #{row['id']}?"))
+        await buttons_on(context, me, row["id"], keyboard([("Yes, cancel it", f"drop:{row['id']}"), ("Keep it", f"keep:{row['id']}")]))
     elif action == "drop":
         store.set_status(db, row["id"], "cancelled", me["id"])
-        await quietly(query.answer())
-        await quietly(query.edit_message_reply_markup(None))
-        await say(context, me["telegram_id"], f"Ticket #{row['id']} cancelled. You can reopen it on the dashboard.")
+        await quietly(query.answer("Cancelled. You can reopen it on the dashboard."))
+        await clear_question(context, me, row["id"])
         await deliver(context)
+    elif action == "keep":
+        await quietly(query.answer())
+        await show(context, me, row["id"])
+
+
+async def buttons_on(context: Context, me: sqlite3.Row, ticket_id: int, markup: InlineKeyboardMarkup) -> None:
+    """Swap the buttons under their card until it is next written."""
+    if held := store.card(context.bot_data["db"], ticket_id, me["id"]):
+        await quietly(context.bot.edit_message_reply_markup(chat_id=me["telegram_id"], message_id=held["message_id"], reply_markup=markup))
 
 
 async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, action: str, chosen: int = 0) -> None:
-    """Send, edit or drop what the bot last showed: a new ticket, or changes to one already sent."""
+    """Send, edit or drop what the card shows: a new ticket, or changes to one already sent."""
     db, is_draft = context.bot_data["db"], row["status"] == "draft"
-    if WRITING[row["id"]].locked():
-        await quietly(query.answer("I'm still writing your change. Use the new version when it comes.", show_alert=True))
-        return
-    if not (is_draft and row["requester_id"] == me["id"]) and not (row["revision"] and store.may_edit(me, row)):
-        await quietly(query.answer("That ticket has already been dealt with."))
-        return
-    if row["draft_message_id"] not in (None, query.message.message_id):
-        await quietly(query.answer("This is an older version. Use the newest one below.", show_alert=True))
-        return
     if action == "edit":
-        await ask(context, me["telegram_id"], row["id"], f"{CHANGE} Say it or type it.", "Pin 40, not 14")
         await quietly(query.answer())
+        await ask(context, me, row["id"], f"{CHANGE} Say it or type it.", "Pin 40, not 14")
         return
     if action == "who":
         await quietly(query.answer("Or tap Edit and say the name." if len(store.people(db)) > NAMES_SHOWN else None))
-        await query.edit_message_reply_markup(keyboard(*name_buttons(db, me, f"pick:{row['id']}")))
+        await buttons_on(context, me, row["id"], keyboard(*name_buttons(db, me, f"pick:{row['id']}")))
         return
     if action == "pick":
         await reassign_draft(query, context, me, row, chosen)
         return
 
-    text = owner = None
     if action == "cancel":
         store.update(db, row["id"], **({"status": "cancelled"} if is_draft else {"revision": None}))
-        text = f"Ticket #{row['id']} cancelled. Your voice note is still in the chat." if is_draft else f"Ticket #{row['id']} stays as it was."
-    elif is_draft:
+        await quietly(query.answer("Cancelled. Your voice note is still in the chat." if is_draft else f"Ticket #{row['id']} stays as it was."))
+        await clear_question(context, me, row["id"])
+        if is_draft:
+            async with SENDING:
+                await drop(context, me, row["id"], f"Ticket #{row['id']} cancelled.")
+        await deliver(context)
+        return
+
+    owner = None
+    if is_draft:
         if not store.confirm(db, row["id"]):
             return
-        if owner := store.match(store.people(db), tk.Ticket.model_validate_json(row["ticket"]).owner):
-            store.assign(db, row["id"], owner, me["id"])
+        owner = store.match(store.people(db), tk.Ticket.model_validate_json(row["ticket"]).owner)
     else:
         revision = json.loads(row["revision"])
         store.update(db, row["id"], revision=None)
         store.edit(db, row["id"], tk.Ticket.model_validate_json(revision["ticket"]), me["id"], revision["said"])
-    await quietly(query.answer())
-    await quietly(query.edit_message_reply_markup(None))
-    if text:
-        await say(context, me["telegram_id"], text)
-        return
-
-    note = await delete_voice_notes(context, me, row["id"])
-    if not is_draft:
-        await deliver(context)
-        await say(context, me["telegram_id"], f"✅ Ticket #{row['id']} updated.{note}", reply_markup=sent_buttons(row["id"]))
-        return
-    await quietly(say(context, me["telegram_id"], f"✅ Ticket #{row['id']} saved.{note}"))
+    said, alert = ("Saved", False) if not is_draft else ("Saved. Who should do it?", False)
     if owner:
-        await report(context, me, row["id"], owner)
-        return
-    question = f"Ticket #{row['id']}: {WHO} Tap a name, or reply to this message with one."
-    await say(context, me["telegram_id"], question, reply_markup=keyboard(*name_buttons(db, me, f"give:{row['id']}")))
+        said, alert = await hand_over(context, me, row["id"], owner)
+    await clear_question(context, me, row["id"])
+    if await delete_voice_notes(context, me, row["id"]):
+        said, alert = f"{said}. I couldn't delete a voice note, so please delete it yourself.".replace("..", "."), True
+    await quietly(query.answer(said, show_alert=alert))
+    await deliver(context)
 
 
 async def reassign_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, person_id: int) -> None:
@@ -553,44 +981,39 @@ async def reassign_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.
     # the choice joins what was said, so a later spoken edit keeps it
     store.update(db, row["id"], ticket=ticket.model_dump_json(), source=f"{row['source']}\nCorrection: give it to {owner['name']}")
     await quietly(query.answer())
-    await quietly(query.edit_message_reply_markup(None))
-    text = f"{tk.render(row['id'], ticket, datetime.fromisoformat(row['created_at']))}\n\n{workload(db, owner)}"
-    shown = await say(context, me["telegram_id"], text, reply_markup=draft_buttons(row["id"], f"Send to {owner['name']}"))
-    store.update(db, row["id"], draft_message_id=shown.message_id)
+    await deliver(context)
 
 
-async def delete_voice_notes(context: Context, me: sqlite3.Row, ticket_id: int) -> str:
-    notes, kept = store.take_voice_notes(context.bot_data["db"], ticket_id), False
-    for message_id in notes:
+async def delete_voice_notes(context: Context, me: sqlite3.Row, ticket_id: int) -> bool:
+    """True if one of them is still there."""
+    kept = False
+    for message_id in store.take_voice_notes(context.bot_data["db"], ticket_id):
         try:
             await context.bot.delete_message(me["telegram_id"], message_id)
         except TelegramError:  # Telegram only lets a bot delete messages under 48 hours old
             kept = True
-    if kept:
-        return " I couldn't delete a voice note, so please delete it yourself."
-    return " I've deleted what you recorded." if notes else ""
+    return kept
 
 
 async def on_work(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, status: str) -> None:
     """The owner tapped Start, Blocked, Done or Reopen."""
-    db, chat, label = context.bot_data["db"], me["telegram_id"], store.LABELS[status].lower()
+    db, label = context.bot_data["db"], store.LABELS[status].lower()
     if row["owner_id"] != me["id"]:
         await quietly(query.answer("This ticket isn't assigned to you."))
         return
     if row["status"] == "cancelled":
         await quietly(query.answer("This ticket was cancelled.", show_alert=True))
+        await show(context, me, row["id"])
         return
     if not store.set_status(db, row["id"], status, me["id"]):
         await quietly(query.answer(f"Already {label}."))
+        await show(context, me, row["id"])
         return
     await quietly(query.answer(f"Marked {label}."))
-    if "done" in (status, row["status"]):
-        await quietly(query.edit_message_reply_markup(work_buttons(row["id"], status)))
-    if status == "blocked":
-        await ask(context, chat, row["id"], WAITING, "Waiting for the clock board")
-    else:
-        await say(context, chat, f"Ticket #{row['id']} is {label}.")
+    await clear_question(context, me, row["id"])
     await deliver(context)
+    if status == "blocked":
+        await ask(context, me, row["id"], WAITING, "Waiting for the clock board")
 
 
 async def on_error(update: object, context: Context) -> None:
@@ -606,6 +1029,8 @@ async def after_connect(app: Application) -> None:
     await quietly(app.bot.set_my_commands([("dashboard", "See your tickets"), ("help", "How to use the bot")]))
     web.app.state.bot = app.bot.username  # for the invite links on the Team page
     app.bot_data["background"] = asyncio.create_task(background(app))
+    # looked up before any new message is taken, so nothing being written right now is in the list
+    app.bot_data["recovery"] = asyncio.create_task(recover(app, unshown_drafts(app.bot_data["db"])))
     for person in store.people(app.bot_data["db"]):
         if not person["telegram_id"]:
             print(f"  {person['name']} hasn't joined yet. Their personal link: {invite_link(app, person)}")
@@ -623,6 +1048,12 @@ def already_running() -> bool:
     with socket.socket() as probe:
         probe.settimeout(1)
         return probe.connect_ex(("127.0.0.1", web.PORT)) == 0
+
+
+def to_telegram() -> HTTPXRequest:
+    # this PC's link to Telegram is slow at times, so wait longer than the default 5 seconds. A connection that fails is tried
+    # again; nothing was sent yet at that point, so no message can arrive twice
+    return HTTPXRequest(connect_timeout=20, read_timeout=30, httpx_kwargs={"transport": httpx.AsyncHTTPTransport(retries=5)})
 
 
 def main() -> None:
@@ -652,8 +1083,7 @@ def main() -> None:
         log.exception("The speech model didn't load. The next voice note tries again.")
     threading.Thread(target=tk.warm_up, daemon=True).start()
 
-    # this PC's link to Telegram is slow at times, so wait longer than the default 5 seconds
-    app = Application.builder().token(token).concurrent_updates(True).connect_timeout(20).read_timeout(30).post_init(after_connect).build()
+    app = Application.builder().token(token).concurrent_updates(True).request(to_telegram()).post_init(after_connect).build()
     app.bot_data["db"] = db
     private = filters.ChatType.PRIVATE
     app.add_handler(TypeHandler(Update, only_registered), group=-1)
@@ -664,7 +1094,7 @@ def main() -> None:
     app.add_handler(MessageHandler(private & (filters.VIDEO | filters.VIDEO_NOTE), on_video))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(
-        CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|who|start|blocked|done|change|withdraw|drop|open):\d+$|^(give|pick):\d+:\d+$")
+        CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|who|start|blocked|done|change|withdraw|drop|keep|open):\d+$|^(give|pick):\d+:\d+$")
     )
     app.add_error_handler(on_error)
     app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY], bootstrap_retries=-1)
