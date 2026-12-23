@@ -103,7 +103,7 @@ You need a Windows PC that stays on, with an NVIDIA graphics card. It was built 
 
 ### Keep it running
 
-`powershell -ExecutionPolicy Bypass -File autostart.ps1` makes Windows start the bot when you sign in, with no window, and start it again within a minute if it ever stops. Add `-Off` to turn that off.
+`powershell -ExecutionPolicy Bypass -File autostart.ps1` makes Windows start the bot when you sign in, with no window, and start it again within a minute if it ever stops. Run it again to restart the bot, or add `-Off` to stop it for good.
 
 The PC must stay on and signed in; locking the screen is fine. After a restart or a power cut, someone has to sign in to Windows once. Messages sent while it was off are picked up when it starts, for up to 24 hours. Problems and join links are written to `bot.log`.
 

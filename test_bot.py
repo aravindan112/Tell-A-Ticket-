@@ -326,6 +326,12 @@ def test_cancel_keeps_the_voice_note(chat):
     chat.bot.delete_message.assert_not_awaited()
 
 
+def test_dashboard_message_says_the_device_stays_signed_in(chat, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_URL", "http://board.test")
+    asyncio.run(bot.dashboard(NS(effective_user=NS(id=LEAD)), chat.context))
+    assert "http://board.test/login?t=" in chat.sent[0].text and chat.sent[0].text.endswith("signed in for 30 days at http://board.test")
+
+
 @pytest.mark.parametrize("heard, seconds, reply", [("", 3, "couldn't hear"), (SPOKEN, 601, "over 10 minutes")])
 def test_unusable_voice_notes_make_no_ticket(chat, heard, seconds, reply):
     chat.heard = heard

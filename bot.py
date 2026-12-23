@@ -226,7 +226,10 @@ async def dashboard(update: Update, context: Context) -> None:
 async def send_link(context: Context, person: sqlite3.Row, ticket_id: int | None = None) -> None:
     # made when asked for, because a link sitting in an old message would have to work for days
     where = "" if web.https() else ", on the office network"
-    text = f"Your dashboard link{where}:\n{web.login_link(person, ticket_id)}\n\nIt's yours only and works for 10 minutes."
+    text = (
+        f"Your dashboard link{where}:\n{web.login_link(person, ticket_id)}\n\n"
+        f"It's yours only. Open it within 10 minutes. After that, this device stays signed in for 30 days at {web.base_url()}"
+    )
     await say(context, person["telegram_id"], text, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
