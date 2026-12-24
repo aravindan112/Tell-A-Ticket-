@@ -494,8 +494,12 @@ async def refresh(context: Context, person: sqlite3.Row, ticket_id: int) -> None
         if "message to edit not found" in str(error).lower():  # they deleted it; the next news sends a new one
             await clear_question(context, person, ticket_id)
             store.drop_card(db, ticket_id, person["id"])
-        elif "not modified" not in str(error).lower():
-            log.error("Card for ticket %s refused: %s", ticket_id, error)
+        elif "not modified" not in str(error).lower():  # India had editing switched off in June 2026, so a new card takes its place
+            log.warning("Card for ticket %s can't be edited, sending it again: %s", ticket_id, error)
+            try:
+                await ring(context, person, ticket_id)
+            except BadRequest as again:
+                log.error("Card for ticket %s refused: %s", ticket_id, again)
     except TelegramError:
         store.set_card(db, ticket_id, person["id"], stale=1)
         raise

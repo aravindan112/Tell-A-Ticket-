@@ -1902,3 +1902,13 @@ def test_saying_it_updates_the_evening_message(day):
     day.heard = "Still working on 1"
     day.voice(who=MEERA)
     assert "👍 Thanks, noted" in message.text and message.buttons == {} and day.row()["status"] == "in_progress"
+
+
+def test_where_telegram_refuses_to_edit_a_new_card_takes_the_old_ones_place(sent, monkeypatch):
+    async def refuse(*_, **__):
+        raise BadRequest("Message can't be edited")
+
+    monkeypatch.setattr(sent.bot, "edit_message_text", refuse)
+    sent.tap("In progress", sent.ping, MEERA)
+    [card] = sent.bot.visible(MEERA)
+    assert card is not sent.ping and list(card.buttons) == GOING and len(sent.bot.visible(LEAD)) == 1

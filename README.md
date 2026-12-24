@@ -28,14 +28,16 @@ What I heard: (tap to open)
 [Edit]  [Cancel]
 ```
 
-Tap **Send** and Meera gets it privately, with one button: **Start**. Once she has started, that button is **Done**. To change something first, tap **Edit** and say it: "pin 40, not 14", or "give it to Ravi". Everything else is on the dashboard.
+Tap **Send** and Meera gets it privately, with four buttons: **To do**, **In progress**, **Blocked** and **Done**. She taps one, or just says "move ticket 12 to in progress". To change something first, tap **Edit** and say it: "pin 40, not 14", or "give it to Ravi". Everything else is on the dashboard.
 
 ## What it does
 
 - **Hears technical speech.** It knows about 170 electronics terms and your team's names, and learns new ones from a text file. Names are matched by sound, so "Laxmi" finds Lakshmi.
 - **Never adds anything.** Every value and every word in the ticket has to be in what you said; only small grammar words may be added. If the AI model changes or invents something, ordinary code puts your own words back. If you didn't say a priority (P0 to P3) or a clear due date, it stays empty and the bot asks. If a name fits two people, it asks which one.
 - **Checks itself.** Ordinary code, not the AI model, works out dates and priorities and compares the ticket with what you said. A number, name or "not" that got lost is flagged with ⚠️ before you send.
-- **Keeps the chat short.** Each ticket is one message in your chat, however much happens to it, with only the next step as a button. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
+- **Listens for progress too.** "12 is done, 14 is blocked because the board is missing" moves both tickets, by voice or by text. If it could mean two tickets, or the sound was poor, the bot asks and changes nothing. "Almost done" or "is 12 done?" moves nothing either.
+- **Says what is wrong.** If a voice note has no sound, is too short or is mostly noise, the bot tells you which. If the owner, the priority or the date is missing from a new ticket, it lists what you didn't say.
+- **Keeps the chat short.** Each ticket is one message in your chat, however much happens to it. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
 - **Keeps everyone informed.** Status changes, comments, photos and files travel between Telegram and the dashboard within seconds. A comment reaches the person who raised the ticket, its owner, and anyone else who joined the conversation. When a subticket is finished, whoever handles the main ticket gets the list of its subtickets and what is left; once all are done, the main ticket stands out and closes with one tap. The dashboard has a bell with what you haven't seen yet.
 - **Survives bad connections.** Every tap is saved before anything is sent, and unsent messages are retried until they arrive.
 
@@ -73,9 +75,9 @@ The bot writes by itself three times on a working day, and only to people it has
 
 | When | Who | What |
 |---|---|---|
-| 09:00 | Everyone with open tickets | What to do first, at most five, with a button for each |
-| 17:00 | People with work in progress, or due and not started | "How far are these?" with **Done** for each and one button for the rest: **Still on it**. Not asked if they already said something that day |
-| 18:00 | Admins and project managers | A recap: finished, blocked, late, started, without an owner, and without news for two days |
+| 09:00 | Everyone with open tickets | The five to do first with their buttons, then the titles of ten more |
+| 17:00 | Engineers with anything open that isn't blocked. Admins only for what is started or due | "How far are these?" with **Still on it**, **Blocked** and **Done** for each. Tap, or answer by voice. Not asked if they already said something that day |
+| 18:00 | Admins and project managers | A recap: finished, blocked, late, started, without an owner, and without news for two days. To know more, ask in the ticket's messages on the dashboard; the engineer gets it in Telegram |
 
 The order is: late, due today, P0, blocked, in progress, new, and the rest by priority and due date. A main ticket that waits for its parts is left out. So a new ticket is in the list from the first day, and nobody is reminded of all their tickets at once.
 
@@ -120,6 +122,7 @@ flowchart LR
 |---|---|
 | `ticket.py` | Speech to text, ticket writing and all the checks |
 | `bot.py` | Telegram messages and buttons |
+| `moves.py` | Understands "12 is done", with plain rules and no AI |
 | `daily.py` | The morning list, the evening question and the recap |
 | `guard.py`, `blocked.txt` | What may not get onto the board |
 | `store.py` | People, tickets, history, permissions and unsent messages in SQLite |
@@ -161,7 +164,7 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 **Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by number ("the second one is for Ravi"), then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
 
-**Do a ticket.** Tap **Start** under it, and **Done** when it is. Leave it alone and it stays **To do**. To ask something, reply to the message by text, voice, photo or file. If you are stuck, mark it **Blocked** on the dashboard and say why.
+**Do a ticket.** Tap how far it is under the ticket, or say it: "12 is done", or reply to the ticket with "this is done". For **Blocked** the bot asks what you are waiting for. To ask something, reply to the message by text, voice, photo or file.
 
 **Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works for 10 minutes; that phone or computer then stays signed in for 30 days. **Sign out** ends your sign-in on all your devices.
 

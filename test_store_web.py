@@ -1079,3 +1079,13 @@ def test_an_open_page_hears_that_the_dashboard_itself_changed(db, monkeypatch):
     monkeypatch.setattr(web, "BUILD", web.BUILD + 1)
     after = ben.get(f"/api/board?version={before['version']}")
     assert after.status_code == 200 and after.json()["build"] != before["build"]
+
+
+def test_a_new_start_puts_everything_into_the_database_file_itself(tmp_path):
+    running = store.open_db(tmp_path / "t.db")
+    store.add_person(running, "Asha", "admin", "")
+    store.open_db(tmp_path / "t.db")
+    assert (tmp_path / "t.db-wal").stat().st_size == 0
+    copied = tmp_path / "copy.db"
+    copied.write_bytes((tmp_path / "t.db").read_bytes())
+    assert [person["name"] for person in store.people(store.open_db(copied))] == ["Asha"]

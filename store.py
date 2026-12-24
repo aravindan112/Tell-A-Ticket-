@@ -116,6 +116,7 @@ def open_db(path: str | Path = DB_FILE) -> sqlite3.Connection:
     db = sqlite3.connect(path, check_same_thread=False, factory=Database)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode = WAL")  # the dashboard can read while the bot writes, and saving is faster
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # what the last run left in tickets.db-wal goes into tickets.db itself
     db.executescript(SCHEMA)
     for table, columns in ADDED.items():
         have = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
