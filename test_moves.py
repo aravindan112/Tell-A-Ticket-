@@ -80,3 +80,29 @@ def short(move):
 def test_only_what_is_clearly_about_a_status_counts(line):
     words, expected = line.split(" => ")
     assert (" | ".join(map(short, said(words))) or "-") == " ".join(expected.split())
+
+
+# with the programs ATLAS, ORION, MK 2 and MK. {15: ATLAS} is what was said with a number
+NAMED = """
+ATLAS-15 is done => done [15] {15: ATLAS}
+Atlas fifteen is done. => done [15] {15: ATLAS}
+atlas one is done => done [1] {1: ATLAS}
+Atlas ticket number 15 is blocked, the board is missing => blocked [15] [The board is missing] {15: ATLAS}
+the ATLAS 15 ticket is done => done [15] {15: ATLAS}
+Atlas 15 and Orion 16 are done => done [15, 16] {15: ATLAS, 16: ORION}
+Orion 16 is blocked because Atlas-15 used the last board => blocked [16] [Atlas-15 used the last board] {15: ATLAS, 16: ORION}
+MK 2 15 is done => done [15] {15: MK 2}
+MK 2 is done => done [2] {2: MK}
+the 15 ticket is done => done [15]
+Atlas 15 V rail is done => -
+Atlas 3.3 volt rail is done => -
+Vega 15 is done => -
+"""
+
+
+@pytest.mark.parametrize("line", NAMED.strip().splitlines())
+def test_a_ticket_can_be_named_with_its_program(line):
+    words, expected = line.split(" => ")
+    moves = said(words, {"ATLAS", "ORION", "MK 2", "MK"})
+    named = ", ".join(f"{ticket_id}: {program}" for ticket_id, program in sorted(moves[0].programs.items())) if moves else ""
+    assert " ".join(filter(None, [" | ".join(map(short, moves)) or "-", f"{{{named}}}" * bool(named)])) == expected

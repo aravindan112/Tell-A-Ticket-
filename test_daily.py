@@ -88,8 +88,8 @@ def test_each_ticket_says_its_program_and_priority_together(db, add):
     add("Check pin 14", due=-1, priority="P0", program="ORION")
     add("Lint <b>& ship", priority="P3", program=None, age=8)
     said = text(daily.write(db, someone(db, BEN), "morning", NOON))
-    assert "🔴 <b>ORION · P0 Critical</b> · 1 day late · new\n#1 Check pin 14" in said
-    assert "⚪ <b>P3 Low</b> · not started for 6 working days\n#2 Lint &lt;b&gt;&amp; ship" in said
+    assert "🔴 <b>ORION-1 · P0 Critical</b> · 1 day late · new\nCheck pin 14" in said
+    assert "⚪ <b>#2 · P3 Low</b> · not started for 6 working days\nLint &lt;b&gt;&amp; ship" in said
 
 
 def test_nobody_gets_an_empty_message(db, add):
@@ -136,7 +136,7 @@ def test_the_recap_says_what_happened_and_names_each_ticket_once(db, add):
     said = text(daily.write(db, someone(db, ASHA), "recap", NOON))
     assert "1 finished · 5 open · 1 blocked · 1 late" in said and "Done long ago" not in said
     assert all(said.count(title) == 1 for title in ("Done now", "Stuck", "Too late", "Fresh start", "Forgotten", "Unowned"))
-    assert "🔴 K7 · P0 · #3 Stuck (Ben): no parts" in said and "Too late (Ben): due 22 Dec" in said
+    assert "🔴 K7-3 · P0 · Stuck (Ben): no parts" in said and "Too late (Ben): due 22 Dec" in said
     assert "ask in the ticket's messages on the /dashboard" in said
 
 
@@ -207,4 +207,4 @@ def test_days_off_do_not_count_as_days_without_news(db, add):
     monday = NOON + timedelta(days=5)
     friday = (NOON + timedelta(days=2)).isoformat()
     assert daily.workdays_since(db, friday, monday.date()) == 1 and daily.workdays_since(db, monday.isoformat(), monday.date()) == 0
-    assert f"#{ticket_id}" in text(daily.write(db, someone(db, ASHA), "recap", NOON))
+    assert f"K7-{ticket_id}" in text(daily.write(db, someone(db, ASHA), "recap", NOON))

@@ -161,11 +161,6 @@ def to_ask_about(db: sqlite3.Connection, person_id: int, today: date) -> list[in
 # --- the words --------------------------------------------------------------
 
 
-def program_and_priority(ticket: tk.Ticket) -> str:
-    """"ORION · P0 Critical", with whatever of the two is known."""
-    return " · ".join(filter(None, [ticket.project_code, LEVELS.get(ticket.priority)]))
-
-
 def _state(db: sqlite3.Connection, row: sqlite3.Row, ticket: tk.Ticket, today: date) -> str:
     said = {"assigned": "to do", "in_progress": "in progress", "blocked": "blocked", "done": "✅ done", "cancelled": "cancelled", "new": "no owner"}[row["status"]]
     if row["status"] == "assigned" and row["assigned_at"]:
@@ -186,9 +181,12 @@ def _short(text: str, most: int = 90) -> str:
 
 def _block(db: sqlite3.Connection, row: sqlite3.Row, today: date) -> str:
     ticket = tk.Ticket.model_validate_json(row["ticket"])
-    about = program_and_priority(ticket)
-    head = f"{MARKS.get(ticket.priority, '▫️')} " + (f"<b>{escape(about, quote=False)}</b> · " if about else "") + escape(_state(db, row, ticket, today), quote=False)
-    return f"{head}\n#{row['id']} {escape(_short(ticket.title), quote=False)}"
+    about = " · ".join(filter(None, [store.number(row), LEVELS.get(ticket.priority)]))
+    return f"{MARKS.get(ticket.priority, '▫️')} <b>{escape(about, quote=False)}</b> · {escape(f'{_state(db, row, ticket, today)}\n{_short(ticket.title)}', quote=False)}"
+
+
+def _line(row: sqlite3.Row) -> str:
+    return escape(f"{store.number(row)} {_short(store.title(row), 60)}", quote=False)
 
 
 Message = tuple[str, list[list[tuple[str, str]]]]  # HTML, and rows of buttons
@@ -202,12 +200,12 @@ def morning(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: da
     parts = [hello] if shown else [hello.removesuffix(" Start with:")]
     parts += [_block(db, row, today) for row in shown]
     if others:
-        also = [f"#{row['id']} {escape(_short(store.title(row), 60), quote=False)}" for row in (store.get(db, ticket_id) for ticket_id in others[:ALSO])]
+        also = [_line(store.get(db, ticket_id)) for ticket_id in others[:ALSO]]
         parts.append("\n".join(["<b>Then</b>", *also, *([f"+ {len(others) - ALSO} more on the dashboard"] if len(others) > ALSO else [])]))
     if store.full(person):
         nobody = db.execute("SELECT id, ticket FROM tickets WHERE status = 'new' ORDER BY id").fetchall()
         if nobody:
-            names = [f"#{row['id']} {escape(_short(store.title(row), 60), quote=False)}" for row in nobody[:MOST]]
+            names = [_line(row) for row in nobody[:MOST]]
             parts.append("❓ <b>Nobody has these yet</b>\n" + "\n".join(names) + (f"\n+ {len(nobody) - MOST} more" if len(nobody) > MOST else ""))
     steps = {"assigned": [("Start", "start")], "blocked": [("Go on with", "start")], "in_progress": [("Blocked", "block"), ("Done", "done")]}
     rows = [[(f"{text} #{row['id']}", f"day:{action}:{row['id']}") for text, action in steps.get(row["status"], [])] for row in shown]
@@ -284,8 +282,8 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
             why = f"{count} subticket{'s' * (count != 1)} blocked"
         elif row["status"] != "done" and ticket.due_date and ticket.due_date < today:
             why = f"due {ticket.due_date.day} {ticket.due_date:%b}"
-        about = " · ".join(filter(None, [ticket.project_code, ticket.priority]))
-        text = f"{MARKS.get(ticket.priority, '▫️')} {f'{about} · ' if about else ''}#{row['id']} {_short(ticket.title, 60)}"
+        about = " · ".join(filter(None, [store.number(row), ticket.priority]))
+        text = f"{MARKS.get(ticket.priority, '▫️')} {about} · {_short(ticket.title, 60)}"
         return escape(text + (f" ({who})" if who else "") + (f": {_short(why, 60)}" if why else ""), quote=False)
 
     parts = [f"📊 <b>Recap, {now:%a} {today.day} {now:%b}</b>\n{len(done)} finished · {still_open} open · {len(blocked)} blocked · {len(late)} late"]

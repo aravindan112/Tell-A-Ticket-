@@ -158,8 +158,8 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
     line = lines[0]
     by, kind, text = line["person_id"], line["kind"], line["text"]
     name, mine = who(db, viewer, by), by == viewer["id"]
-    about = daily.program_and_priority(tk.Ticket.model_validate_json(row["ticket"]))
-    new = f"🔔 New from {name}" + (f": {about}" if about else "")
+    level = daily.LEVELS.get(tk.Ticket.model_validate_json(row["ticket"]).priority)
+    new = f"🔔 New from {name}" + (f": {level}" if level else "")
     blocked = "You're blocked" if mine else f"{name} is blocked"
     if kind == "comment":
         if row["status"] == "blocked" and by == row["owner_id"] and text == row["blocked_reason"]:
@@ -197,13 +197,13 @@ def facts(t: tk.Ticket, *first_and_last: str | None) -> str:
     first, *last = first_and_last
     due = t.due_date and f"due {t.due_date:%a} {t.due_date.day} {t.due_date:%b}"
     level = t.priority and f"{daily.MARKS[t.priority]} {daily.LEVELS[t.priority]}"
-    return " · ".join(filter(None, [first, t.project_code, level, due, *last]))
+    return " · ".join(filter(None, [first, level, due, *last]))
 
 
 def part_of(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> str | None:
     """Named only to those who may open the main ticket. For anyone else a subticket is an ordinary ticket."""
     main = store.get(db, row["parent_id"])
-    return f"part of #{main['id']}" if main and store.may_see(db, viewer, main) else None
+    return f"part of {store.number(main)}" if main and store.may_see(db, viewer, main) else None
 
 
 def progress_line(parts: dict[str, int]) -> str:
@@ -218,7 +218,7 @@ def part_lines(db: sqlite3.Connection, ticket_id: int, most: int = 10) -> str:
     if len(rows) > most:
         rows = [row for row in rows if row["status"] != "done"]
     lines = [
-        f"{daily.SIGNS.get(row['status'], '▫️')} {store.LABELS[row['status']]}: #{row['id']} {clip(store.title(row), 60, '…')}"
+        f"{daily.SIGNS.get(row['status'], '▫️')} {store.LABELS[row['status']]}: {store.number(row)} {clip(store.title(row), 60, '…')}"
         + (f" ({store.name(db, row['owner_id'])})" if row["owner_id"] else "")
         for row in rows[:most]
     ]
@@ -249,12 +249,12 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     if row["status"] == "draft" or editing(db, viewer, row):
         return draft_card(db, row, viewer)
     if not row["ticket"]:
-        return esc(f"Ticket #{ticket_id} was cancelled."), None
+        return esc(f"Ticket {store.number(row)} was cancelled."), None
 
     t = tk.Ticket.model_validate_json(row["ticket"])
     lines = history(db, ticket_id)
     first = clip(latest(db, row, viewer, lines), 600) if lines else ""
-    number, page = f"Ticket #{ticket_id}", web.ticket_page(ticket_id)
+    number, page = f"Ticket {store.number(row)}", web.ticket_page(ticket_id)
     title = f"{number}: {clip(t.title, 200)}"
     linked = f'<a href="{page}">{number}</a>' if page else number
     head = f"{esc(first)}\n<b>{linked}{esc(title.removeprefix(number))}</b>".lstrip()
@@ -326,8 +326,8 @@ def parts_text(db: sqlite3.Connection, main: tk.Ticket, parts: list[tk.Part], ro
         busy = owner and store.open_count(db, owner["id"])
         unknown = f"⚠️ I can't tell who “{clip(t.owner, 40)}” is, so I'll ask" if t.owner else "⚠️ Nobody named, so I'll ask"
         name = f"👤 {owner['name']} ({busy or 'nothing'} open)" if owner else unknown
-        same = {name: None for name in ("priority", "project_code") if getattr(t, name) == getattr(main, name)}
-        lines = [facts(t.model_copy(update=same), name)]
+        own = {name: getattr(t, name) for name in ("priority", "project_code") if getattr(t, name) != getattr(main, name)}
+        lines = [facts(t.model_copy(update={"priority": own.get("priority")}), name, own.get("project_code"))]
         if tk._letters(t.details) != tk._letters(t.title):
             lines.append(clip(t.details, max(room // len(parts) - 160, 60), "…"))
         if part.missing:
@@ -392,7 +392,7 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     if parts and t.priority:
         checks.append(f"The subtickets get the same priority, {daily.LEVELS[t.priority]}, unless it says otherwise below.")
 
-    title = f"Ticket #{ticket_id}: {clip(t.title, 200)}"
+    title = f"Ticket {store.number(row)}: {clip(t.title, 200)}"
     about = facts(t, owner["name"] if owner else "No owner yet", part_of(db, viewer, row))
     checks = "\n".join(checks)
     spelled = f"\nSpelling I corrected: {', '.join(note['spelled'])}" if note.get("spelled") else ""
@@ -453,7 +453,7 @@ async def ring(context: Context, person: sqlite3.Row, ticket_id: int, shown: tup
     from_database = shown is None
     shown = shown or card_for(context, ticket_id, person)
     if not shown:
-        await drop(context, person, ticket_id, f"Ticket #{ticket_id} is no longer yours.")
+        await drop(context, person, ticket_id, f"Ticket {store.number(store.get(db, ticket_id))} is no longer yours.")
         saved()
         return
     sent = await context.bot.send_message(
@@ -464,7 +464,7 @@ async def ring(context: Context, person: sqlite3.Row, ticket_id: int, shown: tup
     if from_database and card_for(context, ticket_id, person) != shown:  # it changed while there was no card to mark
         store.set_card(db, ticket_id, person["id"], stale=1)
     if old:
-        gone = (person["telegram_id"], old["message_id"], f"Ticket #{ticket_id}: the newest message is below.")
+        gone = (person["telegram_id"], old["message_id"], f"Ticket {store.number(store.get(db, ticket_id))}: the newest message is below.")
         try:
             await remove(context, *gone)
         except TelegramError:
@@ -481,7 +481,7 @@ async def refresh(context: Context, person: sqlite3.Row, ticket_id: int) -> None
     store.set_card(db, ticket_id, person["id"], stale=0)
     shown = card_for(context, ticket_id, person)
     if not shown:
-        await drop(context, person, ticket_id, f"Ticket #{ticket_id} is no longer yours.")
+        await drop(context, person, ticket_id, f"Ticket {store.number(store.get(db, ticket_id))} is no longer yours.")
         return
     try:
         await context.bot.edit_message_text(
@@ -548,7 +548,7 @@ async def send_news(context: Context, item: sqlite3.Row) -> None:
         await say(context, item["telegram_id"], item["text"])
         saved()
         if row and item["person_id"] not in (row["requester_id"], row["owner_id"]):
-            await drop(context, person, ticket_id, f"Ticket #{ticket_id} is no longer yours.")
+            await drop(context, person, ticket_id, f"Ticket {store.number(store.get(db, ticket_id))} is no longer yours.")
     except Forbidden:
         saved(BLOCKED)
     except BadRequest as error:
@@ -830,13 +830,14 @@ def answering(db: sqlite3.Connection, me: sqlite3.Row, message: Message) -> tupl
             "SELECT * FROM cards WHERE person_id = ? AND (message_id = ? OR question_id = ?)", (me["id"], reply.message_id, reply.message_id)
         ).fetchone()
         # a card can mention other tickets, so what we remember comes first, then a line that starts with the number
-        found = re.search(r"^ticket #(\d+)", asked, re.I | re.M) or re.search(r"ticket #(\d+)", asked, re.I)
+        number = r"ticket (?:#|[^\n:]*-)(\d+)\b"  # "Ticket ATLAS-15: ...", and "Ticket #15" without a program or from before
+        found = re.search(f"^{number}", asked, re.I | re.M) or re.search(number, asked, re.I)
         ticket_id = held["ticket_id"] if held else found and int(found[1])
         row = store.get(db, ticket_id) if ticket_id else None
         if not row or not store.may_see(db, me, row):
             return None, ""
         card = bool(held) and held["message_id"] == reply.message_id
-        question = asked if not card and asked.startswith("Ticket #") else ""
+        question = asked if not card and asked.startswith("Ticket ") else ""
         purpose = "comment"
         if row["status"] == "draft":
             purpose = "edit" if row["requester_id"] == me["id"] else ""
@@ -907,7 +908,7 @@ async def listen(context: Context, me: sqlite3.Row, message: Message, voice, row
         await which_ticket(context, me, heard, trouble)
         return
     if trouble and row:  # a new ticket is shown before it is sent; this would go straight onto one that is there
-        await say(context, chat, f"🔇 I heard: “{clip(heard, 600, '…')}”\n\n⚠️ {trouble} So I didn't add it to ticket #{row['id']}. Please say it again, or type it.")
+        await say(context, chat, f"🔇 I heard: “{clip(heard, 600, '…')}”\n\n⚠️ {trouble} So I didn't add it to ticket {store.number(row)}. Please say it again, or type it.")
         return
     if not await for_work(context, me, heard, not row):
         return
@@ -916,7 +917,7 @@ async def listen(context: Context, me: sqlite3.Row, message: Message, voice, row
     elif purpose in ("edit", "owner"):  # deleted later; what someone said to a colleague stays
         store.add_voice_correction(db, row["id"], message.message_id)
         if purpose == "edit" and store.get(db, row["id"])["status"] != "cancelled":
-            text = f"Heard, for ticket #{row['id']}:\n{clip(heard, CARD_MOST)}\n\nWriting your change…"
+            text = f"Heard, for ticket {store.number(row)}:\n{clip(heard, CARD_MOST)}\n\nWriting your change…"
             async with SENDING:
                 await quietly(ring(context, me, row["id"], shown=(esc(text), None)))
     await on_words(context, me, row, purpose, heard, message, respelled)
@@ -1007,7 +1008,7 @@ def _found(db: sqlite3.Connection, me: sqlite3.Row, move: moves.Move) -> list[sq
 async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purpose: str, words: str, message: Message, trouble: str = "") -> bool:
     """True if they said how far their tickets are, and that is done now or has been asked back. Never guesses which ticket."""
     db, chat = context.bot_data["db"], me["telegram_id"]
-    said, reply = moves.said(words), bool(message.reply_to_message)
+    said, reply = moves.said(words, store.programs(db)), bool(message.reply_to_message)
     here = row if row and reply and row["status"] != "draft" else None
     if not said or purpose == "owner":
         return False
@@ -1019,8 +1020,10 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
     for move in said:
         if move.ids:
             rows = [store.get(db, ticket_id) for ticket_id in move.ids]
-            unknown += [ticket_id for ticket_id, one in zip(move.ids, rows) if not one or one["status"] == "draft" or not store.may_see(db, me, one)]
-            rows = [one for one in rows if one and one["id"] not in unknown]
+            for ticket_id, one in zip(move.ids, rows):
+                called = f"{move.programs[ticket_id]}-{ticket_id}" if ticket_id in move.programs else None  # "ORION 15" isn't ATLAS-15
+                if not one or one["status"] == "draft" or not store.may_see(db, me, one) or called and tk._letters(called) != tk._letters(store.number(one)):
+                    unknown.append(called or f"#{ticket_id}")
         elif here and not move.about:
             if here["owner_id"] != me["id"] and not (move.order and store.may_move(me, here, move.status)):
                 return False  # "it's done" from someone else is something they tell the owner
@@ -1036,7 +1039,7 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
                 return True
         plan += [(one, move) for one in rows]
     if unknown:
-        there = f"{'tickets' if len(unknown) > 1 else 'a ticket'} {', '.join(f'#{ticket_id}' for ticket_id in unknown)}"
+        there = f"{'tickets' if len(unknown) > 1 else 'a ticket'} {', '.join(unknown)}"
         await which_ticket(context, me, words, f"I can't find {there} among yours, so I changed nothing.")
         return True
     if trouble:  # what was heard may be wrong, and "done" is told to others at once
@@ -1050,14 +1053,14 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
     for one, move in plan:
         label = store.LABELS[move.status]
         if not store.may_move(me, one, move.status):
-            refused.append(f"#{one['id']}: only the person who does it, or an admin, can move it.")
+            refused.append(f"{store.number(one)}: only the person who does it, or an admin, can move it.")
         elif not one["owner_id"]:
-            refused.append(f"#{one['id']}: choose who should do it first.")
+            refused.append(f"{store.number(one)}: choose who should do it first.")
         else:
             try:
                 changed = store.set_status(db, one["id"], move.status, me["id"], move.note or None if move.status == "blocked" else None)
             except store.NotAllowed as error:
-                refused.append(f"#{one['id']}: {error}")
+                refused.append(f"{store.number(one)}: {error}")
                 continue
             if not changed and move.status == "in_progress":
                 store.log(db, one["id"], me["id"], "still", "is still on it")
@@ -1065,7 +1068,7 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
                 store.comment(db, one["id"], move.note, me["id"])
             if move.status == "blocked" and not move.note and one["owner_id"] == me["id"] and not store.get(db, one["id"])["blocked_reason"]:
                 ask_why = one["id"]
-            done.append(f"{daily.SIGNS[move.status]} #{one['id']} {clip(store.title(one), 60, '…')}: {label.lower()}" + (f". {clip(move.note, 200, '…')}" if move.note else ""))
+            done.append(f"{daily.SIGNS[move.status]} {store.number(one)} {clip(store.title(one), 60, '…')}: {label.lower()}" + (f". {clip(move.note, 200, '…')}" if move.note else ""))
     await react(context, chat, message, "👍" if done else "🤔")
     await deliver(context)
     if refused or len(done) > 1 or done and not here:
@@ -1097,7 +1100,7 @@ async def which_ticket(
         parts.append("To tell someone something about a ticket, reply to its message. New tickets come from the admins and project managers.")
     action = next(name for name, status in WORK_STATUS.items() if status == move.status) if move else "show"
     label = f"{store.LABELS[move.status]}: " if move else ""
-    buttons = [[(f"{label}#{row['id']} {clip(store.title(row), 40, '…')}", f"pick:{action}:{row['id']}")] for row in rows[:NAMES_SHOWN]]
+    buttons = [[(f"{label}{store.number(row)} {clip(store.title(row), 40, '…')}", f"pick:{action}:{row['id']}")] for row in rows[:NAMES_SHOWN]]
     if move:
         buttons.append([("Something else", "pick:none:0")])
     await say(context, me["telegram_id"], "\n\n".join(parts), reply_markup=keyboard(*buttons) if buttons else None)
@@ -1130,7 +1133,7 @@ async def on_words(
             return
     elif purpose == "owner":
         if store.get(db, row["id"])["status"] != "new":  # cancelled or given away while this was being heard
-            await say(context, chat, f"Ticket #{row['id']} has already been dealt with, so I didn't change who has it.")
+            await say(context, chat, f"Ticket {store.number(row)} has already been dealt with, so I didn't change who has it.")
             return
         if not (owner := store.match(store.takers(db, me), tk.tidy(words, store.words(db))[0])):
             await ask(context, me, row["id"], f"{WHO} I don't know which person that is. Reply with the full name.", "Full name")
@@ -1154,7 +1157,7 @@ async def draft(context: Context, me: sqlite3.Row, ticket_id: int, correction: s
     async with WRITING[ticket_id]:
         row = store.get(db, ticket_id)  # as it is now, not as it was before the listening started
         if row["status"] == "cancelled":
-            await say(context, me["telegram_id"], f"Ticket #{ticket_id} was cancelled, so I didn't change it.")
+            await say(context, me["telegram_id"], f"Ticket {store.number(row)} was cancelled, so I didn't change it.")
             return False
         try:
             return await write_draft(context, me, row, correction, spelled, fresh)
@@ -1215,7 +1218,7 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
     latest_row = store.get(db, ticket_id)  # the dashboard and other buttons don't wait for this
     if before and (latest_row["status"] == "cancelled" or latest_row["ticket"] != row["ticket"]):
         await show(context, me, ticket_id)
-        await say(context, chat, f"Ticket #{ticket_id} was changed or cancelled while I was writing, so I didn't keep your change.")
+        await say(context, chat, f"Ticket {store.number(latest_row)} was changed or cancelled while I was writing, so I didn't keep your change.")
         return False
     if is_draft:
         if correction and before:
@@ -1297,8 +1300,9 @@ async def clear_question(context: Context, me: sqlite3.Row, ticket_id: int) -> N
 
 async def ask(context: Context, me: sqlite3.Row, ticket_id: int, text: str, example: str) -> None:
     """A question that opens the keyboard. It is removed once answered, or when the next one replaces it."""
-    # the reply carries "Ticket #n" back to us, so it works even if the question was never noted
-    sent = await say(context, me["telegram_id"], f"Ticket #{ticket_id}: {text}", reply_markup=ForceReply(input_field_placeholder=example))
+    # the reply carries "Ticket ATLAS-15" back to us, so it works even if the question was never noted
+    number = store.number(store.get(context.bot_data["db"], ticket_id))
+    sent = await say(context, me["telegram_id"], f"Ticket {number}: {text}", reply_markup=ForceReply(input_field_placeholder=example))
     await clear_question(context, me, ticket_id)
     store.set_card(context.bot_data["db"], ticket_id, me["id"], question_id=sent.message_id)
 
@@ -1333,7 +1337,7 @@ async def on_button(update: Update, context: Context) -> None:
     if not held and (row["status"] != "draft" or row["requester_id"] == me["id"]):
         store.set_card(db, row["id"], me["id"], message_id=tapped)
     elif held and tapped < held["message_id"]:  # a newer one is their card still being sent
-        await quietly(remove(context, chat, tapped, f"Ticket #{row['id']}: see my newer message about it."))
+        await quietly(remove(context, chat, tapped, f"Ticket {store.number(row)}: see my newer message about it."))
 
     if action in WORK_STATUS:
         await on_work(query, context, me, row, WORK_STATUS[action])
@@ -1367,11 +1371,11 @@ async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, a
         return
     if action == "cancel":
         store.update(db, row["id"], **({"status": "cancelled"} if is_draft else {"revision": None}))
-        await quietly(query.answer("Cancelled. Your voice note is still in the chat." if is_draft else f"Ticket #{row['id']} stays as it was."))
+        await quietly(query.answer("Cancelled. Your voice note is still in the chat." if is_draft else f"Ticket {store.number(row)} stays as it was."))
         await clear_question(context, me, row["id"])
         if is_draft:
             async with SENDING:
-                await drop(context, me, row["id"], f"Ticket #{row['id']} cancelled.")
+                await drop(context, me, row["id"], f"Ticket {store.number(row)} cancelled.")
         await deliver(context)
         return
 

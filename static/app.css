@@ -102,7 +102,7 @@ input::placeholder,textarea::placeholder{color:var(--soft);opacity:.8}select{cur
 .face{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;border-radius:50%;font-size:.7rem;font-weight:700;color:#fff;background:var(--tone);letter-spacing:.02em}
 .face.big{width:36px;height:36px;font-size:.82rem}.face.none{background:none;border:1.500px dashed var(--soft);color:var(--soft)}
 .tag{display:inline-flex;flex:none;border-radius:6px;overflow:hidden;font-size:.76rem;font-weight:650;line-height:1.75;white-space:nowrap}
-.tag span{padding:0 8px;background:var(--wash);color:var(--soft)}.tag .code{font-family:"Cascadia Mono",Consolas,monospace;color:var(--ink);box-shadow:inset -1px 0 var(--line)}.tag .code:only-child{box-shadow:none}
+.tag span{padding:0 8px;background:var(--wash);color:var(--soft)}
 .tag .P0{background:var(--late);color:#fff}.tag .P1{background:var(--late-wash);color:var(--late)}.tag .P2{background:var(--blue-wash);color:var(--blue-ink)}
 :root[data-theme=dark] .tag .P0{color:#1d0505}
 
@@ -172,7 +172,7 @@ th,td{padding:9px 10px;border-bottom:1px solid var(--line)}
 /* a main ticket whose subtickets are all done: only the closing is left */
 .parts.ready{color:var(--power-ink);font-weight:700}:is(.ticket,.box).ready{border-color:var(--power);box-shadow:0 0 0 1px var(--power),0 8px 24px color-mix(in srgb,var(--power) 22%,transparent);background:linear-gradient(150deg,color-mix(in srgb,var(--power) 16%,var(--raised)),var(--raised))}
 .ticket.ready .btn{width:100%;justify-content:center;margin-bottom:9px}.box.ready h2{color:var(--power-ink)}.box.ready .cut{font-weight:650}.closing{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}.closing .item{flex:1 1 300px;width:auto}.note.good{background:var(--power-wash);color:var(--power-ink);font-weight:600}
-.id{white-space:nowrap;flex:none}.item .row{flex-wrap:wrap;gap:4px 8px}.id.up:hover{color:var(--power-ink);text-decoration:underline}.inner{margin:6px -8px 0}
+.id{overflow-wrap:anywhere}.sheet .id{white-space:nowrap}.a-title{min-width:220px}.item .row{flex-wrap:wrap;gap:4px 8px}.id.up:hover{color:var(--power-ink);text-decoration:underline}.inner{margin:6px -8px 0}
 
 /* list */
 .sheet{padding:0;overflow:auto}.sheet table{min-width:820px}.sheet th{position:sticky;top:0;background:var(--card);z-index:1;padding:0}.sheet th button{padding:12px 10px;width:100%;font-weight:600}
@@ -296,8 +296,8 @@ body:has(.hero):not(:has(.switch)) #bell{top:40px;margin-right:14px}
   .closing .item,.closing .btn{flex:1 0 100%;justify-content:center}.closing .item{justify-content:flex-start}
   .board{grid-auto-columns:calc(100vw - 44px);gap:10px;margin:0 -14px;padding:0 14px 8px;scroll-padding:0 14px;scroll-snap-type:x mandatory;scrollbar-width:none}.lane{min-height:52vh;scroll-snap-align:center}.ticket{padding:14px}.ticket h3{font-size:1rem}
   .sheet table{min-width:0}.sheet thead,.sheet .wide{display:none}.sheet tbody{display:block}.sheet tr{display:flex;flex-wrap:wrap;align-items:center;gap:7px 9px;padding:13px 14px;border-bottom:1px solid var(--line)}.sheet tr:last-child{border:0}
-  .sheet td{padding:0;border:0}.sheet td:empty{display:none}.a-id{order:-3;width:34px}.a-title{order:-2;width:calc(100% - 90px);font-weight:600}.a-owner{order:-1;font-size:0}.a-owner .face{font-size:.7rem}
-  .log .a-id{width:auto}.log .part .a-id{padding-left:0}.log .part{padding-left:26px}.log .a-title{flex:1 1 55%;width:auto}
+  .sheet td{padding:0;border:0}.sheet td:empty{display:none}.a-id{order:-3;max-width:100%}.sheet .id{white-space:normal}.a-title{order:-2;flex:1 1 55%;min-width:0;font-weight:600}.a-owner{order:-1;font-size:0}.a-owner .face{font-size:.7rem}
+  .log .part .a-id{padding-left:0}.log .part{padding-left:26px}
   .a-name{flex:1 1 60%}.a-bar{order:5;width:100%}.a-bar>.soft{display:none}
   .month{display:block;border:0;background:none}.month>b,.day.out,.day.free{display:none}.day{min-height:0;border:1px solid var(--line);border-radius:14px;margin-bottom:9px;padding:11px 12px;gap:6px}.due{padding:9px 11px;font-size:.95rem}.day-name{display:inline}.day.today{border-color:var(--power)}.day{scroll-margin-top:76px}.day.today>span{display:inline-flex;align-items:center;gap:4px;width:auto;padding:0 9px;border-radius:12px;justify-self:start;align-self:flex-start}
   @supports (appearance:base-select){

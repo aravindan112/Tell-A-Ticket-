@@ -2,9 +2,10 @@
 whatever isn't clearly about the status of a ticket is left alone, so it can still be a comment or a new ticket."""
 
 import re
+from collections.abc import Iterable
 from typing import NamedTuple
 
-from ticket import _plain
+from ticket import _plain, _spellings
 
 
 class Move(NamedTuple):
@@ -13,6 +14,7 @@ class Move(NamedTuple):
     about: str = ""  # or how they named it: "the clock ticket"
     note: str = ""  # what else they said. For a blocked one, why
     order: bool = False  # "move it to done", which can't be meant for anyone but the bot
+    programs: dict[int, str] = {}  # the program they said with a number: {15: "ATLAS"} for "ATLAS 15"
 
 
 DONE = r"done|finished|completed?|closed|resolved|solved"
@@ -21,7 +23,8 @@ STUCK = r"blocked|stuck|on hold|held up"
 TODO = r"to[ -]?do|not (?:yet )?started(?: yet)?"
 STATUSES = {"done": DONE, "in_progress": rf"{GOING}|progress", "blocked": rf"{STUCK}|hold|block", "assigned": TODO}
 
-_ONE = r"(?:the )?(?:(?:sub[- ]?)?(?:tickets?|tasks?|items?) ?)?(?:numbers? ?)?#? ?\d+"
+_NAMED = "\ue000"  # stands behind a number that was said with its program, while we look
+_ONE = rf"(?:the )?(?:(?:sub[- ]?)?(?:tickets?|tasks?|items?) ?)?(?:numbers? ?)?#? ?\d+{_NAMED}?(?: (?:ticket|task))?"
 _WORK = r"(?:sub[- ]?)?(?:ticket|task|item|one|work|job)"
 SUBJECT = rf"(?P<ids>{_ONE}(?:(?:,| and|, and| &) {_ONE})*)|(?:it|this|that|(?:this|that|the|my) {_WORK})|(?:the|my|that|this) (?P<about>[\w/.-]+(?: [\w/.-]+){{0,6}}) (?:ticket|task|item|one)"
 _IS = r"(?:is|are|was|were|has been|have been|has|have|got|'s|'re|'ve)"
@@ -62,9 +65,18 @@ def _clause(text: str) -> Move | None:
     return None
 
 
-def said(words: str) -> list[Move]:
-    """Every ticket they gave a status, in order. Empty unless it is clear."""
+def said(words: str, programs: Iterable[str] = ()) -> list[Move]:
+    """Every ticket they gave a status, in order. Empty unless it is clear. `programs`: what can stand before a number."""
     text = re.sub(r"\bno\.? ?(?=\d)", "number ", _plain(re.sub(r"\b(ticket|task|number|no\.?) one\b", r"\1 1", words, flags=re.I)), flags=re.I)
+    named, spoken = {}, {}
+    for program in sorted(programs, key=len, reverse=True):  # "MK 2" before "MK"
+
+        def alone(found: re.Match) -> str:
+            ticket_id = int(found["id"]) if found["id"].isdigit() else 1
+            named[ticket_id], spoken[str(ticket_id)] = program, found[0]
+            return f"{ticket_id}{_NAMED}"
+
+        text = re.sub(rf"(?<!\w)(?:{_spellings(program)})[\s-]*(?:(?:ticket|task|number)\s*)*#?\s*(?P<id>\d+|one)(?!\w|\.\d)", alone, text, flags=re.I)
     pieces, at = [], 0  # each with what stood before it and what comes after it
     joiner = ""
     for cut in [*_CUT.finditer(text), None]:
@@ -109,4 +121,5 @@ def said(words: str) -> list[Move]:
         if moves[0].status == "done" and _DOUBT.search(" ".join(early)):
             return []
         moves[0] = moves[0]._replace(note=". ".join([*early, *filter(None, [moves[0].note])]))
-    return [move._replace(note=move.note[:1].upper() + move.note[1:]) for move in moves]
+    as_said = lambda note: re.sub(rf"(\d+){_NAMED}", lambda m: spoken[m[1]], note)
+    return [move._replace(note=as_said(move.note[:1].upper() + move.note[1:]), programs=named) for move in moves]

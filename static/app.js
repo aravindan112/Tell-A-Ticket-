@@ -125,7 +125,10 @@ const shortDate = (iso) => day(iso).toLocaleDateString("en-IN", { day: "numeric"
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 /** Without subtickets whose main ticket is in there too: that one stands for them, so nothing is shown or counted twice. */
 const outer = (tickets) => { const ids = new Set(tickets.map((ticket) => ticket.id)); return tickets.filter((ticket) => !ids.has(ticket.parent)); };
-const idOf = (ticket) => h("span.id", ticket.parent && h("span", { "data-tip": `Part of #${ticket.parent}` }, `#${ticket.parent} › `), `#${ticket.id}`);
+/** ATLAS-15, or #15 without a program. A subticket stands behind its main ticket, and the program is said once: ATLAS-14 › 15 */
+const partOf = (ticket) => `${ticket.main} › ${ticket.project && ticket.main === `${ticket.project}-${ticket.parent}` ? ticket.id : ticket.number}`;
+const idOf = (ticket) => h("span.id", ticket.parent && { "data-tip": `Part of ${ticket.main}` }, ticket.parent ? partOf(ticket) : ticket.number);
+const numberOf = (id) => data.tickets.find((ticket) => ticket.id === id)?.number || `#${id}`;
 
 /** How far a ticket's subtickets are: one small block for each, and the words. */
 /** Every subticket is done, so somebody only has to look at it and close it. */
@@ -175,12 +178,7 @@ function face(id, className = "") {
   return h("span.face", { class: className, style: { "--tone": TINTS[id % TINTS.length] }, "data-tip": name, "aria-label": name, role: "img" }, initials(name));
 }
 
-/** Program and priority as one label, such as "ORION | P0 Critical". */
-function tag({ project, priority }) {
-  if (!project && !priority) return null;
-  return h("span.tag", { "data-tip": [project && `Program ${project}`, priority && `${PRIORITY[priority]} priority`].filter(Boolean).join("\n") },
-    project && h("span.code", project), priority && h("span", { class: priority }, `${priority} ${PRIORITY[priority]}`));
-}
+const tag = ({ priority }) => priority && h("span.tag", { "data-tip": `${PRIORITY[priority]} priority` }, h("span", { class: priority }, `${priority} ${PRIORITY[priority]}`));
 
 const statusChip = (status) => h("span.chip", { class: status }, status === "blocked" ? icon("stop") : status === "done" ? icon("check") : null, LABELS[status]);
 const dueChip = (ticket) => ticket.due && h("span.chip", { class: isLate(ticket) ? "late" : "" }, icon("clock"), dueText(ticket));
@@ -238,7 +236,7 @@ function shown() {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
   const week = isoDay(addDays(monday(today()), 6)), from = { week: isoDay(monday(today())), month: `${data.today.slice(0, 7)}-01`, year: `${data.today.slice(0, 4)}-01-01` }[when];
   return inView().filter((ticket) => {
-    const text = `#${ticket.id} ${ticket.title} ${ticket.details} ${ticket.project} ${ticket.owner ? nameOf(ticket.owner) : ""}`.toLowerCase();
+    const text = `#${ticket.id} ${ticket.number} ${ticket.title} ${ticket.details} ${ticket.project} ${ticket.owner ? nameOf(ticket.owner) : ""}`.toLowerCase();
     return (
       words.every((word) => text.includes(word)) &&
       (!owner || String(ticket.owner ?? "none") === owner) &&
@@ -369,8 +367,8 @@ function job(ticket, n) {
   return h("article.job.rise", { class: `${ticket.status}${isLate(ticket) ? " late" : ""}`, style: { "--n": Math.min(n + 1, 8) } },
     h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
     h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
-      h("span.row", tag(ticket), dueChip(ticket), statusChip(ticket.status), newMark(ticket.id)), h("b", ticket.title),
-      h("span.small.soft", `#${ticket.id} from ${nameOf(ticket.requester)}`, ticket.status === "blocked" && `, waiting on: ${ticket.reason || "no reason given yet"}`), progress(ticket)),
+      h("span.row", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), newMark(ticket.id)), h("b", ticket.title),
+      h("span.small.soft", `From ${nameOf(ticket.requester)}`, ticket.status === "blocked" && `, waiting on: ${ticket.reason || "no reason given yet"}`), progress(ticket)),
     h(".act", h("button.btn.main", { "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, icon(next === "done" ? "check" : "pulse"), step),
       ticket.status !== "blocked" && h("button.btn", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, icon("stop"), "Blocked")));
 }
@@ -379,7 +377,7 @@ function job(ticket, n) {
 const openOnes = (ids) => ids.map((id) => data.tickets.find((ticket) => ticket.id === id)).filter((ticket) => ticket && isOpen(ticket));
 const box = (title, n, extra, ...inside) => h("section.box.rise", { style: { "--n": n } }, h("header", h("h2", title), extra), inside);
 const activity = (most) => data.recent.filter((line) => inView().some((ticket) => ticket.id === line.ticket)).slice(0, most).map((line) => h("button.item", { onclick: () => openTicket(line.ticket) }, face(line.who),
-  h("span.grow", h(".cut", h("b", nameOf(line.who)), " ", line.kind === "comment" ? `said: ${line.text}` : line.text), h("span.small.soft", `#${line.ticket}, `, since(line.at)))));
+  h("span.grow", h(".cut", h("b", nameOf(line.who)), " ", line.kind === "comment" ? `said: ${line.text}` : line.text), h("span.small.soft", `${numberOf(line.ticket)}, `, since(line.at)))));
 
 /** The day so far, the same facts as the bot's evening recap. */
 function todayBox() {
@@ -409,7 +407,7 @@ function projectBox(all) {
     h("button.person.code", { onclick: () => go("board", { project: code }), "data-tip": `${open.length} open, ${done} of ${all} finished` },
       h("span.chip.code", code),
       h("span.levels", [...Object.keys(PRIORITY), null].map((level) => { const count = open.filter((ticket) => (ticket.priority || null) === level).length; return count > 0 && h("span.tag", h("span", { class: level || "" }, `${level || "Not set"} × ${count}`)); }), !open.length && h("span.small.soft", "All finished")),
-      h("span.num.small", `${Math.round((100 * done) / all)}% done`))),
+      h("span.num.small", `${done} of ${all} done`))),
     over > 0 && h("a.small.last", { href: `#/finished${place().all ? "?all=1" : ""}` }, plural(over, "finished program")));
 }
 
@@ -553,7 +551,7 @@ async function changeStatus(ticket, status, from) {
   draw({ from: from && { [ticket.id]: from } });
   if (status === "done") burst(from || document.querySelector(`.ticket[data-id="${ticket.id}"]`)?.getBoundingClientRect());
   if (!(await send(`/api/ticket/${ticket.id}/status`, "POST", { status, reason }))) Object.assign(ticket, before), draw();
-  else say(`#${ticket.id} is now ${LABELS[status].toLowerCase()}`);
+  else say(`${ticket.number} is now ${LABELS[status].toLowerCase()}`);
 }
 
 /** A small shower of solder for a finished ticket. */
@@ -572,7 +570,7 @@ function askReason(ticket) {
     const form = $("form");
     let answer = null;
     present(form, "What is it waiting on?", h(".inside", h("form", { onsubmit: (event) => { event.preventDefault(); answer = event.target.reason.value.trim(); form.close(); } },
-      h("h1", "What is it waiting on?"), h("p.soft", `#${ticket.id} ${ticket.title}`),
+      h("h1", "What is it waiting on?"), h("p.soft", `${ticket.number} ${ticket.title}`),
       h("label", "Reason", h("textarea", { name: "reason", maxlength: 1000, placeholder: "Waiting for the clock board from the vendor" })),
       h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Keep as it is"), h("button.btn.main", "Mark blocked")))));
     form.addEventListener("close", () => resolve(answer), { once: true });
@@ -597,7 +595,7 @@ function list() {
         h("button", { onclick: () => { sort = { by: key, down: sort.by === key && !sort.down }; draw(); } }, label, sort.by === key ? (sort.down ? " ↓" : " ↑") : ""))))),
       h("tbody", tickets.map((ticket) => h("tr", { "data-id": ticket.id, tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
         h("td.a-id", idOf(ticket)), h("td.a-title", newMark(ticket.id), yours(ticket), ticket.title, progress(ticket)), h("td", statusChip(ticket.status)), h("td", tag({ priority: ticket.priority }) || h("span.soft.wide", "Not set")),
-        h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td", ticket.project && h("span.chip.code", ticket.project)),
+        h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td.wide", ticket.project && h("span.chip.code", ticket.project)),
         h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
       all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
       !tickets.length && h("p.empty", { style: { padding: "20px" } }, "No ticket matches these filters.")), olderNote()];
@@ -697,7 +695,7 @@ function calendar() {
         const iso = isoDay(date), due = tickets.filter((ticket) => ticket.due === iso).sort(byUrgency);
         return h(".day", { class: `${date.getMonth() !== month.getMonth() ? "out" : ""} ${iso === data.today ? "today" : ""} ${due.length || iso === data.today ? "" : "free"}` },
           h("span", h("span.day-name", `${date.toLocaleDateString("en-IN", { weekday: "short" })} `), String(date.getDate())),
-          due.map((ticket, i) => h("button.due.cut", { hidden: due.length > 5 && i > 3, style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status] }, "data-tip": `#${ticket.id} ${ticket.title}\n${ticket.owner ? nameOf(ticket.owner) : "Nobody yet"}, ${isLate(ticket) ? "overdue" : LABELS[ticket.status].toLowerCase()}`, onclick: () => openTicket(ticket.id) }, ticket.title)),
+          due.map((ticket, i) => h("button.due.cut", { hidden: due.length > 5 && i > 3, style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status] }, "data-tip": `${ticket.number} ${ticket.title}\n${ticket.owner ? nameOf(ticket.owner) : "Nobody yet"}, ${isLate(ticket) ? "overdue" : LABELS[ticket.status].toLowerCase()}`, onclick: () => openTicket(ticket.id) }, ticket.title)),
           due.length > 5 && h("button.more", { onclick: (event) => { event.target.parentNode.querySelectorAll(".due").forEach((ticket) => (ticket.hidden = false)); event.target.remove(); } }, `${due.length - 4} more`));
       }))];
 }
@@ -836,13 +834,13 @@ async function openTicket(id) {
   const quick = ticket.may_edit && isOpen(ticket), set = (key, read = String) => async ({ target }) => {
     if (key === "due" && target.value && target.value < "2020") return; // still typing the year
     const value = target.value ? read(target.value) : null;
-    if (await saveFields(id, { [key]: value })) say(key === "owner" ? `#${id} is with ${nameOf(value)} now` : "Saved");
+    if (await saveFields(id, { [key]: value })) say(key === "owner" ? `${ticket.number} is with ${nameOf(value)} now` : "Saved");
     target.blur(); // or the panel would wait for them to finish; only now, because a menu that closes takes the keyboard back
     delete panel.dataset.shown; // what was refused goes back to what it was
     refreshPanel();
   };
   const inside = h(".inside",
-    h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, `#${ticket.parent} › #${ticket.id}`) : idOf(ticket), !ticket.may_write && h("span.chip", "Read only"), !quick && tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
+    h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, partOf(ticket)) : idOf(ticket), !ticket.may_write && h("span.chip", "Read only"), !quick && tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
       ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"), h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
     h("h1", ticket.title),
     h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": status === "blocked" ? "var(--copper)" : status === "assigned" ? "var(--blue)" : "var(--power)" },
@@ -854,7 +852,7 @@ async function openTicket(id) {
     h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), quick ? h("select", { name: "owner", "aria-label": "Owner", onchange: set("owner", Number) }, !ticket.owner && h("option", { value: "" }, "Choose who does it"), ownerOptions(ticket)) : ticket.owner ? nameOf(ticket.owner) : "Nobody yet"),
       h("dt", "Priority"), h("dd", quick ? h("select", { name: "priority", "aria-label": "Priority", class: ticket.priority || "", onchange: set("priority") }, priorityOptions(ticket)) : tag({ priority: ticket.priority }) || h("span.soft", "Not set")),
       h("dt", "Due"), h("dd.row", quick && h("input", { name: "due", type: "date", "aria-label": "Due", value: ticket.due || "", onchange: set("due") }), quick ? isLate(ticket) && dueChip(ticket) : dueChip(ticket) || h("span.soft", "Not set")),
-      h("dt", "Program"), h("dd", tag({ project: ticket.project }) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)))),
+      h("dt", "Program"), h("dd", (ticket.project && h("span.chip.code", ticket.project)) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)))),
     (ticket.parts || ticket.may_split) && h("section", h(".row", h("h2", "Subtickets"), progress(ticket), h("span.grow"),
       ticket.may_split && h("button.btn", { onclick: () => openForm(null, ticket) }, icon("plus"), "Add")),
       ticket.subtickets.length > 0 && h(".inner", ticket.subtickets.map((part) => ticketLine({ ...part, parent: null }, true)))),
@@ -864,11 +862,11 @@ async function openTicket(id) {
       h("li", face(line.who), h("div", h("b", nameOf(line.who)), " ", line.text, " ", h("span.small.soft", since(line.at))))))),
     ticket.may_edit && !["cancelled", "done"].includes(ticket.status) && h(".end", h("button.btn.danger", { onclick: async () => {
       const left = ticket.parts ? ticket.parts.total - ticket.parts.done : 0;
-      if (!(await sure(`Cancel ticket #${id}${left ? ` and its ${plural(left, "open subticket")}` : ""}? ${left ? "Everyone working on them will be told." : ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`, "Cancel ticket", true, "Keep it"))) return;
-      if (await send(`/api/ticket/${id}/status`, "POST", { status: "cancelled" })) say(`#${id} cancelled`), panel.close();
+      if (!(await sure(`Cancel ticket ${ticket.number}${left ? ` and its ${plural(left, "open subticket")}` : ""}? ${left ? "Everyone working on them will be told." : ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`, "Cancel ticket", true, "Keep it"))) return;
+      if (await send(`/api/ticket/${id}/status`, "POST", { status: "cancelled" })) say(`${ticket.number} cancelled`), panel.close();
     } }, "Cancel ticket")),
     discussion(ticket, talk));
-  const label = `Ticket #${id}: ${ticket.title}`;
+  const label = `Ticket ${ticket.number}: ${ticket.title}`;
   if (!same || !ticket.may_write === !!panel.querySelector(".composer")) present(panel, label, inside, ticket.may_write ? composer(ticket) : "");
   else { // the message box stays as it is, so nobody loses their place while typing
     const old = panel.querySelector(".inside"), unfolded = [...old.querySelectorAll("details")].map((part) => part.open);
@@ -956,7 +954,7 @@ function programField(now) {
 /** `ticket`: one to edit. `main`: the ticket to add a subticket to. Neither: a new ticket. */
 function openForm(ticket, main) {
   const form = $("form"), team = ownerOptions(ticket);
-  const heading = ticket ? `Edit #${ticket.id}` : main ? `New subticket of #${main.id}` : "New ticket", only = !ticket && team.length === 1;
+  const heading = ticket ? `Edit ${ticket.number}` : main ? `New subticket of ${main.number}` : "New ticket", only = !ticket && team.length === 1;
   const field = (label, control) => h("label", label, control);
   const read = () => {
     const { title, details, owner, project, priority, due } = form.querySelector("form").elements;
@@ -971,7 +969,7 @@ function openForm(ticket, main) {
     save.disabled = false;
     if (!saved) return;
     form.close();
-    say(ticket ? `Saved #${ticket.id}` : `Raised #${saved.id}`);
+    say(`${ticket ? "Saved" : "Raised"} ${saved.number}`);
   } },
     h("h1", heading), main && h("p.soft", main.title),
     field("Title", h("input", { name: "title", required: true, maxlength: 200, value: ticket?.title || "", placeholder: "Close timing on the channelizer" })),
@@ -1027,7 +1025,7 @@ function fillNews() {
     data.news.length ? h("ul", data.news.map((item) => h("li", item.title === null
       ? h(".item", h("span.grow", item.line, h(".small.soft", since(item.at))), h("button.btn", { "data-id": `news-${item.ticket}`, onclick: () => markRead(item.ticket) }, "Mark read"))
       : h("button.item", { "data-id": `news-${item.ticket}`, onclick: () => openNews(item) }, h("span", { "aria-hidden": "true" }, face(item.who)),
-        h("span.grow", h("span.gist", item.line), h("span.row.small.soft", h("span.cut.grow", `#${item.ticket} ${item.title}`), since(item.at))))))
+        h("span.grow", h("span.gist", item.line), h("span.row.small.soft", h("span.cut.grow", item.title), since(item.at))))))
     ) : h("p.soft", "Nothing new. You're all caught up.")));
   if (had) (box.querySelector(`[data-id="${on}"]`) || box.querySelector("button")).focus(); // the list was rebuilt under them
 }
@@ -1044,7 +1042,7 @@ function announce() {
   fresh.forEach((item) => announced.add(item.id));
   if ($("news").open) return;
   for (const item of fresh.filter((item) => item.ticket !== watched()).slice(0, 3)) {
-    const words = [h("span.gist", item.line), item.title !== null && h("span.small.cut", `#${item.ticket} ${item.title}`)];
+    const words = [h("span.gist", item.line), item.title !== null && h("span.small.cut", item.title)];
     const toast = say(item.title === null ? h("div", words) : h("button", { onclick: () => { toast.remove(); openNews(item); } }, words), false, true);
     const leave = () => setTimeout(() => (toast.matches(":hover, :focus-within") ? leave() : toast.remove()), 8000);
     leave();

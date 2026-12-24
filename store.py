@@ -474,6 +474,18 @@ def mark_read(db: sqlite3.Connection, person_id: int, ticket_id: int | None = No
         )
 
 
+def number(row: sqlite3.Row) -> str:
+    """What everyone calls a ticket: ATLAS-15, or #15 without a program. The 15 is its own for good; the program can still change."""
+    code = row["ticket"] and Ticket.model_validate_json(row["ticket"]).project_code
+    return f"{code.upper()}-{row['id']}" if code else f"#{row['id']}"
+
+
+def programs(db: sqlite3.Connection) -> set[str]:
+    """Every program we know, in capitals: from the vocabulary and from the tickets."""
+    used = db.execute("SELECT DISTINCT json_extract(ticket, '$.project_code') FROM tickets WHERE ticket != ''")
+    return {code.upper() for code in [*words(db).projects, *(row[0] for row in used)] if code}
+
+
 def title(row: sqlite3.Row) -> str:
     return Ticket.model_validate_json(row["ticket"]).title
 
@@ -506,7 +518,7 @@ def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
         if not ticket.project_code:
             ticket.project_code = Ticket.model_validate_json(main["ticket"]).project_code
             update(db, ticket_id, ticket=ticket.model_dump_json())
-        log(db, main["id"], by, "subtickets", f"added subticket #{ticket_id}")  # no title: a project manager reads this too
+        log(db, main["id"], by, "subtickets", f"added subticket {number(get(db, ticket_id))}")  # no title: a project manager reads this too
         tell(db, main["owner_id"], main["id"], by)
     return bool(done)
 
@@ -535,7 +547,7 @@ def _main_follows(db: sqlite3.Connection, row: sqlite3.Row, status: str, by: int
     if not main or status == "cancelled":
         return
     if main["status"] == "cancelled":
-        raise NotAllowed(f"Ticket #{main['id']}, which this is part of, was cancelled. Reopen that one first.")
+        raise NotAllowed(f"Ticket {number(main)}, which this is part of, was cancelled. Reopen that one first.")
     if main["status"] == "done" and status in OPEN:
         set_status(db, main["id"], "in_progress", by)
     elif main["status"] == "assigned" and status in ("in_progress", "blocked", "done"):
@@ -555,7 +567,7 @@ def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) 
     update(db, ticket_id, status=status, owner_id=owner["id"], ticket=ticket.model_dump_json(), assigned_at=now())
     log(db, ticket_id, by, "assigned", f"assigned it to {owner['name']}")
     if row["owner_id"] and row["owner_id"] != owner["id"]:
-        tell(db, row["owner_id"], ticket_id, by, f"➡️ Ticket #{ticket_id} moved to {owner['name']}. You don't need to do it: {ticket.title}")
+        tell(db, row["owner_id"], ticket_id, by, f"➡️ Ticket {number(row)} moved to {owner['name']}. You don't need to do it: {ticket.title}")
     tell(db, owner["id"], ticket_id, by)
 
 
@@ -586,7 +598,7 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     over = parts and parts["done"] == parts["total"]
     if step and (status == "done" or over):
         # their message about the main ticket, because it lists all subtickets: who does it, who gave this one out, and at the end who wants it
-        log(db, main["id"], by, "subtickets", ALL_DONE if over else f"finished subticket #{ticket_id}")
+        log(db, main["id"], by, "subtickets", ALL_DONE if over else f"finished subticket {number(row)}")
         raiser = person(db, main["requester_id"])
         for person_id in {main["owner_id"], row["requester_id"], raiser["id"] if over and raiser and full(raiser) else None} - {None}:
             if (someone := person(db, person_id)) and may_see(db, someone, main):

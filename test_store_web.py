@@ -361,7 +361,7 @@ def test_old_work_is_left_out_of_every_change_but_never_lost(office):
     assert "Old job" in hema.get("/export.csv").text and hema.get(f"/api/ticket/{main}").json()["subtickets"][0]["id"] == part
     store.comment(office, long_ago, "Still running well", who(office, "Hema")["id"])
     news = {item["ticket"]: item["title"] for item in ben.get("/api/board").json()["news"]}
-    assert news[long_ago] == "Old job"
+    assert news[long_ago] == f"K7-{long_ago} Old job"
     move(office, "Hema", long_ago, "assigned")
     assert long_ago in board(office, "Ben") and long_ago not in {t["id"] for t in ben.get("/api/older").json()}
 
@@ -614,7 +614,7 @@ def test_news_is_one_line_per_ticket_newest_first_in_plain_words(db):
     say(db, "Asha", first, "Which clock?")
     news = browser(db, "Ben").get("/api/board").json()["news"]
     assert [(item["ticket"], item["title"], item["line"]) for item in news] == [
-        (first, "Clock", "Asha: Which clock?"), (second, "Board", "Asha assigned it to you")]  # fmt: skip
+        (first, f"K7-{first} Clock", "Asha: Which clock?"), (second, f"K7-{second} Board", "Asha assigned it to you")]  # fmt: skip
     store.set_status(db, second, "done", who(db, "Ben")["id"])
     store.add_file(db, first, "plan.pdf", b"x", who(db, "Ben")["id"])
     assert lines(db, "Asha") == ["Ben added plan.pdf", "Ben finished this"]
@@ -720,6 +720,16 @@ def split(db, *owners):
     main = raise_it(db, "Mohan")
     assert give(db, "Hema", main, "Lata") == 200
     return main, *(raise_it(db, "Lata", owner, parent=main, title=f"Part for {owner}") for owner in owners)
+
+
+def test_a_ticket_is_called_by_its_program_and_its_own_number(office):
+    main, part, other = split(office, "Ben", "Chitra")
+    lata, change = browser(office, "Lata"), lambda ticket_id, project: lata.put(f"/api/ticket/{ticket_id}", json=FIELDS | {"owner": who(office, "Ben")["id"], "project": project})
+    assert [(t["number"], t["main"]) for t in map(board(office, "Lata").get, (main, part))] == [(f"K7-{main}", None), (f"K7-{part}", f"K7-{main}")]
+    assert board(office, "Ben")[part]["main"] is None  # Ben may not know of it
+    assert change(part, "Orion").json()["number"] == f"ORION-{part}" and change(other, "").json()["number"] == f"#{other}"
+    rows = lata.get("/export.csv").text.splitlines()
+    assert {row.split(",")[0] for row in rows[1:]} == {f"K7-{main}", f"ORION-{part}", f"#{other}"} and f",K7-{main}," in rows[1] + rows[2] + rows[3]
 
 
 def test_a_managers_ticket_goes_to_the_head_and_to_nobody_else(office):
@@ -834,9 +844,9 @@ def test_whoever_split_it_hears_about_a_blocked_part_and_each_finished_one_but_n
     move(office, "Ben", first, "in_progress")
     assert lines(office, "Lata") == []
     move(office, "Ben", first, "done")
-    assert lines(office, "Lata") == [f"Ben finished subticket #{first}"]
+    assert lines(office, "Lata") == [f"Ben finished subticket K7-{first}"]
     move(office, "Chitra", second, "blocked")
-    assert lines(office, "Lata") == ["Chitra marked this blocked", f"Ben finished subticket #{first}"]
+    assert lines(office, "Lata") == ["Chitra marked this blocked", f"Ben finished subticket K7-{first}"]
     move(office, "Chitra", second, "done")
     assert lines(office, "Lata") == ["Every subticket is done. Ready to close", "Chitra marked this blocked"]
     assert lines(office, "Mohan") == []

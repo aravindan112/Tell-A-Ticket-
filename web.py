@@ -288,14 +288,14 @@ def _visible(db, viewer, which: str = "1", *values) -> list:
 def _cards(db, viewer, rows: list) -> list[dict]:
     """Someone who sees only a subticket isn't told that it is part of something."""
     parts = store.progress(db)
-    seen = {row["id"] for row in db.execute(f"SELECT id FROM tickets WHERE id IN (SELECT parent_id FROM tickets WHERE parent_id IS NOT NULL) AND {store.sees(viewer, reading=True)}")}
-    return [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "parts": parts.get(row["id"])} for row in rows]
+    seen = {row["id"]: store.number(row) for row in db.execute(f"SELECT id, ticket FROM tickets WHERE id IN (SELECT parent_id FROM tickets WHERE parent_id IS NOT NULL) AND {store.sees(viewer, reading=True)}")}
+    return [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "main": seen.get(row["parent_id"]), "parts": parts.get(row["id"])} for row in rows]
 
 
 def _card(row) -> dict:
     ticket = Ticket.model_validate_json(row["ticket"])
     return {
-        "id": row["id"], "status": row["status"], "title": ticket.title, "details": ticket.details,
+        "id": row["id"], "number": store.number(row), "status": row["status"], "title": ticket.title, "details": ticket.details,
         "project": (ticket.project_code or "").upper(), "priority": ticket.priority, "due": ticket.due_date,
         "owner": row["owner_id"], "requester": row["requester_id"], "reason": row["blocked_reason"],
         "created": row["created_at"], "assigned": row["assigned_at"], "started": row["started_at"],
@@ -375,7 +375,7 @@ def _recent(db, viewer, tickets: list[dict]) -> list[dict]:
 
 def _news(db, viewer, tickets: list[dict]) -> list[dict]:
     """One line for each ticket with something they haven't seen, newest first."""
-    titles = {ticket["id"]: ticket["title"] for ticket in tickets}
+    titles = {ticket["id"]: f"{ticket['number']} {ticket['title']}" for ticket in tickets}
     names = {p["id"]: p["name"] for p in db.execute("SELECT id, name FROM people")}
     news = {}
     for row in store.unread(db, viewer["id"]):
@@ -383,7 +383,7 @@ def _news(db, viewer, tickets: list[dict]) -> list[dict]:
         if ticket_id is None or ticket_id in news:  # news about the team shows on the Team page
             continue
         if ticket_id not in titles and (old := store.get(db, ticket_id)) and store.may_read(db, viewer, old):  # an old one, not sent with the page
-            titles[ticket_id] = store.title(old)
+            titles[ticket_id] = f"{store.number(old)} {store.title(old)}"
         if ticket_id in titles:
             who, line = row["who"], _happened(row, names.get(row["who"], "Someone"), viewer["name"])
         elif row["message"]:  # no longer theirs to see: only what they were told at the time
@@ -539,7 +539,7 @@ def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
         store.confirm(db, ticket_id)
         if owner:
             store.assign(db, ticket_id, owner, viewer["id"])
-    return {"id": ticket_id}
+    return {"id": ticket_id, "number": store.number(store.get(db, ticket_id))}
 
 
 @app.put("/api/ticket/{ticket_id}")
@@ -552,7 +552,7 @@ def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(
     if (after.title, after.details, after.project_code) != (before.title, before.details, before.project_code):
         _for_work(after.title, after.details, after.project_code)
     store.edit(db, ticket_id, after, viewer["id"], owner=owner)
-    return {"ok": True}
+    return {"number": store.number(store.get(db, ticket_id))}
 
 
 @app.post("/api/ticket/{ticket_id}/status")
@@ -739,8 +739,8 @@ def export(finished: bool = False, db=Depends(database), viewer=Depends(signed_i
         if finished and t["status"] != "done":
             continue
         days = (date.fromisoformat(t["done"][:10]) - date.fromisoformat(t["created"][:10])).days if t["done"] else None
-        line = [t["id"], t["title"], store.LABELS[t["status"]], t["priority"], t["project"], names.get(t["owner"]), names[t["requester"]], t["due"]]
-        rows.writerow([safe(cell) for cell in [*line, t["created"], t["started"], t["done"], t["reason"], t["details"], t["parent"], days]])
+        line = [t["number"], t["title"], store.LABELS[t["status"]], t["priority"], t["project"], names.get(t["owner"]), names[t["requester"]], t["due"]]
+        rows.writerow([safe(cell) for cell in [*line, t["created"], t["started"], t["done"], t["reason"], t["details"], t["main"], days]])
     name = f"{'finished' if finished else 'tickets'}-{datetime.now(IST):%Y-%m-%d}.csv"
     return Response("\ufeff" + sheet.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 

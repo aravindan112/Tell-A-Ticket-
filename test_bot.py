@@ -211,8 +211,8 @@ def test_a_voice_note_gets_a_reaction_and_one_message_that_becomes_the_draft(cha
     note = chat.voice()
     [card] = chat.bot.visible(LEAD)
     assert chat.bot.chats[LEAD][note.message_id].reactions == ["👀"]
-    assert len(chat.sent) == 1 and card.text.startswith("Ticket #1: Check pin 14")
-    for part in ("Meera · K7 · 🟠 P1 High · due Thu 24 Dec", "Check pin 14 on the K7 board.", "Meera has no open tickets right now", f"What I heard:\n{SPOKEN}"):
+    assert len(chat.sent) == 1 and card.text.startswith("Ticket K7-1: Check pin 14")
+    for part in ("Meera · 🟠 P1 High · due Thu 24 Dec", "Check pin 14 on the K7 board.", "Meera has no open tickets right now", f"What I heard:\n{SPOKEN}"):
         assert part in card.text
     assert "<blockquote expandable>What I heard" in card.html and "⚠️" not in card.text
     assert list(card.buttons) == ["Send to Meera", "Edit", "Cancel"]
@@ -242,8 +242,8 @@ def test_confirmed_ticket_reaches_the_named_person_privately(chat):
     card = chat.last(LEAD)
     chat.tap("Send to Meera", card)
     [ping] = chat.bot.visible(MEERA)
-    assert first_line(ping) == "🔔 New from Lead: K7 · P1 High"
-    for part in ("Ticket #1: Check pin 14", "From Lead · K7 · 🟠 P1 High · due Thu 24 Dec · To do", "Check pin 14 on the K7 board."):
+    assert first_line(ping) == "🔔 New from Lead: P1 High"
+    for part in ("Ticket K7-1: Check pin 14", "From Lead · 🟠 P1 High · due Thu 24 Dec · To do", "Check pin 14 on the K7 board."):
         assert part in ping.text
     assert list(ping.buttons) == STEPS
     assert chat.row()["status"] == "assigned" and chat.row()["source"] == SPOKEN
@@ -333,7 +333,7 @@ def test_spoken_edit_changes_the_same_ticket_and_every_voice_note_is_deleted(cha
     source, before, correction = chat.asked[-1]
     assert (source, before.title, correction) == (SPOKEN, "Check pin 14", "Pin 40, not 14.")
     [card] = chat.bot.visible(LEAD)  # one card, below what was just said; the question is gone
-    assert card.message.message_id > second.message_id and "Ticket #1: Check pin 40" in card.text and "⚠️" not in card.text
+    assert card.message.message_id > second.message_id and "Ticket K7-1: Check pin 40" in card.text and "⚠️" not in card.text
     assert "Pin 40, not 14." in card.text and chat.row(2) is None  # changed, not added
     chat.tap("Send to Meera", card)
     assert not {first.message_id, second.message_id} & set(chat.bot.chats[LEAD])
@@ -424,7 +424,7 @@ def test_ticket_that_could_not_be_written_is_tried_again_by_a_reply(chat, monkey
     monkeypatch.setattr(bot.tk, "write_ticket", works)
     chat.text("Try again", chat.last(LEAD))
     [card] = chat.bot.visible(LEAD)
-    assert card.text.startswith("Ticket #1: Check pin 14") and chat.row(2) is None
+    assert card.text.startswith("Ticket K7-1: Check pin 14") and chat.row(2) is None
 
 
 def test_drafts_that_were_never_shown_are_shown_by_themselves_at_start_up(chat, monkeypatch):
@@ -444,7 +444,7 @@ def test_drafts_that_were_never_shown_are_shown_by_themselves_at_start_up(chat, 
     chat.db.execute("UPDATE tickets SET created_at = '2020-01-01T00:00:00+05:30' WHERE id = 4")  # too old
     asyncio.run(bot.recover(chat.context, bot.unshown_drafts(chat.db)))
     cards = chat.bot.visible(LEAD)
-    assert [c.text.split("\n")[0].split(":")[0] for c in cards] == ["Ticket #3", "Heard, for ticket #4", "Ticket #1", "Ticket #2"]
+    assert [c.text.split("\n")[0].split(":")[0] for c in cards] == ["Ticket K7-3", "Heard, for ticket #4", "Ticket K7-1", "Ticket K7-2"]
     assert all("Send to Meera" in c.buttons for c in cards if c.text.startswith("Ticket"))
 
 
@@ -533,8 +533,8 @@ def test_a_whole_life_leaves_each_person_one_message_about_the_ticket(chat):
     chat.tap("Done", chat.last(MEERA), MEERA)
 
     [lead], [meera] = chat.bot.visible(LEAD), chat.bot.visible(MEERA)
-    assert lead.text == "✅ Meera finished this\nTicket #1: Check pin 14" and lead.buttons == {}
-    assert meera.text == "✅ You finished this\nTicket #1: Check pin 14" and list(meera.buttons) == ["Not done yet"]
+    assert lead.text == "✅ Meera finished this\nTicket K7-1: Check pin 14" and lead.buttons == {}
+    assert meera.text == "✅ You finished this\nTicket K7-1: Check pin 14" and list(meera.buttons) == ["Not done yet"]
     # typed words are cleared away; what was spoken stays, marked as saved
     assert [e.message.message_id for e in chat.bot.chats[MEERA].values() if e.mine] == [spoken.message_id]
     assert chat.bot.chats[MEERA][spoken.message_id].reactions == ["👀", "👍"]
@@ -545,7 +545,7 @@ def test_news_moves_the_card_to_the_bottom_and_an_old_one_shrinks_to_a_line(sent
     old = sent.ping
     sent.bot.old.add(old.message.message_id)
     sent.text("Rev 3", sent.receipt)
-    assert [c.text.split("\n")[0] for c in sent.bot.visible(MEERA)] == ["Ticket #1: the newest message is below.", "💬 Lead: Rev 3"]
+    assert [c.text.split("\n")[0] for c in sent.bot.visible(MEERA)] == ["Ticket K7-1: the newest message is below.", "💬 Lead: Rev 3"]
     assert old.buttons == {}
 
 
@@ -672,7 +672,7 @@ def test_news_shows_on_top_of_a_waiting_change_and_the_answer_is_not_taken_as_a_
     assert len(sent.asked) == asked and "Save changes" in sent.last(LEAD).buttons
     sent.tap("Edit more", sent.last(LEAD))
     sent.text("Make it P3", sent.last(LEAD))
-    assert len(sent.asked) == asked + 1 and first_line(sent.last(LEAD)).startswith("Ticket #1")
+    assert len(sent.asked) == asked + 1 and first_line(sent.last(LEAD)).startswith("Ticket K7-1")
 
 
 def test_a_finished_ticket_shows_as_finished_over_a_waiting_change(sent):
@@ -841,9 +841,9 @@ def test_the_number_in_a_card_leads_to_the_ticket_when_the_dashboard_has_a_safe_
     card = lambda: bot.card_for(sent.context, 1, row("Meera"))[0]
     assert "<a " not in card()
     monkeypatch.setenv("DASHBOARD_URL", "https://board.test")
-    assert '<b><a href="https://board.test/?ticket=1">Ticket #1</a>: Check pin 14</b>' in card()
+    assert '<b><a href="https://board.test/?ticket=1">Ticket K7-1</a>: Check pin 14</b>' in card()
     asyncio.run(bot.show(sent.context, row("Meera"), 1))
-    assert "Ticket #1: Check pin 14" in sent.ping.text
+    assert "Ticket K7-1: Check pin 14" in sent.ping.text
 
 
 def test_what_an_employee_says_is_never_deleted(sent):
@@ -867,6 +867,13 @@ def test_replies_go_back_and_forth_also_on_old_messages(sent):
     sent.text("Rev 3", sent.last(LEAD))
     assert first_line(sent.last(MEERA)) == "💬 Lead: Rev 3"
     assert sent.row(2) is None and "Check pin 14" == sent.now().title
+
+
+@pytest.mark.parametrize("ours", ["Ticket #1: What changed?", "Ticket K7-1: Is it J-2?", "Ticket GROUND RADAR-1: What changed?", "Heard, for ticket MK-2-1:\nPin 3"])
+def test_a_reply_finds_its_ticket_by_the_number_in_our_message(sent, ours):
+    asyncio.run(sent.bot.send_message(MEERA, ours))
+    sent.text("Rev 3", sent.last(MEERA), MEERA)
+    assert first_line(sent.last(LEAD)) == "💬 Meera: Rev 3"
 
 
 def test_a_card_that_mentions_another_ticket_is_answered_about_its_own(sent):
@@ -1039,7 +1046,7 @@ def test_person_who_has_not_joined_gets_waiting_tickets_on_joining(chat):
     assert link.startswith("https://t.me/test_bot?start=")
     code = f"/start {link.split('=')[1]}"
     chat.knock(code, ANAND)
-    assert "you're connected" in chat.to(ANAND)[0] and "Ticket #1" in chat.to(ANAND)[1] and len(chat.to(ANAND)) == 2
+    assert "you're connected" in chat.to(ANAND)[0] and "Ticket K7-1" in chat.to(ANAND)[1] and len(chat.to(ANAND)) == 2
     assert "joined" not in card.text
     chat.knock(code, STRANGER)  # the link works once
     assert store.by_telegram(chat.db, STRANGER) is None
@@ -1135,7 +1142,7 @@ def test_failed_typing_indicator_or_reaction_does_not_lose_the_message(chat, mon
     chat.bot.send_chat_action.side_effect = TimedOut()
     monkeypatch.setattr(chat.bot, "set_message_reaction", AsyncMock(side_effect=TimedOut()))
     chat.voice()
-    assert chat.last(LEAD).text.startswith("Ticket #1")
+    assert chat.last(LEAD).text.startswith("Ticket K7-1")
 
 
 def test_ticket_still_goes_out_when_telegram_refuses_the_delete(chat):
@@ -1151,7 +1158,7 @@ def test_a_voice_note_that_cannot_be_fetched_at_first_still_becomes_a_ticket(cha
     note = chat.note(LEAD)
     note.voice.get_file.side_effect = [TimedOut(), TimedOut(), note.voice.get_file.return_value]
     asyncio.run(bot.on_voice(NS(effective_message=note, effective_user=NS(id=LEAD)), chat.context))
-    assert waited.await_count == 2 and chat.last(LEAD).text.startswith("Ticket #1: Check pin 14")
+    assert waited.await_count == 2 and chat.last(LEAD).text.startswith("Ticket K7-1: Check pin 14")
 
 
 def test_a_file_telegram_will_never_hand_over_is_not_asked_for_again(chat):
@@ -1176,7 +1183,7 @@ def test_a_draft_is_shown_once_telegram_is_back(chat, monkeypatch, back):
     chat.deliver()
     chat.deliver()
     [card] = chat.bot.visible(LEAD)
-    assert card.text.startswith("Ticket #1: Check pin 14") and list(card.buttons) == ["Send to Meera", "Edit", "Cancel"]
+    assert card.text.startswith("Ticket K7-1: Check pin 14") and list(card.buttons) == ["Send to Meera", "Edit", "Cancel"]
 
 
 def test_a_spoken_change_is_kept_when_telegram_drops_out(chat):
@@ -1189,7 +1196,7 @@ def test_a_spoken_change_is_kept_when_telegram_drops_out(chat):
     chat.voice(reply_to=question)
     chat.offline.clear()
     chat.deliver()
-    assert chat.now().title == "Check pin 40" and any(text.startswith("Ticket #1: Check pin 40") for text in chat.see(LEAD))
+    assert chat.now().title == "Check pin 40" and any(text.startswith("Ticket K7-1: Check pin 40") for text in chat.see(LEAD))
 
 
 def test_ticket_waits_for_the_network_and_arrives_once(chat):
@@ -1309,7 +1316,7 @@ def test_a_manager_chooses_an_admin_when_nobody_is_set_to_get_requests(office):
 def test_an_admin_passes_a_ticket_on_and_still_has_it_in_sight(with_lead):
     give(with_lead, LATA, "Meera")
     card = with_lead.last(LATA)
-    assert owner(with_lead) == "Meera" and first_line(with_lead.last(MEERA)) == "🔔 New from Lata: K7 · P1 High"
+    assert owner(with_lead) == "Meera" and first_line(with_lead.last(MEERA)) == "🔔 New from Lata: P1 High"
     assert with_lead.bot.visible(LATA) == [card] and card.buttons == {} and "Meera" in card.text
     assert list(with_lead.last(MEERA).buttons) == STEPS
 
@@ -1330,14 +1337,14 @@ def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead):
     assert list(main.buttons) == ["● To do", "In progress", "Blocked", "Edit"]
     assert "▱ 0 of 1 subtickets done" in main.text and "Done" not in main.buttons
     engineer = with_lead.last(MEERA)
-    assert "#1" not in engineer.text and "part of" not in engineer.text and "· K7 ·" in engineer.text
+    assert "-1" not in engineer.text and "part of" not in engineer.text and "Ticket K7-2: Lint the RTL" in engineer.text  # the program came from the main ticket
     with_lead.tap("In progress", engineer, MEERA)
     assert with_lead.row()["status"] == "in_progress" and "In progress" in main.text and list(main.buttons) == ["To do", "● In progress", "Blocked", "Edit"]  # no Done yet
     with_lead.tap("x", NS(message=main.message, buttons={"x": "done:1"}), LATA)  # a button from before the split
     assert with_lead.row()["status"] == "in_progress" and "0 of 1 done" in with_lead.toast
     with_lead.tap("Done", engineer, MEERA)
     ping = with_lead.last(LATA)
-    assert first_line(ping) == "✅ Every subticket is done" and "▰ 1 of 1 subtickets done\n✅ Done: #2 Lint the RTL (Meera)" in ping.text
+    assert first_line(ping) == "✅ Every subticket is done" and "▰ 1 of 1 subtickets done\n✅ Done: K7-2 Lint the RTL (Meera)" in ping.text
     with_lead.tap("Done", ping, LATA)
     assert with_lead.row()["status"] == "done" and first_line(with_lead.last(MOHAN)) == "✅ Lata finished this"
 
@@ -1348,8 +1355,8 @@ def test_each_finished_subticket_says_what_is_left_and_the_head_can_close_it(wit
     heard = len(with_lead.to(LEAD))
     with_lead.tap("In progress", with_lead.bot.visible(MEERA)[0], MEERA), with_lead.tap("Done", with_lead.bot.visible(MEERA)[0], MEERA)
     ping = with_lead.last(LATA)
-    assert first_line(ping) == "✅ Meera finished subticket #2" and "Done" not in ping.buttons
-    assert "▰▱ 1 of 2 subtickets done\n✅ Done: #2 Lint the RTL (Meera)\n▫️ To do: #3 Lint the RTL (Meera)" in ping.text
+    assert first_line(ping) == "✅ Meera finished subticket K7-2" and "Done" not in ping.buttons
+    assert "▰▱ 1 of 2 subtickets done\n✅ Done: K7-2 Lint the RTL (Meera)\n▫️ To do: K7-3 Lint the RTL (Meera)" in ping.text
     assert len(with_lead.to(LEAD)) == heard, "whoever raised it hears at the end"
     last = store.by_telegram(with_lead.db, MEERA)["id"]
     store.set_status(with_lead.db, 3, "done", last), with_lead.deliver()
@@ -1423,8 +1430,8 @@ def test_a_lead_divides_a_ticket_by_saying_who_does_what(dividing):
         ("assigned", 1, "Meera", "P1"), ("assigned", 1, "Anand", "P0")]  # fmt: skip
     assert dividing.row()["ticket"] == before and dividing.row()["revision"] is None and owner(dividing) == "Lata"
     hers = dividing.last(MEERA)
-    assert first_line(hers) == "🔔 New from Lata: K7 · P1 High" and list(hers.buttons) == STEPS
-    assert "Test the FIFO" in hers.text and "subticket" not in hers.text and "#1" not in hers.text and "driver" not in hers.text
+    assert first_line(hers) == "🔔 New from Lata: P1 High" and list(hers.buttons) == STEPS
+    assert "Test the FIFO" in hers.text and "subticket" not in hers.text and "-1" not in hers.text and "driver" not in hers.text
     assert "Sent 1 of 2 subtickets" in dividing.toast  # Anand has no Telegram yet
     assert any("t.me/" in text and "Anand" in text for text in dividing.see(LATA))
     assert any("0 of 2 subtickets done" in text and "Lata" not in first_line(entry) for text, entry in zip(dividing.see(LATA), dividing.bot.visible(LATA)))
@@ -1522,6 +1529,7 @@ def test_a_long_list_of_subtickets_shows_only_what_is_left(with_lead):
 @pytest.fixture
 def day(sent, monkeypatch):
     """Meera has ticket #1. `day.round(kinds)` is one look at the clock while those messages are due."""
+    monkeypatch.setitem(daily.KINDS, "evening", "23:59")  # what is started after it counts as an answer, whenever these tests run
 
     def round(*kinds):
         monkeypatch.setattr(daily, "due", lambda db, now: list(kinds))
@@ -1543,7 +1551,7 @@ def day(sent, monkeypatch):
 
 def test_each_message_comes_once_a_day_even_after_a_restart(day):
     day.round("morning"), day.round("morning"), day.round("morning")
-    assert [text.count("#1 Check pin 14") for text in day.see(MEERA)] == [0, 1] and "K7 · P1 High" in day.last(MEERA).text
+    assert [text.count("K7-1 · P1 High") for text in day.see(MEERA)] == [0, 1] and "Check pin 14" in day.last(MEERA).text
     assert len(day.see(LEAD)) == 1  # nothing for the lead to do
 
 
@@ -1605,7 +1613,7 @@ def test_someone_elses_button_does_nothing(day):
 
 def test_asking_for_it_does_not_stop_the_days_own_message(day):
     day.command("/today")
-    assert "#1 Check pin 14" in day.last(MEERA).text and len(day.see(MEERA)) == 2
+    assert "K7-1 · P1 High" in day.last(MEERA).text and len(day.see(MEERA)) == 2
     first = day.last(MEERA)
     day.round("morning")
     assert day.last(MEERA) is not first and len(day.see(MEERA)) == 2
@@ -1812,7 +1820,7 @@ def test_an_engineer_moves_tickets_by_saying_so(two, spoken):
     say = two.says if spoken else lambda words: two.text(words, who=MEERA)
     message = say("Move ticket no. 1 to in progress")
     assert two.status() == ["in_progress", "assigned"] and two.bot.chats[MEERA][message.message_id].reactions[-1] == "👍"
-    assert two.last(MEERA).text == "▶️ #1 Check pin 14: in progress"
+    assert two.last(MEERA).text == "▶️ K7-1 Check pin 14: in progress"
     say("1 is done and 2 is blocked because the licence expired")
     assert two.status() == ["done", "blocked"] and two.row(2)["blocked_reason"] == "The licence expired"
     assert {"✅ Meera finished this", "⛔ Meera is blocked: The licence expired"} <= {first_line(card) for card in two.bot.visible(LEAD)}
@@ -1828,11 +1836,19 @@ def test_when_it_could_be_either_the_bot_asks_and_changes_nothing(two):
     two.says("This ticket is done")
     question = two.last(MEERA)
     assert two.status() == ["assigned", "assigned"] and "Which ticket is done?" in question.text
-    assert list(question.buttons) == ["Done: #1 Check pin 14", "Done: #2 Close timing", "Something else"]
-    two.pick("Done: #2 Close timing", question)
+    assert list(question.buttons) == ["Done: K7-1 Check pin 14", "Done: K7-2 Close timing", "Something else"]
+    two.pick("Done: K7-2 Close timing", question)
     assert two.status() == ["assigned", "done"] and question not in two.bot.visible(MEERA)
     two.says("It is done")
     assert two.status() == ["done", "done"], "only one was left"
+
+
+def test_the_program_may_be_said_with_the_number_but_only_the_right_one(two):
+    store.update(two.db, 2, ticket=Ticket.model_validate_json(two.row(2)["ticket"]).model_copy(update={"project_code": "Orion"}).model_dump_json())
+    two.says("K7 2 is done")
+    assert two.status() == ["assigned", "assigned"] and "I can't find a ticket K7-2 among yours, so I changed nothing." in two.last(MEERA).text
+    two.says("Orion 2 is done")
+    assert two.status() == ["assigned", "done"] and two.last(MEERA).text == "✅ ORION-2 Close timing: done"
 
 
 @pytest.mark.parametrize("words", ["Ticket 7 is done", "1 and 7 are done"])
@@ -1881,7 +1897,7 @@ def test_unclear_sound_is_checked_before_anything_changes(two):
     two.pick("Something else", question)
     assert two.status() == ["assigned", "assigned"] and "Nothing was changed" in two.toast
     two.says("The FIFO is full at 250 MHz", reply_to=two.ping)
-    assert "didn't add it to ticket #1" in two.last(MEERA).text and not two.db.execute("SELECT 1 FROM history WHERE kind = 'comment'").fetchone()
+    assert "didn't add it to ticket K7-1" in two.last(MEERA).text and not two.db.execute("SELECT 1 FROM history WHERE kind = 'comment'").fetchone()
     two.says("Meera, check pin 14.", who=LEAD)
     assert two.row(3)["status"] == "draft" and "⚠️ The sound wasn't clear" in two.last(LEAD).text
 
@@ -1890,8 +1906,8 @@ def test_words_that_fit_no_ticket_are_answered_with_what_is_missing(two):
     two.says("The board came today")
     question = two.last(MEERA)
     assert "I need two things: which ticket, and how far it is" in question.text and two.status() == ["assigned", "assigned"]
-    two.pick("#1 Check pin 14", question)
-    assert "Ticket #1: Check pin 14" in two.last(MEERA).text and "In progress" in two.last(MEERA).buttons
+    two.pick("K7-1 Check pin 14", question)
+    assert "Ticket K7-1: Check pin 14" in two.last(MEERA).text and "In progress" in two.last(MEERA).buttons
 
 
 def test_saying_it_updates_the_evening_message(day):
