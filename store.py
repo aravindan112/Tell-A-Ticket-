@@ -71,6 +71,12 @@ ONCE = {  # for databases that lack the column: what was there before counts as 
         SELECT id, requester_id, draft_message_id FROM tickets WHERE status = 'draft' AND draft_message_id
         AND datetime(created_at) > datetime('now', '-1 day');""",  # an abandoned draft must not catch what they type next
 }
+INDEXES = """
+CREATE INDEX IF NOT EXISTS tickets_owner ON tickets(owner_id);
+CREATE INDEX IF NOT EXISTS tickets_requester ON tickets(requester_id);
+CREATE INDEX IF NOT EXISTS tickets_parent ON tickets(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS outbox_unread ON outbox(person_id) WHERE read_at IS NULL;
+"""
 BUSY, OVERLOADED = 4, 7  # open tickets at which a person is shown as busy, and as overloaded
 PENDING_SHOWN = 200  # more requests than this is someone playing with the bot
 OPEN = ("new", "assigned", "in_progress", "blocked")
@@ -123,6 +129,7 @@ def open_db(path: str | Path = DB_FILE) -> sqlite3.Connection:
             if name not in have:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
                 db.executescript(ONCE.get(name, ""))
+    db.executescript(INDEXES)
     return db
 
 
@@ -581,13 +588,6 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
 
 
 @whole
-def set_reason(db: sqlite3.Connection, ticket_id: int, reason: str, by: int) -> None:
-    _decent(reason)
-    update(db, ticket_id, blocked_reason=reason)
-    comment(db, ticket_id, reason, by)
-
-
-@whole
 def comment(db: sqlite3.Connection, ticket_id: int, words: str, by: int) -> None:
     _decent(words)
     update(db, ticket_id)
@@ -655,13 +655,12 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
 #   project manager  raises main tickets, which go to an admin, and can read everything else on the dashboard
 #   engineer         sees and works on their own tickets
 
-# the tickets someone has a part in: they hear about them and may write on them
-SEES = "(:full OR requester_id = :me OR owner_id = :me)"
 
-
-def sees(viewer: sqlite3.Row, reading: bool = False) -> dict:
-    """The values SEES needs. `reading`: everything they can look up on the dashboard, not only what they have a part in."""
-    return {"me": viewer["id"], "full": may_raise(viewer) if reading else full(viewer)}
+def sees(viewer: sqlite3.Row, reading: bool = False) -> str:
+    """The tickets someone has a part in, as a condition: they hear about them and may write on them.
+    `reading`: everything they can look up on the dashboard."""
+    everything = may_raise(viewer) if reading else full(viewer)
+    return "1" if everything else f"(requester_id = {viewer['id']:d} OR owner_id = {viewer['id']:d})"
 
 
 def full(viewer: sqlite3.Row) -> bool:
@@ -669,7 +668,7 @@ def full(viewer: sqlite3.Row) -> bool:
 
 
 def may_see(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
-    return bool(db.execute(f"SELECT 1 FROM tickets WHERE id = :id AND {SEES}", sees(viewer) | {"id": row["id"]}).fetchone())
+    return bool(db.execute(f"SELECT 1 FROM tickets WHERE id = ? AND {sees(viewer)}", (row["id"],)).fetchone())
 
 
 def may_read(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:

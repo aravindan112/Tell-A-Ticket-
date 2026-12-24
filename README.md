@@ -24,17 +24,18 @@ Find the cause, then update the self-test script.
 Meera has 2 open tickets right now.
 What I heard: (tap to open)
 
-[Send to Meera]  [Edit]  [Reassign]  [Cancel]
+[Send to Meera]
+[Edit]  [Cancel]
 ```
 
-Tap **Send** and Meera gets it privately, with **Start**, **Blocked** and **Done** buttons. To change something first, tap **Edit** and say it: "pin 40, not 14".
+Tap **Send** and Meera gets it privately, with one button: **Start**. Once she has started, that button is **Done**. To change something first, tap **Edit** and say it: "pin 40, not 14", or "give it to Ravi". Everything else is on the dashboard.
 
 ## What it does
 
 - **Hears technical speech.** It knows about 170 electronics terms and your team's names, and learns new ones from a text file. Names are matched by sound, so "Laxmi" finds Lakshmi.
 - **Never adds anything.** Every value and every word in the ticket has to be in what you said; only small grammar words may be added. If the AI model changes or invents something, ordinary code puts your own words back. If you didn't say a priority (P0 to P3) or a clear due date, it stays empty and the bot asks. If a name fits two people, it asks which one.
 - **Checks itself.** Ordinary code, not the AI model, works out dates and priorities and compares the ticket with what you said. A number, name or "not" that got lost is flagged with ⚠️ before you send.
-- **Keeps the chat short.** Each ticket is one message in your chat, however much happens to it. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
+- **Keeps the chat short.** Each ticket is one message in your chat, however much happens to it, with only the next step as a button. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
 - **Keeps everyone informed.** Status changes, comments, photos and files travel between Telegram and the dashboard within seconds. A comment reaches the person who raised the ticket, its owner, and anyone else who joined the conversation. The dashboard has a bell with what you haven't seen yet.
 - **Survives bad connections.** Every tap is saved before anything is sent, and unsent messages are retried until they arrive.
 
@@ -54,17 +55,17 @@ Tap **Send** and Meera gets it privately, with **Start**, **Blocked** and **Done
 
 Each level has its own start page: admins see what needs a decision, project managers how far their requests are, and engineers what to do first.
 
-Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. On the Team page, an admin chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
+Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. Only admins see the Team page and can change anyone's level. There, an admin also chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
 
-These rules are checked on the server for every request.
+These rules are checked on the server for every request, and a test tries every page of the server as each level and as a stranger.
 
 ### Finished work
 
-A finished ticket stays on the board for 7 days. After that it is on the **Finished** page only, with everything else that was ever finished: by program, who did it, when, and how long it took from raised to finished. You can search it and export it for Excel. A program leaves the start page when all its tickets are done and nothing new has come for 14 days. Nothing is deleted: put a finished ticket back to **To do** and it is on the board again, and so is its program.
+A finished ticket stays on the board for 7 days. After that it is on the **Finished** page only, with everything else that was ever finished: by program, who did it, when, and how long it took from raised to finished. You can search it and export it for Excel. A program leaves the start page when all its tickets are done and nothing new has come for 14 days. The dashboard loads the last 60 days, and older tickets when you open a list that needs them, so it stays quick after years. Nothing is deleted: put a finished ticket back to **To do** and it is on the board again, and so is its program.
 
 ### Subtickets
 
-An admin can split a ticket: tap **Split** in Telegram and say one part and who should do it, or use **Add** on the dashboard. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked. It can be marked done only after all of them, and its owner gets a message with a **Done** button when the last one is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
+An admin can split a ticket: open it on the dashboard and use **Add** under Subtickets. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked. It can be marked done only after all of them; until then its message in Telegram has no **Done** button, and its owner gets one when the last part is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
 
 ## The day
 
@@ -73,7 +74,7 @@ The bot writes by itself three times on a working day, and only to people it has
 | When | Who | What |
 |---|---|---|
 | 09:00 | Everyone with open tickets | What to do first, at most five, with a button for each |
-| 17:00 | People with work in progress, or due and not started | "How far are these?" with **Done**, **Blocked** and **Still on it**. Not asked if they already said something that day |
+| 17:00 | People with work in progress, or due and not started | "How far are these?" with **Done** for each and one button for the rest: **Still on it**. Not asked if they already said something that day |
 | 18:00 | Admins and project managers | A recap: finished, blocked, late, started, without an owner, and without news for two days |
 
 The order is: late, due today, P0, blocked, in progress, new, and the rest by priority and due date. A main ticket that waits for its parts is left out. So a new ticket is in the list from the first day, and nobody is reminded of all their tickets at once.
@@ -156,19 +157,33 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 **Raise a ticket.** Send the bot a voice note about one task. Say who should do it, what to do, how urgent it is and when it's due. Always read the numbers before you send: if "14" was heard as "40", both texts say 40 and no warning appears.
 
-**Change a ticket after sending.** Tap **Edit** under the bot's message and say or type the change, or use the dashboard. The owner is told what changed.
+**Change a ticket after sending.** Tap **Edit** under the bot's message and say or type the change. Or open it on the dashboard, where the owner, priority and date can be changed with one tap. The owner is told what changed.
 
-**Do a ticket.** Tap **Start**, **Blocked** or **Done** under it. To ask something, reply to the message by text, voice, photo or file.
+**Do a ticket.** Tap **Start** under it, and **Done** when it is. Leave it alone and it stays **To do**. To ask something, reply to the message by text, voice, photo or file. If you are stuck, mark it **Blocked** on the dashboard and say why.
 
 **Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works for 10 minutes; that phone or computer then stays signed in for 30 days. **Sign out** ends your sign-in on all your devices.
 
-**Add people.** Send everyone the same link, the one at the top of the Team page. They open it and press **Start**, and an admin approves them there and chooses their level. The admins get one message, not one per person. If someone is on the list already, the page suggests who it is. To prepare a whole team, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
+**Add people.** Send everyone the same link, the one at the top of the Team page. They open it and press **Start**, and an admin approves them there. **Approve all as engineers** lets a crowd in at once; whoever is on the list as an admin or project manager, or has tickets waiting already, is approved one by one, because anybody can call themselves anything in Telegram. Everyone is known by their own Telegram account number, not by the link, so sharing one link causes no mix-ups. The admins get one message, not one per person. If someone is on the list already, the page suggests who it is. To prepare a whole team, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
 
 **Set someone's level.** On the Team page, choose it next to their name. It works at once, and you can change it back the same way.
 
 **Someone lost their phone.** Open that person on the Team page and tap **Disconnect phone**. The old phone and browser stop working at once.
 
 **Teach it words.** Add parts and terms to `vocab.txt`. Put board names, customers and anything confidential in a file named `vocab.private.txt`, written the same way; git ignores it. Put nicknames under **Also called** on the Team page.
+
+## Open it from anywhere
+
+By default the dashboard works on your office network only. To open it from home or on the road, put a tunnel with HTTPS in front of it. The PC then connects outwards to the tunnel, and no port of your router is opened. With [Tailscale Funnel](https://tailscale.com/kb/1223/funnel):
+
+1. Install Tailscale on this PC and sign in. Its free plan is for personal use; a company needs a paid one. Give the PC a neutral name first, because the address becomes public.
+2. Run `tailscale set --unattended=true`, so it keeps working while nobody is signed in to Windows, and `tailscale funnel --bg 8000`. It prints an address that starts with `https://`.
+3. Put that address into `.env` as `DASHBOARD_URL=`, and run `autostart.ps1` again.
+
+The bot then gets a **Dashboard** button next to the message box. It opens the dashboard inside Telegram, signed in, with no link and no password. Colleagues install nothing. The ticket numbers in the messages become links too, which open in the phone's browser. To have them open inside Telegram, set the bot's Main Mini App in @BotFather to the same address with `/telegram` at the end, and restart the bot.
+
+To switch it off, run `tailscale funnel reset` and empty `DASHBOARD_URL`.
+
+What a stranger who finds the address can see: a page that says to open the dashboard from Telegram. No name, no ticket, not even whether a page exists. There is no password to guess: sign-in links are signed by this PC and end after 10 minutes, and the button is signed by Telegram for that one person.
 
 ## Settings in `.env`
 
@@ -184,7 +199,8 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 - Voice notes are transcribed in memory and never written to disk. When a ticket is sent, the bot deletes the voice note from the chat.
 - Voice notes, messages and ticket text do pass through Telegram's servers. Bot chats are not end-to-end encrypted.
-- By default the dashboard is plain HTTP for a trusted office network. Don't open its port to the internet; put it behind HTTPS.
+- By default the dashboard is plain HTTP for a trusted office network. Never forward its port in your router; use a tunnel as in [Open it from anywhere](#open-it-from-anywhere).
+- One person can't slow it down for the others: changes, uploads and open pages are limited for each of them.
 - `.env` and `.secret` hold the bot's token and the key behind sign-ins. Anyone who has them can act as the bot or sign in as anyone.
 - `tickets.db` holds everything, and `files/` holds attachments. `backups/` keeps a daily copy of the database for 14 days on the same disk, without the attachments, so copy both somewhere else regularly.
 

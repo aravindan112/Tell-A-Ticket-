@@ -2,6 +2,7 @@
 
 import io
 import struct
+import time
 import zlib
 
 import httpx
@@ -83,6 +84,15 @@ def test_a_small_file_that_unpacks_to_a_huge_picture_is_not_opened():
     with pytest.raises(Exception):
         REAL_EYE(png(8, 8, claimed=(60000, 60000)))
     assert guard.file_problem("board.png", png(8, 8)) is None
+
+
+def test_a_video_stream_dressed_up_as_a_picture_is_not_waited_for():
+    stream = b"v=0\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 40404 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+    began = time.monotonic()
+    for contents in (stream, b"\x89PNG\r\n" + stream, b"BM1234\0\0\0\0\r\n" + stream):
+        with pytest.raises(Exception):
+            REAL_EYE(contents)
+    assert time.monotonic() - began < 3
 
 
 def test_a_moving_picture_is_refused_like_a_video():

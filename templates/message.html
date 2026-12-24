@@ -11,6 +11,7 @@ body{margin:0;min-height:100dvh;display:grid;place-items:center;background:light
 main{max-width:420px;margin:16px;padding:32px;border-radius:18px;background:light-dark(#fff,#101d1c);box-shadow:0 18px 40px #10201e26}
 img{width:44px}h1{font-size:1.4rem;margin:14px 0 6px}p{margin:0}
 </style>
-</head>
+{% if entering %}<script src="/static/enter.js" defer></script>
+{% endif %}</head>
 <body><main><img src="/static/icon.svg" alt=""><h1>Work board</h1><p>{{ text }}</p></main></body>
 </html>

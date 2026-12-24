@@ -185,7 +185,28 @@ function place() {
 /** A project manager works on their own tickets and can switch to everyone's, to read. The others have no switch. */
 const reader = () => data.me.role === "manager";
 const own = (ticket) => ticket.requester === data.me.id;
-const inView = () => (reader() && !place().all ? data.tickets.filter(own) : data.tickets);
+const inView = () => (reader() && !place().all ? everyTicket().filter(own) : everyTicket());
+
+let older = null; // finished or cancelled long ago: not sent with every change, fetched for the pages that look back
+let olderAt = 0;
+const looksBack = () => ["list", "finished"].includes(place().view) || (place().view === "calendar" && month && month < new Date(today().getFullYear(), today().getMonth(), 1));
+
+function everyTicket() {
+  if (!looksBack()) return data.tickets;
+  if (Date.now() - olderAt > 60000) loadOlder();
+  if (!older) return data.tickets;
+  const live = new Set(data.tickets.map((ticket) => ticket.id));
+  return data.tickets.concat(older.filter((ticket) => !live.has(ticket.id)));
+}
+
+async function loadOlder() {
+  olderAt = Date.now(); // also while it is on its way, so it is asked for once
+  const answer = await request("/api/older", { signal: AbortSignal.timeout(60000) });
+  if (answer) older = answer;
+  else olderAt = 0;
+  if (answer && looksBack()) update();
+}
+const olderNote = () => !older && h("p.small.soft", "Loading the older tickets…");
 
 function go(view, filters = {}) {
   const query = new URLSearchParams(Object.entries({ all: place().all, ...filters }).filter(([, value]) => value)).toString();
@@ -364,11 +385,11 @@ function ticketLine(ticket, status = false) {
 
 /** Each program with its open tickets by priority, and how much is finished. */
 function projectBox(all) {
-  const live = all.filter((ticket) => ticket.status !== "cancelled"), codes = [...new Set(live.map((ticket) => ticket.project).filter(Boolean))];
+  const live = all.filter((ticket) => ticket.status !== "cancelled"), codes = [...new Set([...live.map((ticket) => ticket.project), ...Object.keys(data.older)])].filter(Boolean);
   if (!codes.length) return null;
   const rows = codes.map((code) => {
-    const mine = live.filter((ticket) => ticket.project === code), open = mine.filter(isOpen).sort(byUrgency);
-    return { code, open, done: mine.length - open.length, all: mine.length, first: `${open[0]?.priority || "P9"}${code}`, over: !open.length && mine.every((ticket) => daysSince(ticket.done) >= QUIET) };
+    const mine = live.filter((ticket) => ticket.project === code), open = mine.filter(isOpen).sort(byUrgency), total = mine.length + (data.older[code] || 0);
+    return { code, open, done: total - open.length, all: total, first: `${open[0]?.priority || "P9"}${code}`, over: !open.length && mine.every((ticket) => daysSince(ticket.done) >= QUIET) };
   }).sort((a, b) => a.first.localeCompare(b.first)), over = rows.filter((row) => row.over).length;
   return box("Programs", 7, h("span.small.soft", "open tickets by priority"), rows.filter((row) => !row.over).map(({ code, open, done, all }) =>
     h("button.person.code", { onclick: () => go("board", { project: code }), "data-tip": `${open.length} open, ${done} of ${all} finished` },
@@ -565,7 +586,7 @@ function list() {
         h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td", ticket.project && h("span.chip.code", ticket.project)),
         h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
       all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
-      !tickets.length && h("p.empty", { style: { padding: "20px" } }, "No ticket matches these filters."))];
+      !tickets.length && h("p.empty", { style: { padding: "20px" } }, "No ticket matches these filters.")), olderNote()];
 }
 
 // --- finished ---------------------------------------------------------------
@@ -588,7 +609,7 @@ function finished() {
           code && !left && h("span.chip.done", icon("check"), "Program finished")))),
           visible.map((ticket) => [row(ticket), done.filter((part) => part.parent === ticket.id).map(row)]),
           mine.length > visible.length && h("tr.group", h("td", { colspan: 5 }, h("button.btn", { "data-id": `more-${code}`, onclick: () => (project ? ((whole = true), draw()) : setFilter({ project: code || "none" })) }, `Show all ${mine.length}`))));
-      })), !done.length && h("p.empty", { style: { padding: "20px" } }, "Nothing finished matches this yet.")),
+      })), !done.length && h("p.empty", { style: { padding: "20px" } }, "Nothing finished matches this yet.")), olderNote(),
     h("p.small.soft", { style: { "margin-top": "12px" } }, `Finished tickets stay on the board for ${KEPT} days and here for good. To bring one back, open it and tap To do.`)];
 }
 
@@ -678,15 +699,33 @@ async function loadTeam() {
   if (place().view === "team") update();
 }
 
+const typedFor = (stranger) => (typed[stranger.id] ??= { who: String(stranger.like || ""), name: stranger.name, role: "" });
+
+const onList = (stranger) => crew.people.find((someone) => String(someone.id) === typedFor(stranger).who);
+
+/** Everyone asking who would see no ticket yet. The others are approved one by one, because anybody can call themselves anything in Telegram. */
+const crowd = () => crew.asking.filter((stranger) => {
+  const someone = onList(stranger);
+  return someone ? !someone.role && !someone.work : !typedFor(stranger).role;
+});
+
+async function approveAll() {
+  const all = crowd(), left = crew.asking.length - all.length;
+  if (!(await sure(`Let ${all.length > 1 ? `these ${all.length} people` : "this person"} in as ${all.length > 1 ? "engineers" : "an engineer"}? They will only see their own tickets.\n\n${all.map((stranger) => `${stranger.name}${onList(stranger) ? ` (as ${onList(stranger).name})` : ""}`).join(", ")}${left ? `\n\n${left} more would see tickets straight away. Approve those one by one.` : ""}`, "Let them in"))) return;
+  const answer = await send("/api/asking", "POST", all.map((stranger) => ({ id: stranger.id, person: Number(typedFor(stranger).who) || null, name: typedFor(stranger).name })));
+  if (answer) say(answer.joined === all.length ? `${answer.joined > 1 ? `${answer.joined} people` : all[0].name} can use the bot now` : `${answer.joined} let in. Look at the others one by one.`);
+}
+
 function team() {
   if (!crew) return loadTeam(), [heading("Team"), h("p.empty", "Loading the team…")];
   const free = crew.people.filter((someone) => !someone.joined), admins = crew.people.filter((someone) => someone.role === "admin");
   return [heading("Team", h("button.btn", { onclick: () => openPerson() }, icon("plus"), "Add person")),
-    crew.invite && h("section.box.rise.invite", h(".grow", h("h2", "One link for everyone"), h("p.soft", "Send it to the whole team. They open it and press Start, then you approve them here and choose their level.")),
+    crew.invite && h("section.box.rise.invite", h(".grow", h("h2", "One link for everyone"), h("p.soft", "Send it to the whole team. They open it and press Start, then you let them in here.")),
       h("code", crew.invite.replace("https://", "")), h("button.btn.main", { onclick: () => copy(crew.invite, "everyone") }, "Copy link")),
-    crew.asking.length > 0 && h("section.box.rise", { style: { "margin-bottom": "16px" } }, h("header", h("h2", `Asking to join (${crew.asking.length})`), h("span.small.soft", "Only approve people you recognise")),
+    crew.asking.length > 0 && h("section.box.rise", { style: { "margin-bottom": "16px" } }, h("header", h("h2", `Asking to join (${crew.asking.length})`), h("span.small.soft", "Only approve people you recognise"),
+      crowd().length > 1 && h("button.btn.main", { onclick: approveAll }, "Approve all as engineers")),
       crew.asking.map((stranger) => {
-        const now = (typed[stranger.id] ??= { who: String(stranger.like || ""), name: stranger.name, role: "" }), known = !!now.who;
+        const now = typedFor(stranger), known = !!now.who;
         return h("form.asking", {
           oninput: (event) => { now[event.target.name] = event.target.value; const { name, role } = event.currentTarget.elements; name.hidden = role.hidden = !!now.who; },
           onsubmit: async (event) => {
@@ -697,14 +736,15 @@ function team() {
             say(`${stranger.name} can use the bot now`);
           } },
           h(".grow", h("b", stranger.name), h(".small.soft", stranger.username && `@${stranger.username}, `, "asked ", since(stranger.at))),
-          h("select", { name: "who", "aria-label": "Who is this" }, h("option", { value: "" }, "New person"), free.map((someone) => h("option", { value: someone.id, selected: String(someone.id) === now.who }, `This is ${someone.name}${someone.role && ` (${ROLES[someone.role]})`}`))),
+          h("select", { name: "who", "aria-label": "Who is this" }, h("option", { value: "" }, "New person"), free.map((someone) => h("option", { value: someone.id, selected: String(someone.id) === now.who }, `This is ${someone.name}${someone.role ? ` (${ROLES[someone.role]})` : someone.work ? " (has tickets)" : ""}`))),
           h("input", { name: "name", autocomplete: "off", "aria-label": "Name on tickets", value: now.name, maxlength: 80, hidden: known }), roleSelect(now.role, undefined, "Role", known),
           h("button.btn.main", "Approve"), h("button.btn.danger", { type: "button", onclick: () => send(`/api/asking/${stranger.id}`, "DELETE", {}) }, "Decline"));
       })),
-    admins.length > 1 && h("label.row.goes", "Project managers' tickets go to", h("select", { name: "requests", onchange: async (event) => { if (await send("/api/requests-to", "PUT", { person: Number(event.target.value) || null })) say("Saved"); else event.target.value = crew.requests_to || ""; event.target.blur(); } },
-      h("option", { value: "" }, "the admin they choose"), admins.map((someone) => h("option", { value: someone.id, selected: someone.id === crew.requests_to }, someone.name)))),
+    h(".filters", crew.people.length > 12 && h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Find a person", "aria-label": "Find a person", value: place().q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
+      admins.length > 1 && h("label.row.goes", "Project managers' tickets go to", h("select", { name: "requests", onchange: async (event) => { if (await send("/api/requests-to", "PUT", { person: Number(event.target.value) || null })) say("Saved"); else event.target.value = crew.requests_to || ""; event.target.blur(); } },
+      h("option", { value: "" }, "the admin they choose"), admins.map((someone) => h("option", { value: someone.id, selected: someone.id === crew.requests_to }, someone.name))))),
     h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Level", "Also called", "Telegram", ""].map((label) => h("th", { style: { padding: "12px 10px" } }, label)))),
-      h("tbody.plain", crew.people.map((someone) => h("tr",
+      h("tbody.plain", crew.people.filter((someone) => `${someone.name} ${someone.team} ${someone.also_called}`.toLowerCase().includes((place().q || "").toLowerCase())).map((someone) => h("tr",
         h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", someone.team)))),
         h("td", roleSelect(someone.role, async (event) => { if (await savePerson({ ...someone, role: event.target.value })) say(`${someone.name}: ${ROLES[event.target.value].toLowerCase()}`); else event.target.value = someone.role; event.target.blur(); }, `Role of ${someone.name}`)),
         h("td.wide", someone.also_called || h("span.soft", "None")),
@@ -720,7 +760,7 @@ const savePerson = ({ id, name, role, team, also_called }) => send(id ? `/api/pe
 function openPerson(someone) {
   const form = $("form"), field = (label, control) => h("label", label, control);
   const cut = (action, question, done) => async () => {
-    if (!confirm(question) || !(await send(`/api/person/${someone.id}/${action}`, "POST", {}))) return;
+    if (!(await sure(question, action === "remove" ? "Remove" : "Disconnect", true)) || !(await send(`/api/person/${someone.id}/${action}`, "POST", {}))) return;
     form.close(), say(done);
   };
   present(form, someone ? someone.name : "Add person", h(".inside", h("form", { onsubmit: async (event) => {
@@ -739,6 +779,7 @@ function openPerson(someone) {
 }
 
 async function copy(text, name) {
+  if (navigator.clipboard && (await navigator.clipboard.writeText(text).then(() => true, () => false))) return say(`Copied the link for ${name}`);
   // the clipboard API needs https, which an office address doesn't have
   const box = h("textarea", { style: { position: "fixed", opacity: 0 } });
   box.value = text;
@@ -760,14 +801,22 @@ async function openTicket(id) {
   if (wanted !== id) return; // they closed it or opened another one meanwhile
   if (!ticket) return void (panel.open && panel.dataset.id === String(id) && !offline && panel.close()); // it went to someone else
   const same = panel.dataset.id === String(id), reading = same && panel.open, scrolled = panel.scrollTop, fresh = JSON.stringify(ticket);
-  if (reading && panel.dataset.shown === fresh) return readOpen(); // nothing new, so don't disturb someone who is reading
+  if (reading && (panel.dataset.shown === fresh || panel.querySelector("dl :is(select, input):focus"))) return readOpen(); // nothing new, or a menu is open: don't disturb
   const talk = ticket.history.filter((line) => ["comment", "file"].includes(line.kind)), talked = reading ? panel.querySelectorAll(".message").length : talk.length;
   panel.dataset.shown = fresh;
   panel.dataset.id = id;
   const steps = ["assigned", "in_progress", "blocked", "done"];
   const local = data.tickets.find((one) => one.id === id) || ticket;
+  const quick = ticket.may_edit && isOpen(ticket), set = (key, read = String) => async ({ target }) => {
+    if (key === "due" && target.value && target.value < "2020") return; // still typing the year
+    const value = target.value ? read(target.value) : null;
+    target.blur(); // or the panel would wait for them to finish
+    if (await saveFields(id, { [key]: value })) say(key === "owner" ? `#${id} is with ${nameOf(value)} now` : "Saved");
+    delete panel.dataset.shown; // what was refused goes back to what it was
+    refreshPanel();
+  };
   const inside = h(".inside",
-    h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, `#${ticket.parent} › #${ticket.id}`) : idOf(ticket), !ticket.may_write && h("span.chip", "Read only"), tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
+    h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, `#${ticket.parent} › #${ticket.id}`) : idOf(ticket), !ticket.may_write && h("span.chip", "Read only"), !quick && tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
       ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"), h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
     h("h1", ticket.title),
     h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": status === "blocked" ? "var(--copper)" : status === "assigned" ? "var(--blue)" : "var(--power)" },
@@ -775,8 +824,10 @@ async function openTicket(id) {
     ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
     ticket.undelivered && h("p.note", ticket.undelivered === "blocked" ? `Telegram refused this message, most likely because ${nameOf(ticket.owner)} has blocked the bot. Please tell them yourself.`
       : person(ticket.owner)?.joined ? "Telegram hasn't delivered this yet. The bot keeps trying." : `${nameOf(ticket.owner)} hasn't joined the bot, so they haven't seen this. ${data.me.admin ? "The link to send them is on the Team page." : ""}`),
-    h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : "Nobody yet"), h("dt", "Program"), h("dd", tag({ project: ticket.project }) || h("span.soft", "Not set")), h("dt", "Priority"), h("dd", tag({ priority: ticket.priority }) || h("span.soft", "Not set")),
-      h("dt", "Due"), h("dd", dueChip(ticket) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)))),
+    h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), quick ? h("select", { name: "owner", "aria-label": "Owner", onchange: set("owner", Number) }, !ticket.owner && h("option", { value: "" }, "Choose who does it"), ownerOptions(ticket)) : ticket.owner ? nameOf(ticket.owner) : "Nobody yet"),
+      h("dt", "Priority"), h("dd", quick ? h("select", { name: "priority", "aria-label": "Priority", class: ticket.priority || "", onchange: set("priority") }, priorityOptions(ticket)) : tag({ priority: ticket.priority }) || h("span.soft", "Not set")),
+      h("dt", "Due"), h("dd.row", quick && h("input", { name: "due", type: "date", "aria-label": "Due", value: ticket.due || "", onchange: set("due") }), quick ? isLate(ticket) && dueChip(ticket) : dueChip(ticket) || h("span.soft", "Not set")),
+      h("dt", "Program"), h("dd", tag({ project: ticket.project }) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)))),
     (ticket.parts || ticket.may_split) && h("section", h(".row", h("h2", "Subtickets"), progress(ticket), h("span.grow"),
       ticket.may_split && h("button.btn", { onclick: () => openForm(null, ticket) }, icon("plus"), "Add")),
       ticket.subtickets.length > 0 && h(".inner", ticket.subtickets.map((part) => ticketLine({ ...part, parent: null }, true)))),
@@ -786,7 +837,7 @@ async function openTicket(id) {
       h("li", face(line.who), h("div", h("b", nameOf(line.who)), " ", line.text, " ", h("span.small.soft", since(line.at))))))),
     ticket.may_edit && !["cancelled", "done"].includes(ticket.status) && h(".end", h("button.btn.danger", { onclick: async () => {
       const left = ticket.parts ? ticket.parts.total - ticket.parts.done : 0;
-      if (!confirm(`Cancel ticket #${id}${left ? ` and its ${plural(left, "open subticket")}` : ""}? ${left ? "Everyone working on them will be told." : ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`)) return;
+      if (!(await sure(`Cancel ticket #${id}${left ? ` and its ${plural(left, "open subticket")}` : ""}? ${left ? "Everyone working on them will be told." : ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`, "Cancel ticket", true, "Keep it"))) return;
       if (await send(`/api/ticket/${id}/status`, "POST", { status: "cancelled" })) say(`#${id} cancelled`), panel.close();
     } }, "Cancel ticket")),
     discussion(ticket));
@@ -835,7 +886,8 @@ const tellsText = (names) => names.length ? `${new Intl.ListFormat("en-GB").form
 
 function attachment(line) {
   const address = `/api/file/${line.file}`, picture = /\.(png|jpe?g|gif|webp)$/i.test(line.text);
-  return h("a.file", { href: address, target: "_blank", download: picture ? undefined : line.text }, picture ? h("img", { src: address, alt: line.text, loading: "lazy" }) : icon("export"), h("span.cut", line.text));
+  const show = (event) => (event.preventDefault(), present($("picture"), line.text, h("button", { "aria-label": "Close the picture", onclick: () => $("picture").close() }, h("img", { src: address, alt: line.text }))));
+  return h("a.file", { href: address, target: "_blank", download: picture ? undefined : line.text, onclick: picture && show }, picture ? h("img", { src: address, alt: line.text, loading: "lazy" }) : icon("export"), h("span.cut", line.text));
 }
 
 async function upload(id, input) {
@@ -847,28 +899,36 @@ async function upload(id, input) {
   refreshPanel();
 }
 
+const ownerOptions = (ticket) => data.people.filter((someone) => someone.active && (data.me.gives.includes(someone.id) || someone.id === ticket?.owner)).map((someone) => {
+  const open = data.tickets.filter((one) => one.owner === someone.id && isOpen(one)).length;
+  return h("option", { value: someone.id, selected: ticket?.owner === someone.id }, `${someone.name}${data.me.admin ? ` (${open} open)` : ""}`);
+});
+const priorityOptions = (ticket) => [h("option", { value: "" }, "Not set"), ...Object.entries(PRIORITY).map(([code, text]) => h("option", { value: code, selected: ticket?.priority === code }, `${code} ${text}`))];
+
+/** Save only what this person changed; the rest may have been changed by someone else meanwhile. */
+async function saveFields(id, changed) {
+  const latest = await get(`/api/ticket/${id}`);
+  if (!latest) return null;
+  const { title, details, owner, project, priority, due } = { ...latest, ...changed };
+  // someone who left stays the owner of what they finished
+  return send(`/api/ticket/${id}`, "PUT", { title, details, owner: person(owner)?.active ? owner : null, project, priority, due });
+}
+
 /** `ticket`: one to edit. `main`: the ticket to add a subticket to. Neither: a new ticket. */
 function openForm(ticket, main) {
-  const form = $("form"), team = data.people.filter((someone) => someone.active && (data.me.gives.includes(someone.id) || someone.id === ticket?.owner));
+  const form = $("form"), team = ownerOptions(ticket);
   const heading = ticket ? `Edit #${ticket.id}` : main ? `New subticket of #${main.id}` : "New ticket", only = !ticket && team.length === 1;
   const field = (label, control) => h("label", label, control);
   const read = () => {
     const { title, details, owner, project, priority, due } = form.querySelector("form").elements;
     return { title: title.value, details: details.value, owner: Number(owner.value) || null, project: project.value, priority: priority.value || null, due: due.value || null };
   };
-  /** Save only what this person changed; the rest may have been changed by someone else while the form was open. */
-  const saveChanges = async (fields) => {
-    const latest = await get(`/api/ticket/${ticket.id}`);
-    if (!latest) return null;
-    for (const key in fields) if (fields[key] === first[key]) fields[key] = latest[key];
-    if (!person(fields.owner)?.active) fields.owner = null; // someone who left stays the owner of what they finished
-    return send(`/api/ticket/${ticket.id}`, "PUT", fields);
-  };
+  const changes = () => Object.fromEntries(Object.entries(read()).filter(([key, value]) => value !== first[key]));
   present(form, heading, h(".inside", h("form", { onsubmit: async (event) => {
     event.preventDefault();
     const save = event.submitter;
     save.disabled = true;
-    const saved = await (ticket ? saveChanges(read()) : send("/api/ticket", "POST", { ...read(), parent: main?.id ?? null }));
+    const saved = await (ticket ? saveFields(ticket.id, changes()) : send("/api/ticket", "POST", { ...read(), parent: main?.id ?? null }));
     save.disabled = false;
     if (!saved) return;
     form.close();
@@ -878,11 +938,8 @@ function openForm(ticket, main) {
     field("Title", h("input", { name: "title", required: true, maxlength: 200, value: ticket?.title || "", placeholder: "Close timing on the channelizer" })),
     field("Details", h("textarea", { name: "details", maxlength: 8000, rows: 6 }, ticket?.details || "")),
     h(".pair",
-      field("Owner", h("select", { name: "owner", required: data.me.role === "manager" || team.some((someone) => someone.id === ticket?.owner) }, !only && h("option", { value: "" }, "Nobody yet"), team.map((someone) => {
-        const open = data.tickets.filter((one) => one.owner === someone.id && isOpen(one)).length;
-        return h("option", { value: someone.id, selected: ticket?.owner === someone.id }, `${someone.name}${data.me.admin ? ` (${open} open)` : ""}`);
-      }))),
-      field("Priority", h("select", { name: "priority" }, h("option", { value: "" }, "Not set"), Object.entries(PRIORITY).map(([code, text]) => h("option", { value: code, selected: ticket?.priority === code }, `${code} ${text}`))))),
+      field("Owner", h("select", { name: "owner", required: data.me.role === "manager" || !!person(ticket?.owner)?.active }, !only && h("option", { value: "" }, "Nobody yet"), team)),
+      field("Priority", h("select", { name: "priority" }, priorityOptions(ticket)))),
     h(".pair",
       field("Due", h("input", { name: "due", type: "date", value: ticket?.due || "" })),
       field("Program", h("input", { name: "project", maxlength: 40, list: "codes", value: (ticket || main)?.project || "" }))),
@@ -980,7 +1037,7 @@ function sideBar(view) {
     h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", ROLES[data.me.role])),
       h("button", { onclick: () => { const dark = document.documentElement.dataset.theme !== "dark"; setTheme(dark ? "dark" : "light"); localStorage.theme = dark ? "dark" : "light"; }, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
       h("button", { onclick: async () => (await send("/logout", "POST", {})) && location.reload(), "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))),
-    data.me.raises && h("button.float", { onclick: () => openForm() }, icon("plus"), "New ticket")].filter(Boolean));
+    data.me.raises && view !== "team" && h("button.float", { onclick: () => openForm() }, icon("plus"), "New ticket")].filter(Boolean));
 }
 
 const setTheme = (name) => (document.documentElement.dataset.theme = name);
@@ -1074,7 +1131,7 @@ async function request(path, options) {
     const body = answer.status === 204 ? {} : answer.ok ? await answer.json() : await answer.json().catch(() => ({}));
     if (offline) offline.remove(), (offline = null), say("Back in touch with the server");
     if (answer.ok) return body;
-    say(typeof body.detail === "string" ? body.detail : "That couldn't be saved. Check the fields and try again.", true);
+    say(body.detail || "That couldn't be saved. Check the fields and try again.", true);
   } catch (problem) {
     if (problem === "awake") return {};
     offline ??= say("Can't reach the server. This page shows the last known state. I'll keep trying.", true, true);
@@ -1119,6 +1176,30 @@ function show(latest) {
   if (!first && !$("form").open) refreshPanel();
 }
 
+// Inside Telegram: fill the window, don't close it when someone scrolls up, and let Back close a ticket before the whole page.
+const telegram = window.TelegramWebviewProxy && ((event, values = {}) => window.TelegramWebviewProxy.postEvent(event, JSON.stringify(values)));
+if (telegram) {
+  telegram("web_app_ready"), telegram("web_app_expand"), telegram("web_app_setup_swipe_behavior", { allow_vertical_swipe: false });
+  const back = () => telegram("web_app_setup_back_button", { is_visible: !!document.querySelector("dialog[open]") || place().view !== "overview" });
+  const heard = (event) => {
+    if (event !== "back_button_pressed") return;
+    const open = [...document.querySelectorAll("dialog[open]")].pop();
+    open ? open.close() : go("overview");
+  };
+  window.Telegram = { WebView: { receiveEvent: heard } }; // phones
+  window.TelegramGameProxy = { receiveEvent: heard }; // computers
+  new MutationObserver(back).observe(document.body, { attributes: true, attributeFilter: ["open"], subtree: true });
+  addEventListener("hashchange", back);
+  // that window can't save files, so they open in the phone's browser
+  document.addEventListener("click", async (event) => {
+    const link = event.target.closest("a[href^='/api/file/'], a[href^='/export.csv']");
+    if (!link || event.defaultPrevented) return;
+    event.preventDefault();
+    const answer = await send("/api/elsewhere", "POST", { to: link.getAttribute("href") });
+    if (answer) telegram("web_app_open_link", { url: answer.link });
+  });
+}
+
 // These two live on while the page around them is replaced, so they are looked up once.
 const tip = $("tip"), toasts = $("toasts");
 
@@ -1134,6 +1215,16 @@ function present(dialog, label, ...content) {
   if (content.length) dialog.replaceChildren(...content);
   if (!dialog.open) dialog.showModal();
   lift();
+}
+
+/** A question before something that can't be taken back with one tap. */
+function sure(question, yes, danger = false, no = "Go back") {
+  return new Promise((resolve) => {
+    let answer = false;
+    const box = $("sure"), close = () => box.close();
+    present(box, question, h(".inside", h("p.text", question), h(".end", h("button.btn", { onclick: close }, no), h("button.btn", { class: danger ? "danger" : "main", onclick: () => ((answer = true), close()) }, yes))));
+    box.addEventListener("close", () => resolve(answer), { once: true });
+  });
 }
 
 function say(text, bad = false, stay = false) {
@@ -1159,7 +1250,7 @@ function showTip(event) {
 addEventListener("pointerover", showTip);
 addEventListener("focusin", showTip);
 addEventListener("scroll", hideTip, true);
-for (const dialog of [$("panel"), $("form"), $("news")]) {
+for (const dialog of document.querySelectorAll("dialog")) {
   // a click beside it closes a ticket, but never a form that may hold something typed
   dialog.addEventListener("click", (event) => event.target === dialog && !dialog.querySelector("form:not(.composer)") && dialog.close());
   dialog.addEventListener("close", () => (hideTip(), lift()));
@@ -1171,6 +1262,7 @@ $("panel").addEventListener("close", () => {
   if (on === document.body || $("panel").contains(on)) $("main").querySelector(`[data-id="${$("panel").dataset.id}"]`)?.focus({ preventScroll: true });
 });
 $("form").addEventListener("close", refreshPanel); // it wasn't updated while the form was over it
+$("panel").addEventListener("focusout", (event) => event.target.matches("dl :is(select, input)") && setTimeout(refreshPanel, 400)); // nor while they were in a menu
 addEventListener("keydown", (event) => {
   if (event.target.matches("input,textarea,select") || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) return;
   if (event.key === "/") event.preventDefault(), $("search")?.focus();

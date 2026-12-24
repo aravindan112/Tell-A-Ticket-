@@ -107,7 +107,7 @@ class Visible(HTMLParser):
         self.text, self.open = "", []
 
     def handle_starttag(self, tag, attrs):
-        assert tag in ("b", "blockquote"), tag
+        assert tag in ("b", "blockquote", "a"), tag
         self.open.append(tag)
 
     def handle_endtag(self, tag):
@@ -211,7 +211,7 @@ def test_a_voice_note_gets_a_reaction_and_one_message_that_becomes_the_draft(cha
     for part in ("Meera · K7 · 🟠 P1 High · due Thu 24 Dec", "Check pin 14 on the K7 board.", "Meera has no open tickets right now", f"What I heard:\n{SPOKEN}"):
         assert part in card.text
     assert "<blockquote expandable>What I heard" in card.html and "⚠️" not in card.text
-    assert list(card.buttons) == ["Send to Meera", "Edit", "Reassign", "Cancel"]
+    assert list(card.buttons) == ["Send to Meera", "Edit", "Cancel"]
 
 
 def test_spoken_words_are_shown_before_the_ticket_is_written(chat, monkeypatch):
@@ -241,11 +241,11 @@ def test_confirmed_ticket_reaches_the_named_person_privately(chat):
     assert first_line(ping) == "🔔 New from Lead: K7 · P1 High"
     for part in ("Ticket #1: Check pin 14", "From Lead · K7 · 🟠 P1 High · due Thu 24 Dec · To do", "Check pin 14 on the K7 board."):
         assert part in ping.text
-    assert list(ping.buttons) == ["Start", "Blocked", "Done", "Open on dashboard"]
+    assert list(ping.buttons) == ["Start"]
     assert chat.row()["status"] == "assigned" and chat.row()["source"] == SPOKEN
     assert note.message_id not in chat.bot.chats[LEAD] and chat.toast == "Sent to Meera"
     assert chat.bot.visible(LEAD) == [card] and first_line(card) == "➡️ You sent it to Meera"
-    assert list(card.buttons) == ["Edit", "Cancel ticket", "Open on dashboard"] and len(chat.sent) == 2
+    assert list(card.buttons) == ["Edit"] and len(chat.sent) == 2
 
 
 def test_tapping_send_twice_sends_once(chat):
@@ -292,8 +292,8 @@ def test_owner_question_can_be_answered_by_name(chat):
 def test_reassign_before_sending(chat):
     chat.voice()
     card = chat.last(LEAD)
-    chat.tap("Reassign", card)
-    chat.tap("Anand (0 open)", card)
+    chat.ticket.owner = "Anand"
+    chat.text("Give it to Anand", card)
     assert chat.now().owner == "Anand" and chat.row()["status"] == "draft" and chat.bot.visible(LEAD) == [card]
     chat.tap("Send to Anand", card)
     assert chat.row()["owner_id"] == store.match(store.people(chat.db), "Anand")["id"] and chat.to(MEERA) == []
@@ -304,8 +304,7 @@ def test_lost_detail_is_shown_to_the_lead_even_after_the_card_is_rewritten(chat)
     chat.voice()
     card = chat.last(LEAD)
     assert "Heard, but not in the ticket: 14" in card.text
-    chat.tap("Reassign", card)
-    chat.tap("Anand (0 open)", card)
+    asyncio.run(bot.show(chat.context, store.person(chat.db, 1), 1))
     assert "Heard, but not in the ticket: 14" in card.text
 
 
@@ -527,8 +526,8 @@ def test_a_whole_life_leaves_each_person_one_message_about_the_ticket(chat):
     chat.tap("Send to Meera", chat.last(LEAD))
     chat.tap("Start", chat.last(MEERA), MEERA)
     assert first_line(chat.last(LEAD)) == "▶️ Meera started this"
-    chat.tap("Blocked", chat.last(MEERA), MEERA)
-    chat.text("Waiting for the clock board", chat.last(MEERA), MEERA)
+    store.set_status(chat.db, 1, "blocked", 2, "Waiting for the clock board")  # on the dashboard
+    chat.deliver()
     assert first_line(chat.last(LEAD)) == "⛔ Meera is blocked: Waiting for the clock board"
     assert first_line(chat.last(MEERA)) == "⛔ You're blocked: Waiting for the clock board"
     chat.text("Which clock?", chat.last(MEERA), MEERA)
@@ -542,7 +541,7 @@ def test_a_whole_life_leaves_each_person_one_message_about_the_ticket(chat):
 
     [lead], [meera] = chat.bot.visible(LEAD), chat.bot.visible(MEERA)
     assert lead.text == "✅ Meera finished this\nTicket #1: Check pin 14" and lead.buttons == {}
-    assert meera.text == "✅ You finished this\nTicket #1: Check pin 14" and list(meera.buttons) == ["Reopen"]
+    assert meera.text == "✅ You finished this\nTicket #1: Check pin 14" and meera.buttons == {}
     # typed words are cleared away; what was spoken stays, marked as saved
     assert [e.message.message_id for e in chat.bot.chats[MEERA].values() if e.mine] == [spoken.message_id]
     assert chat.bot.chats[MEERA][spoken.message_id].reactions == ["👀", "👍"]
@@ -685,6 +684,7 @@ def test_news_shows_on_top_of_a_waiting_change_and_the_answer_is_not_taken_as_a_
 
 def test_a_finished_ticket_shows_as_finished_over_a_waiting_change(sent):
     waiting_change(sent)
+    sent.tap("Start", sent.ping, MEERA)
     sent.tap("Done", sent.ping, MEERA)
     assert first_line(sent.last(LEAD)) == "✅ Meera finished this"
 
@@ -799,6 +799,7 @@ def test_an_old_unsent_draft_gets_no_card_at_the_upgrade(tmp_path):
     for age in ("2020-01-01T00:00:00+05:30", store.now()):
         store.update(db, store.add_draft(db, person, "check pin", 1), draft_message_id=5)
         db.execute("UPDATE tickets SET created_at = ? WHERE id = (SELECT max(id) FROM tickets)", (age,))
+    db.execute("DROP INDEX outbox_unread")
     db.execute("ALTER TABLE outbox DROP COLUMN read_at")  # as the earlier bot left it
     db.commit()
     db.close()
@@ -830,13 +831,6 @@ def test_a_comment_typed_without_reply_stays_in_the_chat(sent):
     assert message.message_id in sent.bot.chats[LEAD] and sent.bot.chats[LEAD][message.message_id].reactions == ["👍"]
 
 
-def test_the_reason_for_being_blocked_can_be_typed_without_reply(sent):
-    sent.voice()
-    sent.tap("Send to Meera", sent.last(LEAD))  # a newer card than the blocked one
-    sent.tap("Blocked", sent.ping, MEERA)
-    message = sent.text("Waiting for the board", who=MEERA)
-    assert sent.row()["blocked_reason"] == "Waiting for the board" and message.message_id in sent.bot.chats[MEERA]
-    assert not any("waiting on" in text for text in sent.see(MEERA))
 
 # --- after it was sent ------------------------------------------------------
 
@@ -845,16 +839,12 @@ def test_progress_buttons_update_the_ticket_and_tell_the_requester(sent):
     sent.tap("Start", sent.ping, MEERA)
     assert sent.row()["status"] == "in_progress" and sent.row()["started_at"] and sent.toast == "Marked in progress."
     assert sent.bot.visible(MEERA) == [sent.ping] and len(sent.to(MEERA)) == 1
-    assert list(sent.ping.buttons) == ["Blocked", "Done", "Open on dashboard"]
-    before = len(sent.to(LEAD))
-    sent.tap("Blocked", sent.ping, MEERA)
-    question = sent.last(MEERA)
-    assert "waiting on" in question.text and first_line(sent.last(LEAD)) == "⛔ Meera is blocked"
-    reply = sent.text("Waiting for the cal table", question, MEERA)
-    assert (sent.row()["status"], sent.row()["blocked_reason"]) == ("blocked", "Waiting for the cal table")
-    assert len(sent.to(LEAD)) == before + 2 and len(sent.bot.visible(LEAD)) == 1
-    assert first_line(sent.last(LEAD)) == "⛔ Meera is blocked: Waiting for the cal table"
-    assert sent.bot.visible(MEERA) == [sent.ping] and reply.message_id not in sent.bot.chats[MEERA]
+    assert list(sent.ping.buttons) == ["Done"]
+    store.set_status(sent.db, 1, "blocked", 2, "Waiting for the cal table")  # on the dashboard
+    sent.deliver()
+    assert first_line(sent.last(LEAD)) == "⛔ Meera is blocked: Waiting for the cal table" and len(sent.bot.visible(LEAD)) == 1
+    assert list(sent.ping.buttons) == ["Start"]
+    sent.tap("Start", sent.ping, MEERA)
     sent.tap("Done", sent.ping, MEERA)
     assert (sent.row()["status"], sent.row()["blocked_reason"]) == ("done", None)
     assert first_line(sent.last(LEAD)) == "✅ Meera finished this"
@@ -864,16 +854,17 @@ def test_someone_who_raised_and_owns_a_ticket_gets_both_sets_of_buttons(chat):
     chat.ticket.owner = "Lead"
     chat.voice()
     chat.tap("Send to Lead", chat.last(LEAD))
-    assert list(chat.last(LEAD).buttons) == ["Start", "Blocked", "Done", "Assign", "Split", "Edit", "Cancel ticket", "Open on dashboard"]
-    assert len(chat.sent) == 1
+    assert list(chat.last(LEAD).buttons) == ["Start", "Edit"] and len(chat.sent) == 1
 
 
-def test_blocked_reason_can_be_spoken(sent):
-    sent.tap("Blocked", sent.ping, MEERA)
-    sent.heard = "Waiting for the cal table"
-    note = sent.voice(who=MEERA, reply_to=sent.last(MEERA))
-    assert sent.row()["blocked_reason"] == "Waiting for the cal table" and sent.row(2) is None
-    assert note.message_id in sent.bot.chats[MEERA] and len(sent.bot.visible(MEERA)) == 1
+def test_the_number_in_a_card_leads_to_the_ticket_when_the_dashboard_has_a_safe_address(sent, monkeypatch):
+    row = lambda name: store.match(store.people(sent.db), name)
+    card = lambda: bot.card_for(sent.context, 1, row("Meera"))[0]
+    assert "<a " not in card()
+    monkeypatch.setenv("DASHBOARD_URL", "https://board.test")
+    assert '<b><a href="https://board.test/?ticket=1">Ticket #1</a>: Check pin 14</b>' in card()
+    asyncio.run(bot.show(sent.context, row("Meera"), 1))
+    assert "Ticket #1: Check pin 14" in sent.ping.text
 
 
 def test_what_an_employee_says_is_never_deleted(sent):
@@ -886,7 +877,7 @@ def test_what_an_employee_says_is_never_deleted(sent):
 
 
 def test_only_the_owner_can_change_progress(sent):
-    sent.tap("Done", sent.ping, LEAD)
+    sent.tap("Start", sent.ping, LEAD)
     assert sent.row()["status"] == "assigned"
 
 
@@ -955,14 +946,10 @@ def test_discarded_change_leaves_the_ticket_alone(sent):
     assert "Check pin 14" in sent.receipt.text and sent.bot.visible(LEAD) == [sent.receipt]
 
 
-def test_cancelling_a_sent_ticket_asks_first_and_tells_the_owner(sent):
-    sent.tap("Cancel ticket", sent.receipt)
-    assert sent.row()["status"] == "assigned" and list(sent.receipt.buttons) == ["Yes, cancel it", "Keep it"]
-    sent.tap("Keep it", sent.receipt)
-    assert "Cancel ticket" in sent.receipt.buttons and len(sent.bot.visible(LEAD)) == 1
+def test_the_owner_is_told_when_a_ticket_is_cancelled_on_the_dashboard(sent):
     old = NS(message=sent.ping.message, buttons=dict(sent.ping.buttons))
-    sent.tap("Cancel ticket", sent.receipt)
-    sent.tap("Yes, cancel it", sent.receipt)
+    store.set_status(sent.db, 1, "cancelled", 1)
+    sent.deliver()
     assert sent.row()["status"] == "cancelled" and first_line(sent.last(MEERA)) == "✖️ Lead cancelled this"
     assert len(sent.see(LEAD)) == 1 == len(sent.see(MEERA))
     sent.tap("Start", old, MEERA)
@@ -1004,40 +991,30 @@ def test_old_buttons_turn_their_message_into_the_card(sent):
     ping = old_message(sent, MEERA, "🔔 New ticket from Lead\n\nTicket #1: Check pin 14", [("Start", "start:1")])
     sent.tap("Start", ping, MEERA)
     assert sent.row()["status"] == "in_progress" and sent.bot.visible(MEERA) == [ping] and "Done" in ping.buttons
-    receipt = old_message(sent, LEAD, "Ticket #1 sent to Meera.", [("Edit", "change:1"), ("Cancel ticket", "withdraw:1")])
-    store.drop_card(sent.db, 1, 1)
-    sent.tap("Cancel ticket", receipt)
-    assert list(receipt.buttons) == ["Yes, cancel it", "Keep it"]
-    sent.tap("Keep it", receipt)
-    assert "Meera started this" in receipt.text and sent.bot.visible(LEAD) == [receipt]
 
 
-@pytest.mark.parametrize(
-    "name, data",
-    [("Start", "start:1"), ("Blocked", "blocked:1"), ("Done", "done:1"), ("Open", "open:1")],
-)
-def test_an_old_owner_button_still_works_beside_the_card(sent, monkeypatch, name, data):
-    monkeypatch.setenv("DASHBOARD_URL", "http://board.test")
+@pytest.mark.parametrize("name, data", [("Start", "start:1"), ("Done", "done:1")])
+def test_an_old_owner_button_still_works_beside_the_card(sent, name, data):
     old = old_message(sent, MEERA, "Ticket #1: Check pin 14", [(name, data)])
     sent.tap(name, old, MEERA)
     assert old.message.message_id not in sent.bot.chats[MEERA] and sent.ping.message.message_id in sent.bot.chats[MEERA]
-    if name != "Open":
-        assert sent.row()["status"] == bot.WORK_STATUS[data.split(":")[0]]
-    else:
-        assert "/login?t=" in sent.last(MEERA).text
+    assert sent.row()["status"] == bot.WORK_STATUS[data.split(":")[0]]
 
 
-@pytest.mark.parametrize("name, data", [("Edit", "change:1"), ("Cancel ticket", "withdraw:1"), ("Yes", "drop:1")])
-def test_an_old_requester_button_still_works_beside_the_card(sent, name, data):
-    old = old_message(sent, LEAD, "Ticket #1 sent to Meera.", [(name, data)])
-    sent.tap(name, old)
-    assert old.message.message_id not in sent.bot.chats[LEAD]
-    if data == "change:1":
-        assert "What should change?" in sent.last(LEAD).text
-    elif data == "withdraw:1":
-        assert "Yes, cancel it" in sent.receipt.buttons
-    else:
-        assert sent.row()["status"] == "cancelled"
+def test_an_old_edit_button_still_works_beside_the_card(sent):
+    old = old_message(sent, LEAD, "Ticket #1 sent to Meera.", [("Edit", "change:1")])
+    sent.tap("Edit", old)
+    assert old.message.message_id not in sent.bot.chats[LEAD] and "What should change?" in sent.last(LEAD).text
+
+
+@pytest.mark.parametrize("data", ["blocked:1", "assign:1", "split:1", "withdraw:1", "drop:1", "keep:1", "open:0", "who:1", "pick:1:2", "day:blocked:1"])
+def test_a_button_that_was_taken_away_says_where_to_go(sent, data):
+    handlers = []
+    bot.listen_to(NS(add_handler=lambda handler, group=0: handlers.append(handler), add_error_handler=lambda handler: None))
+    taken = next(h for h in handlers if isinstance(h, bot.CallbackQueryHandler) and (h.pattern is None or h.pattern.match(data)))
+    query = NS(data=data, from_user=NS(id=MEERA), answer=AsyncMock())
+    asyncio.run(taken.callback(NS(callback_query=query), sent.context))
+    assert "/dashboard" in query.answer.await_args.args[0] and sent.row()["status"] == "assigned"
 
 
 def test_an_old_name_button_still_gives_the_ticket(chat):
@@ -1058,8 +1035,7 @@ def test_an_employee_cannot_touch_someone_elses_ticket(sent):
         sent.tap(button, sent.ping, ANAND)
     for button in sent.receipt.buttons:
         sent.tap(button, sent.receipt, ANAND)
-    for data in ("change:1", "withdraw:1", "drop:1"):  # the owner may not edit or cancel it either
-        sent.tap("x", old_message(sent, MEERA, "Ticket #1", [("x", data)]), MEERA)
+    sent.tap("x", old_message(sent, MEERA, "Ticket #1", [("x", "change:1")]), MEERA)  # the owner may not edit it either
     sent.text("Let me see", sent.ping, ANAND)
     assert sent.row()["status"] == "assigned" and sent.row()["revision"] is None
     assert "Check pin" not in " ".join(sent.to(ANAND)) and "Let me see" not in " ".join(sent.to(LEAD) + sent.to(MEERA))
@@ -1100,6 +1076,21 @@ def test_stranger_waits_for_an_admin_and_gets_in_only_when_approved(chat):
     store.approve(chat.db, STRANGER, store.add_person(chat.db, "Asha R"))
     chat.deliver()
     assert "You're in, Asha R" in chat.to(STRANGER)[-1] and store.by_telegram(chat.db, STRANGER)["role"] == ""
+
+
+@pytest.mark.parametrize("address, kind", [("https://board.test", "web_app"), ("http://10.0.0.5:8000", "default")])
+def test_the_dashboard_button_is_there_once_the_address_is_safe(chat, monkeypatch, address, kind):
+    monkeypatch.setenv("DASHBOARD_URL", address)
+    for name in ("background", "pulse", "recover"):
+        monkeypatch.setattr(bot, name, AsyncMock())
+    telegram = NS(username="test_bot", bot=NS(has_main_web_app=True), set_my_commands=AsyncMock(), set_chat_menu_button=AsyncMock())
+    monkeypatch.setitem(bot.web.app.state._state, "bot", None)
+    monkeypatch.setitem(bot.web.app.state._state, "in_telegram", False)
+    chat.db.execute("UPDATE people SET telegram_id = id")
+    asyncio.run(bot.after_connect(NS(bot=telegram, bot_data={"db": chat.db})))
+    button = telegram.set_chat_menu_button.await_args.kwargs["menu_button"]
+    assert button.type == kind and (kind == "default" or button.web_app.url == "https://board.test/telegram")
+    assert bot.web.ticket_page(7) == ("https://t.me/test_bot?startapp=7" if kind == "web_app" else None)
 
 
 def test_a_second_copy_of_the_bot_refuses_to_start(monkeypatch):
@@ -1206,7 +1197,7 @@ def test_a_draft_is_shown_once_telegram_is_back(chat, monkeypatch, back):
     chat.deliver()
     chat.deliver()
     [card] = chat.bot.visible(LEAD)
-    assert card.text.startswith("Ticket #1: Check pin 14") and list(card.buttons) == ["Send to Meera", "Edit", "Reassign", "Cancel"]
+    assert card.text.startswith("Ticket #1: Check pin 14") and list(card.buttons) == ["Send to Meera", "Edit", "Cancel"]
 
 
 def test_a_spoken_change_is_kept_when_telegram_drops_out(chat):
@@ -1271,9 +1262,18 @@ def with_lead(office):
     """Lata has Mohan's ticket #1."""
     office.voice(who=MOHAN)
     office.tap("Send to Hema", office.last(MOHAN), MOHAN)
-    office.tap("Assign", office.last(HEMA), HEMA)
-    office.tap("Lata (0 open)", office.last(HEMA), HEMA)
+    give(office, HEMA, "Lata")
     return office
+
+
+def give(chat, who, name):
+    """Hand a ticket on in the chat: Edit, say the name, save."""
+    before = chat.ticket.owner
+    chat.tap("Edit", chat.last(who), who)
+    chat.ticket.owner = name
+    chat.text(f"Give it to {name}", chat.last(who), who)
+    chat.tap("Save changes", chat.last(who), who)
+    chat.ticket.owner = before
 
 
 def owner(chat, ticket_id=1):
@@ -1288,7 +1288,7 @@ def test_a_managers_voice_note_goes_to_the_head_with_the_named_person_as_a_sugge
     office.tap("Send to Hema", card, MOHAN)
     assert owner(office) == "Hema" and office.to(MEERA) == office.to(LEAD) == []
     assert "Suggested person: Meera" in office.last(HEMA).text
-    assert list(office.last(HEMA).buttons) == ["Start", "Blocked", "Done", "Assign", "Split", "Open on dashboard"]
+    assert list(office.last(HEMA).buttons) == ["Start", "Edit"]
 
 
 def test_only_an_admin_sees_a_join_link(office):
@@ -1328,41 +1328,32 @@ def test_a_manager_chooses_an_admin_when_nobody_is_set_to_get_requests(office):
 
 
 def test_an_admin_passes_a_ticket_on_and_still_has_it_in_sight(with_lead):
+    give(with_lead, LATA, "Meera")
     card = with_lead.last(LATA)
-    with_lead.tap("Assign", card, LATA)
-    assert {"Meera (0 open)", "Back"} < set(card.buttons)
-    with_lead.tap("Back", card, LATA)
-    assert "Assign" in card.buttons
-    with_lead.tap("Assign", card, LATA)
-    with_lead.tap("Meera (0 open)", card, LATA)
     assert owner(with_lead) == "Meera" and first_line(with_lead.last(MEERA)) == "🔔 New from Lata: K7 · P1 High"
-    assert with_lead.bot.visible(LATA) == [card] and list(card.buttons) == ["Open on dashboard"] and "Meera" in card.text
-    assert list(with_lead.last(MEERA).buttons) == ["Start", "Blocked", "Done", "Open on dashboard"]
+    assert with_lead.bot.visible(LATA) == [card] and card.buttons == {} and "Meera" in card.text
+    assert list(with_lead.last(MEERA).buttons) == ["Start"]
 
 
-def split(chat, how="voice"):
-    """Lata splits her ticket. Returns her card about it."""
-    main = chat.last(LATA)
-    chat.tap("Split", main, LATA)
-    question = chat.last(LATA)
-    assert question.text.startswith("Ticket #1: What is the subticket?")
-    chat.ticket.title, chat.ticket.project_code = "Lint the RTL", None
-    getattr(chat, how)(*["Meera, lint the RTL"] * (how == "text"), who=LATA, reply_to=question)
-    assert question.message.message_id not in chat.bot.chats[LATA]
-    chat.tap("Send to Meera", chat.last(LATA), LATA)
+def split(chat):
+    """Lata splits her ticket on the dashboard. Returns her card about the main ticket."""
+    main, lata = chat.last(LATA), store.by_telegram(chat.db, LATA)["id"]
+    part = store.add_draft(chat.db, lata, "Lint the RTL", 0, 1)
+    store.update(chat.db, part, ticket=chat.ticket.model_copy(update={"title": "Lint the RTL", "project_code": None}).model_dump_json())
+    store.confirm(chat.db, part)
+    store.assign(chat.db, part, store.by_telegram(chat.db, MEERA), lata)
+    chat.deliver()
     return main
 
 
-@pytest.mark.parametrize("how", ["voice", "text"])
-def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead, how):
-    main = split(with_lead, how)
-    part = with_lead.row(2)
-    assert part["parent_id"] == 1 and owner(with_lead, 2) == "Meera" and "delete it yourself" not in with_lead.toast
-    assert "▱ 0 of 1 subtickets done" in main.text and "Done" not in main.buttons and "part of #1" in with_lead.last(LATA).text
+def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead):
+    main = split(with_lead)
+    assert list(main.buttons) == ["Start", "Edit"]
+    assert "▱ 0 of 1 subtickets done" in main.text and "Done" not in main.buttons
     engineer = with_lead.last(MEERA)
     assert "#1" not in engineer.text and "part of" not in engineer.text and "· K7 ·" in engineer.text
     with_lead.tap("Start", engineer, MEERA)
-    assert with_lead.row()["status"] == "in_progress" and "In progress" in main.text
+    assert with_lead.row()["status"] == "in_progress" and "In progress" in main.text and list(main.buttons) == ["Edit"]  # no Done yet
     with_lead.tap("x", NS(message=main.message, buttons={"x": "done:1"}), LATA)  # a button from before the split
     assert with_lead.row()["status"] == "in_progress" and "0 of 1 done" in with_lead.toast
     with_lead.tap("Done", engineer, MEERA)
@@ -1371,14 +1362,6 @@ def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead, how
     with_lead.tap("Done", ping, LATA)
     assert with_lead.row()["status"] == "done" and first_line(with_lead.last(MOHAN)) == "✅ Lata finished this"
 
-
-def test_a_subticket_cannot_be_sent_after_the_main_ticket_was_cancelled(with_lead):
-    with_lead.tap("Split", with_lead.last(LATA), LATA)
-    with_lead.voice(who=LATA, reply_to=with_lead.last(LATA))
-    draft = with_lead.last(LATA)
-    store.set_status(with_lead.db, 1, "cancelled", store.by_telegram(with_lead.db, HEMA)["id"])
-    with_lead.tap("Send to Meera", draft, LATA)
-    assert with_lead.row(2)["status"] == "draft" and "was cancelled" in with_lead.toast and with_lead.to(MEERA) == []
 
 # --- the day's messages -----------------------------------------------------
 
@@ -1416,7 +1399,7 @@ def test_a_start_from_the_morning_message_reaches_everyone_and_changes_the_butto
     message = day.last(MEERA)
     day.tap_day("▶️ Start #1", message)
     assert day.row()["status"] == "in_progress" and first_line(day.receipt) == "▶️ Meera started this"
-    assert list(message.buttons) == ["✅ Done #1", "Open dashboard"] and "in progress" in message.text
+    assert list(message.buttons) == ["✅ Done #1"] and "in progress" in message.text
 
 
 def test_an_old_start_button_does_not_reopen_a_finished_ticket(day):
@@ -1433,19 +1416,27 @@ def test_the_evening_message_replaces_the_morning_one_and_is_answered_with_a_tap
     day.tap_day("▶️ Start #1", day.last(MEERA))
     day.round("evening")
     message = day.last(MEERA)
-    assert len(day.see(MEERA)) == 2 and list(message.buttons) == ["✅ #1 Done", "⛔ Blocked", "🔧 Still on it", "Open dashboard"]
+    assert len(day.see(MEERA)) == 2 and list(message.buttons) == ["✅ Done #1", "🔧 Still on it"]
     day.tap_day("🔧 Still on it", message)
-    assert list(message.buttons) == ["Open dashboard"] and "All updated, thank you Meera" in message.text
+    assert message.buttons == {} and "All updated, thank you Meera" in message.text
     assert first_line(day.receipt) == "🔧 Meera is still on it" and len(day.to(LEAD)) == 1  # silent for the lead
 
 
-def test_blocked_in_the_evening_asks_what_for(day):
-    day.tap("Start", day.ping, MEERA)
+def test_one_tap_answers_for_the_rest_but_only_for_what_the_message_showed(day):
+    day.ticket.due_date = None
+    for _ in range(3):
+        day.voice()
+        day.tap("Send to Meera", day.last(LEAD))
+    for ticket_id in (1, 2, 3):
+        store.set_status(day.db, ticket_id, "in_progress", 2)
     day.round("evening")
-    day.tap_day("⛔ Blocked", day.last(MEERA))
-    assert day.row()["status"] == "blocked" and "What are you waiting on?" in day.last(MEERA).text
-    day.text("the clock board", reply_to=day.last(MEERA), who=MEERA)
-    assert day.row()["blocked_reason"] == "the clock board"
+    message = day.last(MEERA)
+    assert list(message.buttons) == ["✅ Done #1", "✅ Done #2", "✅ Done #3", "🔧 Still on the rest"]
+    day.tap_day("✅ Done #2", message)
+    store.set_status(day.db, 4, "in_progress", 2)  # started after the question
+    day.tap_day("🔧 Still on the rest", message)
+    said = day.db.execute("SELECT ticket_id FROM history WHERE kind = 'still' ORDER BY ticket_id").fetchall()
+    assert [row[0] for row in said] == [1, 3] and [day.row(i)["status"] for i in (1, 2, 3, 4)] == ["in_progress", "done", "in_progress", "in_progress"]
 
 
 def test_someone_elses_button_does_nothing(day):
@@ -1530,16 +1521,13 @@ def test_a_private_voice_note_makes_no_ticket_but_a_private_remark_on_one_is_fin
     assert "My child is ill" in sent.last(LEAD).text
 
 
-@pytest.mark.parametrize("how", ["comment", "edit", "reason"])
+@pytest.mark.parametrize("how", ["comment", "edit"])
 def test_offensive_words_never_reach_anyone_else(sent, how):
     if how == "comment":
         sent.text("you slut", reply_to=sent.ping, who=MEERA)
-    elif how == "edit":
+    else:
         sent.tap("Edit", sent.receipt)
         sent.text("add that he is an asshole", reply_to=sent.last(LEAD))
-    else:
-        sent.tap("Blocked", sent.ping, MEERA)
-        sent.text("this whore of a board", reply_to=sent.last(MEERA), who=MEERA)
     everything = " ".join(str(tuple(row)) for table in ("tickets", "history", "outbox") for row in sent.db.execute(f"SELECT * FROM {table}"))
     assert not guard.bad_words(everything) and guard.OFFENSIVE in sent.see(LEAD if how == "edit" else MEERA)
 

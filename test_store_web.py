@@ -1,9 +1,15 @@
 """People, roles, name matching and what the dashboard lets each person see and do."""
 
 import csv
+import hashlib
+import hmac
 import io
+import json
+import re
 import sqlite3
+import time
 from datetime import date
+from urllib.parse import urlencode
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,6 +35,7 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", quick)
     monkeypatch.setattr(store, "HERE", tmp_path)
     monkeypatch.setattr(web, "WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(web, "_signed_out", {})
     monkeypatch.delenv("DASHBOARD_URL", raising=False)
     monkeypatch.setattr(store.open_db, "__defaults__", (tmp_path / "tickets.db",))
     db = store.open_db()
@@ -48,8 +55,8 @@ def who(db, name):
     return db.execute("SELECT * FROM people WHERE name = ?", (name,)).fetchone()
 
 
-def link(db, name, ticket_id=None):
-    return web.login_link(who(db, name), ticket_id).removeprefix(web.base_url())
+def link(db, name):
+    return web.login_link(who(db, name)).removeprefix(web.base_url())
 
 
 def browser(db, name):
@@ -259,8 +266,142 @@ def test_board_needs_a_link_from_the_bot(db):
     assert stranger.post("/api/ticket/1/comment", json={"text": "hi"}).status_code == 401
 
 
-def test_link_from_a_ticket_opens_that_ticket(db):
-    assert TestClient(web.app, follow_redirects=False).get(link(db, "Ben", 7)).headers["location"] == "/?ticket=7"
+# what anyone who works here may ask for; each checks which tickets are theirs. A new page is closed to all but admins until it is listed here
+OPEN_TO_ALL = {("GET", "/"), ("GET", "/login"), ("GET", "/telegram"), ("POST", "/telegram")}
+EVERYONE = {
+    ("POST", "/logout"), ("GET", "/api/board"), ("GET", "/api/ticket/{ticket_id}"), ("GET", "/api/file/{file_id}"), ("POST", "/api/ticket"),
+    ("PUT", "/api/ticket/{ticket_id}"), ("POST", "/api/ticket/{ticket_id}/status"), ("POST", "/api/ticket/{ticket_id}/comment"),
+    ("POST", "/api/ticket/{ticket_id}/file"), ("POST", "/api/read"), ("GET", "/export.csv"),
+    ("GET", "/api/older"), ("POST", "/api/elsewhere"),
+}  # fmt: skip
+
+
+def test_every_door_is_shut_to_strangers_and_the_team_to_all_but_admins(office):
+    ticket_id = raise_it(office, "Hema", "Ben", title="Secret work")
+    store.ask_to_join(office, 999, "Passer-by", None)
+    doors = {(method, route.path) for route in web.app.routes if hasattr(route, "methods") for method in route.methods - {"HEAD"}} - OPEN_TO_ALL
+    assert EVERYONE < doors and len(doors - EVERYONE) >= 8
+    numbers = {"{ticket_id}": ticket_id, "{file_id}": 1, "{person_id}": who(office, "Ben")["id"], "{telegram_id}": 999, "{action}": "remove"}
+    before = [tuple(row) for table in ("people", "pending", "tickets", "settings") for row in office.execute(f"SELECT * FROM {table}")]
+    stranger, forged = TestClient(web.app, headers=BOARD), TestClient(web.app, headers=BOARD, cookies={"who": "WzEsImFiYyJd.made.up"})
+    ben, mohan = browser(office, "Ben"), browser(office, "Mohan")
+    for method, path in sorted(doors):
+        for name, number in numbers.items():
+            path = path.replace(name, str(number))
+        for outsider in (stranger, forged):
+            answer = outsider.request(method, path, json={"name": "Me", "role": "admin", "person": 1})
+            assert answer.status_code == 401 and answer.json() == {"detail": "Please sign in."}, (method, path)
+    for method, path in sorted(doors - EVERYONE):
+        for name, number in numbers.items():
+            path = path.replace(name, str(number))
+        for someone in (ben, mohan):
+            assert someone.request(method, path, json={"name": "Me", "role": "admin", "person": 1}).status_code == 403, (method, path)
+    assert [tuple(row) for table in ("people", "pending", "tickets", "settings") for row in office.execute(f"SELECT * FROM {table}")] == before
+    assert stranger.get("/api/no-such-page").status_code == 401 and "Secret" not in stranger.get("/").text
+
+
+def proof(user, token="123:secret", age=0, **more):
+    """What Telegram puts in the address when someone taps Dashboard, by its published recipe."""
+    fields = {"auth_date": str(int(time.time()) - age), "query_id": "", "signature": "x", "user": json.dumps(user), **more}
+    said = "\n".join(f"{name}={fields[name]}" for name in sorted(fields))
+    secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+    return urlencode(fields | {"hash": hmac.new(secret, said.encode(), hashlib.sha256).hexdigest()})
+
+
+def test_the_dashboard_button_signs_in_whoever_telegram_says_it_is(db, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:secret")
+    ticket_id, ben = add(db), {"id": who(db, "Ben")["telegram_id"], "first_name": "Bén & co"}
+    def enter(said):
+        client = TestClient(web.app, headers=BOARD)
+        return client, client.post("/telegram", json={"proof": said})
+
+    phone, answer = enter(proof(ben))
+    assert answer.status_code == 200 and [t["id"] for t in phone.get("/api/board").json()["tickets"]] == [ticket_id]
+    forged = proof(ben).replace(f"%22id%22%3A+{ben['id']}", f"%22id%22%3A+{who(db, 'Asha')['telegram_id']}")
+    assert forged != proof(ben)
+    for said in (forged, proof(ben, token="someone:elses"), proof(ben, token=""), proof(ben, age=web.LINK_SECONDS + 5), proof({"id": 31337}), proof({}), "", "hash=é", "user=1"):
+        stranger, answer = enter(said)
+        assert answer.status_code == 401 and not stranger.cookies and stranger.get("/api/board").status_code == 401, said
+    assert TestClient(web.app, headers=BOARD).post("/telegram", content=rb'{"proof": "\ud800&hash=\ud800"}', headers={"content-type": "application/json"}).status_code == 422, "half a letter is not a crash"
+    said = proof(ben, age=1)
+    phone, answer = enter(said)
+    assert answer.status_code == 200 and phone.post("/logout").status_code == 200
+    assert enter(said)[1].status_code == 401 and enter(proof(ben, age=-5))[1].status_code == 200, "signing out ends that opening, not the next one"
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN")  # without a token anyone could sign
+    assert enter(proof(ben, token=""))[1].status_code == 401
+    page = TestClient(web.app).get("/telegram")
+    assert page.status_code == 200 and "enter.js" in page.text and "enter.js" not in TestClient(web.app).get("/").text
+
+
+def test_a_file_opens_in_the_phones_browser_and_nothing_else_does(db):
+    ticket_id, ben = add(db), browser(db, "Ben")
+    store.add_file(db, ticket_id, "plan.pdf", b"%PDF", who(db, "Asha")["id"])
+    link = ben.post("/api/elsewhere", json={"to": "/api/file/1"}).json()["link"].removeprefix(web.base_url())
+    assert TestClient(web.app).get(link).content == b"%PDF"
+    for to in ("https://evil.example", "//evil.example", "/api/file/1@evil", "/api/file/1\n", "/logout", ""):
+        assert ben.post("/api/elsewhere", json={"to": to}).status_code == 422
+        answer = TestClient(web.app, follow_redirects=False).get(link.split("&to=")[0], params={"t": re.search("t=([^&]+)", link)[1], "to": to})
+        assert answer.headers["location"] == "/", to
+
+
+def test_old_work_is_left_out_of_every_change_but_never_lost(office):
+    long_ago, theirs = raise_it(office, "Hema", "Ben", title="Old job"), raise_it(office, "Hema", "Chitra", title="Another old job")
+    waiting, main = raise_it(office, "Hema", "Ben", title="Forgotten job"), raise_it(office, "Hema", "Hema", title="Long programme")
+    part = raise_it(office, "Hema", "Ben", parent=main, title="Its first part")
+    for ticket_id in (long_ago, theirs, part):
+        store.set_status(office, ticket_id, "done", who(office, "Asha")["id"])
+    office.execute("UPDATE tickets SET created_at = '2020-01-01T10:00:00+05:30', updated_at = '2020-02-01T10:00:00+05:30'")
+    office.execute("UPDATE tickets SET done_at = '2020-02-01T10:00:00+05:30' WHERE status = 'done'")
+    office.commit()
+    hema, ben = browser(office, "Hema"), browser(office, "Ben")
+    now, old = hema.get("/api/board").json(), hema.get("/api/older").json()
+    assert {t["id"] for t in now["tickets"]} == {waiting, main} and {t["id"]: t["parent"] for t in old} == {long_ago: None, theirs: None, part: main}
+    assert now["older"] == {"K7": 2} and next(t for t in now["tickets"] if t["id"] == main)["parts"]["done"] == 1
+    assert [t["id"] for t in ben.get("/api/older").json()] == [long_ago, part] and ben.get("/api/board").json()["older"] == {"K7": 1}
+    assert "Old job" in hema.get("/export.csv").text and hema.get(f"/api/ticket/{main}").json()["subtickets"][0]["id"] == part
+    store.comment(office, long_ago, "Still running well", who(office, "Hema")["id"])
+    news = {item["ticket"]: item["title"] for item in ben.get("/api/board").json()["news"]}
+    assert news[long_ago] == "Old job"
+    move(office, "Hema", long_ago, "assigned")
+    assert long_ago in board(office, "Ben") and long_ago not in {t["id"] for t in ben.get("/api/older").json()}
+
+
+def test_approve_all_lets_in_engineers_and_nobody_with_more_rights(db):
+    store.add_person(db, "Esha Rao", "manager")
+    store.add_person(db, "Farah")
+    store.add_person(db, "Hari Nair")
+    add(db, owner="Hari Nair")
+    for telegram_id, name in ((901, "Esha"), (902, "Farah"), (903, "Gopal"), (904, "Chitra"), (905, "X"), (907, "Hari")):
+        store.ask_to_join(db, telegram_id, name, None)
+    asha = browser(db, "Asha")
+    everyone = [{"id": row["id"], "person": row["like"], "name": row["name"]} for row in asha.get("/api/team").json()["asking"]]
+    everyone.append({"id": 906, "person": None, "name": "Never asked"})
+    assert asha.post("/api/asking", json=[one | {"role": "admin"} for one in everyone]).json() == {"joined": 2}
+    assert (who(db, "Farah")["telegram_id"], who(db, "Gopal")["telegram_id"], who(db, "Gopal")["role"]) == (902, 903, "")
+    # a possible manager, a name that is taken, one that is too short, someone whose tickets a stranger would see, and someone who isn't there
+    assert {row["name"] for row in asha.get("/api/team").json()["asking"]} == {"Esha", "Chitra", "X", "Hari"}
+    assert who(db, "Esha Rao")["telegram_id"] is who(db, "Hari Nair")["telegram_id"] is None and who(db, "Never asked") is None
+    assert [p["name"] for p in asha.get("/api/team").json()["people"] if p["work"]] == ["Asha", "Hari Nair"]
+
+
+def test_only_admins_notice_that_someone_asks_to_join(db):
+    asha, ben = browser(db, "Asha"), browser(db, "Ben")
+    version = lambda page: page.get("/api/board").json()["version"]
+    before = version(asha), version(ben)
+    store.ask_to_join(db, 901, "Friend", None)
+    assert version(asha) != before[0] and version(ben) == before[1]
+
+
+def test_one_person_cannot_take_every_place(db, monkeypatch):
+    ben, asha, ticket_id = browser(db, "Ben"), browser(db, "Asha"), add(db)
+    upload = lambda page: page.post(f"/api/ticket/{ticket_id}/file?name=a.txt", content=b"hello").status_code
+    monkeypatch.setattr(web, "AT_ONCE", {"news": 1, "file": 1})
+    with web._place(who(db, "Ben")["id"], "news"), web._place(who(db, "Ben")["id"], "file"):
+        assert ben.get("/api/board").status_code == upload(ben) == 429
+        assert asha.get("/api/board").status_code == upload(asha) == 200
+    assert ben.get("/api/board").status_code == upload(ben) == 200 and not any(web._busy.values()), "and every place is given back"
+    monkeypatch.setattr(web, "UPLOAD_SECONDS", -1)
+    assert upload(ben) == 408 and not any(web._busy.values())
 
 
 def test_old_link_and_lost_phone_stop_working(db, monkeypatch):
@@ -282,9 +423,9 @@ def test_signing_out_ends_every_copy_of_the_sign_in(db):
 
 def test_huge_request_from_a_stranger_is_cut_off(db):
     big = (b"x" * 10_000 for _ in range(20))
-    assert TestClient(web.app, headers=BOARD).post("/api/ticket", content=big).status_code == 413
+    assert TestClient(web.app, headers=BOARD).post("/login", content=big).status_code == 413
     for path in ("/api/asking/file", "/api/person/x/file"):  # only real uploads may be larger
-        assert TestClient(web.app, headers=BOARD).post(path, content=b"[" * 100_000).status_code == 413
+        assert browser(db, "Ben").post(path, content=b"[" * 100_000).status_code == 413
 
 
 def test_private_pages_are_not_kept_and_a_tunnel_needs_https(db, monkeypatch):
@@ -823,8 +964,7 @@ def test_an_engineer_does_not_learn_what_the_other_subtickets_are(office):
 
 def test_the_last_gate_does_not_trust_its_callers(office):
     ticket_id, ben = raise_it(office, "Hema", "Ben"), who(office, "Ben")["id"]
-    for act in (lambda: store.comment(office, ticket_id, "you slut", ben), lambda: store.set_reason(office, ticket_id, "you slut", ben),
-                lambda: store.set_status(office, ticket_id, "blocked", ben, "you slut"), lambda: store.add_file(office, ticket_id, "x.exe", b"", ben)):  # fmt: skip
+    for act in (lambda: store.comment(office, ticket_id, "you slut", ben), lambda: store.set_status(office, ticket_id, "blocked", ben, "you slut"), lambda: store.add_file(office, ticket_id, "x.exe", b"", ben)):  # fmt: skip
         with pytest.raises(store.NotAllowed):
             act()
     draft = store.add_draft(office, ben, "what the fuck", 0)

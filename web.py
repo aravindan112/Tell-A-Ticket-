@@ -3,6 +3,7 @@
 import asyncio
 import csv
 import gzip
+import hmac
 import io
 import json
 import logging
@@ -13,11 +14,15 @@ import secrets
 import socket
 import sqlite3
 import time
+from collections import Counter
+from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Literal
+from urllib.parse import parse_qsl, quote
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -34,7 +39,10 @@ LINK_SECONDS = 10 * 60
 COOKIE_SECONDS = 30 * 24 * 3600
 WAIT_SECONDS = 25  # how long a page's question may stay open; tunnels and phones cut much longer ones off
 MAX_FILE = 25_000_000
+UPLOAD_SECONDS = 5 * 60  # the largest file over a slow phone connection
+OLD_DAYS = 60  # more than the eight weeks the chart shows
 CHANGES_A_MINUTE = 35  # by one person. Fewer than the 40 the server handles at once, so nobody can keep it busy alone
+AT_ONCE = {"news": 12, "file": 5}  # by one person: pages waiting for news, and files on their way. Nobody can take every place
 MAX_BODY = 65_536  # everything except files is a short form
 SHOWN_INLINE = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # anything else is only ever downloaded
 CODE = store.HERE  # templates and static files stay here even when tests move the data
@@ -42,26 +50,43 @@ CODE = store.HERE  # templates and static files stay here even when tests move t
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=CODE / "static"), name="static")
 app.state.bot = None  # the bot's Telegram username, set once it has connected
+app.state.in_telegram = False  # true once @BotFather knows the dashboard's address, so a link can open a ticket inside Telegram
 pages = Jinja2Templates(CODE / "templates")
 
 
-@app.middleware("http")
-async def protect(request: Request, call_next):
+async def refused(request: Request) -> Response | None:
+    """What is turned away before the server does any work for it."""
+    path = request.scope["path"]
+    if path not in ("/", "/login", "/telegram") and not path.startswith("/static/"):  # all a stranger can open: how to sign in
+        try:
+            _signer("cookie").loads(request.cookies.get("who", ""), max_age=COOKIE_SECONDS)  # signed_in() then checks who it is
+        except BadSignature:
+            return JSONResponse({"detail": "Please sign in."}, status_code=401)
     # another website can make a browser send a form here, but not with this header
     if request.method not in ("GET", "HEAD"):
         if request.headers.get("x-board") != "1":
             return Response("Refused", status_code=403)
-        if not re.fullmatch(r"/api/ticket/\d+/file", request.scope["path"]):  # add_file() checks who is asking before it reads anything
+        if not re.fullmatch(r"/api/ticket/\d+/file", path):  # add_file() checks who is asking before it reads anything
             body = bytearray()
-            async for part in request.stream():
-                body += part
-                if len(body) > MAX_BODY:
-                    return Response("Too large", status_code=413)
+            try:
+                async with asyncio.timeout(20):  # nobody can keep a place occupied by sending one letter at a time
+                    async for part in request.stream():
+                        body += part
+                        if len(body) > MAX_BODY:
+                            return Response("Too large", status_code=413)
+            except TimeoutError:
+                return Response("Too slow", status_code=408)
             request._body = bytes(body)
-    response = await call_next(request)
-    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+    return None
+
+
+@app.middleware("http")
+async def protect(request: Request, call_next):
+    response = await refused(request) or await call_next(request)
+    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"  # search engines
     # shared computers must not keep tickets after someone signs out
     response.headers["Cache-Control"] = "no-cache" if request.url.path.startswith("/static/") else "private, no-store"
     if https():
@@ -92,8 +117,15 @@ def base_url() -> str:
         return f"http://{probe.getsockname()[0]}:{PORT}"
 
 
-def login_link(person: sqlite3.Row, ticket_id: int | None = None) -> str:
-    return f"{base_url()}/login?t={_signer('link').dumps([person['id'], person['session'], ticket_id])}"
+def login_link(person: sqlite3.Row) -> str:
+    return f"{base_url()}/login?t={_signer('link').dumps([person['id'], person['session']])}"
+
+
+def ticket_page(ticket_id: int) -> str | None:
+    """For the ticket number in a chat. None on the office network, where the address may change and Telegram may not link it."""
+    if app.state.in_telegram and https():
+        return f"https://t.me/{app.state.bot}?startapp={ticket_id}"
+    return f"{base_url()}/?ticket={ticket_id}" if https() else None
 
 
 def database():
@@ -104,23 +136,38 @@ def database():
         db.close()
 
 
-def _person(db, purpose: str, text: str, seconds: int) -> tuple:
+def _person(db, purpose: str, text: str, seconds: int) -> sqlite3.Row:
     """Who a link or cookie was made for, checked against the people list every time. Raises 401 if it no longer counts."""
     try:
-        person_id, session, *rest = _signer(purpose).loads(text, max_age=seconds)
+        person_id, session = _signer(purpose).loads(text, max_age=seconds)
     except (BadSignature, TypeError, ValueError):  # the last two: made by an older version
         raise HTTPException(401)
     person = store.person(db, person_id)
     if not person or person["session"] != session or person["telegram_id"] is None:  # signed out, or a lost phone cut off
         raise HTTPException(401)
-    return person, *rest
+    return person
 
 
 def signed_in(request: Request, db=Depends(database)):
-    viewer = _person(db, "cookie", request.cookies.get("who", ""), COOKIE_SECONDS)[0]
+    viewer = _person(db, "cookie", request.cookies.get("who", ""), COOKIE_SECONDS)
     if request.method != "GET" and guard.too_many(("web", viewer["id"]), CHANGES_A_MINUTE):
         raise HTTPException(429, "That's a lot at once. Please wait a minute.")
     return viewer
+
+
+_busy = Counter()
+
+
+@contextmanager
+def _place(person_id: int, what: str):
+    """Only for async code, which runs one step at a time."""
+    if _busy[person_id, what] >= AT_ONCE[what]:
+        raise HTTPException(429, "That's a lot at once. Please wait a moment.")
+    _busy[person_id, what] += 1
+    try:
+        yield
+    finally:
+        _busy[person_id, what] -= 1
 
 
 def admin(viewer=Depends(signed_in)):
@@ -132,25 +179,77 @@ def admin(viewer=Depends(signed_in)):
 SIGN_IN = "Send /dashboard to the bot in Telegram and open the link it gives you."
 
 
-def _message(request: Request, text: str) -> HTMLResponse:
-    return pages.TemplateResponse(request, "message.html", {"text": text}, status_code=401)
+def _message(request: Request, text: str, status: int = 401) -> HTMLResponse:
+    return pages.TemplateResponse(request, "message.html", {"text": text, "entering": status == 200}, status_code=status)
 
 
-@app.get("/login")
-def login(request: Request, t: str = "", db=Depends(database)):
-    try:
-        person, ticket_id = _person(db, "link", t, LINK_SECONDS)
-    except HTTPException:
-        return _message(request, f"This link has expired. {SIGN_IN}")
-    reply = RedirectResponse(f"/?ticket={ticket_id}" if ticket_id else "/", status_code=303)
+def _keep_signed_in(reply: Response, person: sqlite3.Row) -> Response:
     cookie = _signer("cookie").dumps([person["id"], person["session"]])
     reply.set_cookie("who", cookie, max_age=COOKIE_SECONDS, httponly=True, samesite="lax", secure=https())
     return reply
 
 
+FILE_PAGES = r"/api/file/\d+|/export\.csv(\?finished=1)?"
+
+
+@app.get("/login")
+def login(request: Request, t: str = "", to: str = "", db=Depends(database)):
+    try:
+        person = _person(db, "link", t, LINK_SECONDS)
+    except HTTPException:
+        return _message(request, f"This link has expired. {SIGN_IN}")
+    return _keep_signed_in(RedirectResponse(to if re.fullmatch(FILE_PAGES, to) else "/", status_code=303), person)
+
+
+class Elsewhere(BaseModel):
+    to: str = Field(pattern=f"^({FILE_PAGES})$")
+
+
+@app.post("/api/elsewhere")
+def elsewhere(page: Elsewhere, viewer=Depends(signed_in)):
+    """The window inside Telegram can't save files, so they open in the phone's browser, signed in as the same person."""
+    return {"link": f"{login_link(viewer)}&to={quote(page.to)}"}
+
+
+_signed_out = {}  # person: when. In memory, because what Telegram signed is only good for ten minutes
+
+
+def _telegram_account(proof: str) -> tuple[int | None, int]:
+    """Who opened the dashboard inside Telegram, and when. Telegram signs it with the bot's token, so nobody else can make one."""
+    token, fields = os.getenv("TELEGRAM_BOT_TOKEN"), dict(parse_qsl(proof, keep_blank_values=True))
+    if not token:
+        return None, 0
+    signature, said = fields.pop("hash", ""), "\n".join(f"{name}={value}" for name, value in sorted(fields.items()))
+    right = hmac.digest(hmac.digest(b"WebAppData", token.encode(), "sha256"), said.encode(), "sha256").hex()
+    if not hmac.compare_digest(right.encode(), signature.encode()) or time.time() - (opened := int(fields.get("auth_date") or 0)) > LINK_SECONDS:
+        return None, 0
+    return json.loads(fields.get("user", "{}")).get("id"), opened
+
+
+class Proof(BaseModel):
+    proof: str = Field(max_length=8000)
+
+
+@app.get("/telegram")
+def opening(request: Request):
+    return _message(request, "Opening your dashboard…", 200)  # enter.js on it sends what Telegram put in the address
+
+
+@app.post("/telegram")
+def open_in_telegram(sent: Proof, db=Depends(database)):
+    account, opened = _telegram_account(sent.proof)
+    person = account and store.by_telegram(db, account)
+    if person and opened <= _signed_out.get(person["id"], 0):
+        person = account = None
+    if not person:
+        raise HTTPException(401, "The bot doesn't know you yet. Send it /start first." if account else "This has expired. Close it and tap Dashboard again.")
+    return _keep_signed_in(JSONResponse({"ok": True}), person)
+
+
 @app.post("/logout")
 def logout(response: Response, db=Depends(database), viewer=Depends(signed_in)):
     store.sign_out(db, viewer["id"])
+    _signed_out[viewer["id"]] = time.time()
     response.delete_cookie("who")
     return {"ok": True}
 
@@ -167,17 +266,21 @@ def page(request: Request, db=Depends(database)):
 # --- what the page shows ----------------------------------------------------
 
 
-def _visible(db, viewer) -> list:
-    # shortcut: every ticket goes to the browser, add paging when there are more than about 5,000
+# finished or cancelled this long ago: no longer sent with every change, but only when a page asks for it
+OLD = f"(status IN ('done', 'cancelled') AND coalesce(done_at, updated_at, created_at) < date('now', '-{OLD_DAYS} days'))"
+
+
+def _visible(db, viewer, which: str = "1", *values) -> list:
     # a cancelled ticket stays, so it can be reopened; a draft that was dropped before sending never was one
     was_sent = "(assigned_at IS NOT NULL OR EXISTS (SELECT 1 FROM history WHERE ticket_id = tickets.id AND kind = 'raised'))"
     shown = f"status != 'draft' AND ticket != '' AND (status != 'cancelled' OR {was_sent})"
-    return db.execute(f"SELECT * FROM tickets WHERE {shown} AND {store.SEES}", store.sees(viewer, reading=True)).fetchall()
+    return db.execute(f"SELECT * FROM tickets WHERE {shown} AND {store.sees(viewer, reading=True)} AND {which}", values).fetchall()
 
 
-def _cards(db, rows: list, seen: set[int]) -> list[dict]:
-    """`seen`: the tickets this person sees. Someone who sees only a subticket isn't told that it is part of something."""
+def _cards(db, viewer, rows: list) -> list[dict]:
+    """Someone who sees only a subticket isn't told that it is part of something."""
     parts = store.progress(db)
+    seen = {row["id"] for row in db.execute(f"SELECT id FROM tickets WHERE id IN (SELECT parent_id FROM tickets WHERE parent_id IS NOT NULL) AND {store.sees(viewer, reading=True)}")}
     return [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "parts": parts.get(row["id"])} for row in rows]
 
 
@@ -192,14 +295,19 @@ def _card(row) -> dict:
     }  # fmt: skip
 
 
+def _asking(db, viewer) -> int:
+    return db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0] if store.full(viewer) else 0
+
+
 def _version(db, viewer) -> str:
     """Changes whenever anything on this person's page would, and not for the rest, or every ticket would redraw everybody's page."""
-    mine = f"SELECT id FROM tickets WHERE {store.SEES}"
-    theirs = f"ticket_id IN ({mine} UNION SELECT id FROM tickets WHERE parent_id IN ({mine}))"  # a main ticket shows how far its subtickets are
-    last = db.execute(f"SELECT max(id) FROM history WHERE {theirs}", store.sees(viewer, reading=True)).fetchone()[0]
+    mine = f"SELECT id FROM tickets WHERE {store.sees(viewer, reading=True)}"
+    # a main ticket shows how far its subtickets are
+    theirs = "ticket_id IS NOT NULL" if store.may_raise(viewer) else f"ticket_id IN ({mine} UNION SELECT id FROM tickets WHERE parent_id IN ({mine}))"
+    last = db.execute(f"SELECT max(id) FROM history WHERE {theirs}").fetchone()[0]
     team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, telegram_id FROM people")]
-    asking = db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0]
-    unsent = db.execute(f"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND {theirs}", store.sees(viewer, reading=True)).fetchone()[0]
+    asking = _asking(db, viewer)
+    unsent = db.execute(f"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND {theirs}").fetchone()[0]
     news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (viewer["id"],)).fetchone())
     return f"{last}-{hash(tuple(team))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
 
@@ -208,24 +316,27 @@ def _version(db, viewer) -> str:
 async def board(request: Request, version: str = "", db=Depends(database), viewer=Depends(signed_in)):
     """Answers as soon as there is something the page doesn't show yet, so the page never has to keep asking."""
     seen = None
-    for _ in range(int(WAIT_SECONDS / 0.25)):
-        if (changed := db.execute("PRAGMA data_version").fetchone()[0]) != seen:  # costs next to nothing
-            seen = changed
-            if (latest := _version(db, viewer)) != version:
-                # packed: with a thousand tickets this is over half a megabyte, too much for a phone at each change
-                packed = await asyncio.to_thread(lambda: gzip.compress(json.dumps(_everything(db, signed_in(request, db), latest), default=str).encode(), 1))
-                return Response(packed, media_type="application/json", headers={"Content-Encoding": "gzip"})
-        await asyncio.sleep(0.25)
+    with _place(viewer["id"], "news"):
+        for _ in range(int(WAIT_SECONDS / 0.25)):
+            if (changed := db.execute("PRAGMA data_version").fetchone()[0]) != seen:  # costs next to nothing
+                seen = changed
+                if (latest := _version(db, viewer)) != version:
+                    # packed: with a thousand tickets this is over half a megabyte, too much for a phone at each change
+                    packed = await asyncio.to_thread(lambda: gzip.compress(json.dumps(_everything(db, signed_in(request, db), latest), default=str).encode(), 1))
+                    return Response(packed, media_type="application/json", headers={"Content-Encoding": "gzip"})
+            await asyncio.sleep(0.25)
     return Response(status_code=204)
 
 
 def _everything(db, viewer, version: str) -> dict:
-    rows = _visible(db, viewer)
-    tickets = _cards(db, rows, {row["id"] for row in rows})
+    tickets = _cards(db, viewer, _visible(db, viewer, f"NOT {OLD}"))
     is_admin, reads_all, gives = store.full(viewer), store.may_raise(viewer), {p["id"] for p in store.takers(db, viewer)}
-    on_them = {viewer["id"]} | {ticket[who] for ticket in tickets for who in ("owner", "requester")}
-    seen = {ticket["id"] for ticket in tickets}  # whoever wrote on one of these needs a name too
-    on_them |= {row["person_id"] for row in db.execute("SELECT DISTINCT ticket_id, person_id FROM history") if row["ticket_id"] in seen}
+    theirs = f"FROM tickets WHERE {store.sees(viewer, reading=True)}"  # whoever wrote on one of these needs a name too
+    on_them = set() if reads_all else {viewer["id"]} | {row[0] for row in db.execute(
+        f"SELECT owner_id {theirs} UNION SELECT requester_id {theirs} UNION SELECT person_id FROM history WHERE ticket_id IN (SELECT id {theirs})")}  # fmt: skip
+    # how many main tickets of each program are left out here
+    older = {code.upper(): count for code, count in db.execute(
+        f"SELECT coalesce(json_extract(ticket, '$.project_code'), ''), count(*) {theirs} AND {OLD} AND status = 'done' AND parent_id IS NULL GROUP BY 1")}  # fmt: skip
     team = [
         {"id": p["id"], "name": p["name"], "team": p["team"], "role": store.level(p), "active": bool(p["active"]), "joined": p["telegram_id"] is not None}
         for p in db.execute("SELECT * FROM people ORDER BY name")
@@ -235,9 +346,10 @@ def _everything(db, viewer, version: str) -> dict:
         "version": version,
         "me": {"id": viewer["id"], "name": viewer["name"], "role": store.level(viewer), "admin": is_admin, "raises": reads_all, "gives": sorted(gives)},
         "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, viewer, tickets), "news": _news(db, viewer, tickets),
-        "projects": sorted({ticket["project"] for ticket in tickets if ticket["project"]} | (set(store.words(db).projects) if reads_all else set())),
+        "older": older, "old_days": OLD_DAYS,
+        "projects": sorted(({ticket["project"] for ticket in tickets} | set(older)) - {""} | (set(store.words(db).projects) if reads_all else set())),
         "busy": store.BUSY, "overloaded": store.OVERLOADED,
-        "asking": db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0] if is_admin else 0,
+        "asking": _asking(db, viewer),
     }  # fmt: skip
 
 
@@ -261,6 +373,8 @@ def _news(db, viewer, tickets: list[dict]) -> list[dict]:
         ticket_id = row["ticket_id"]
         if ticket_id is None or ticket_id in news:  # news about the team shows on the Team page
             continue
+        if ticket_id not in titles and (old := store.get(db, ticket_id)) and store.may_read(db, viewer, old):  # an old one, not sent with the page
+            titles[ticket_id] = store.title(old)
         if ticket_id in titles:
             who, line = row["who"], _happened(row, names.get(row["who"], "Someone"), viewer["name"])
         elif row["message"]:  # no longer theirs to see: only what they were told at the time
@@ -316,13 +430,20 @@ def ticket(ticket_id: int, db=Depends(database), viewer=Depends(signed_in)):
     waiting = last and not last["sent_at"] and not store.card(db, ticket_id, row["owner_id"])
     undelivered = last and row["status"] in store.OPEN and ("waiting" if waiting else "blocked" if last["problem"] else None)
     tells = [p["name"] for p in store.thread(db, ticket_id) if p["id"] != viewer["id"] and p["telegram_id"] is not None]
-    near = [other for other in _visible(db, viewer) if ticket_id == other["parent_id"] or row["parent_id"] == other["id"]]
-    card, *others = _cards(db, [row, *near], {other["id"] for other in near} | {ticket_id})
+    card, *others = _cards(db, viewer, [row, *_visible(db, viewer, "parent_id = ?", ticket_id)])
     return {
         **card, "tells": tells, "said": row["source"], "history": [dict(line) for line in history], "undelivered": undelivered or None,
-        "subtickets": [other for other in others if other["parent"] == ticket_id],
+        "subtickets": others,
         "may_edit": store.may_edit(viewer, row), "may_write": store.may_see(db, viewer, row), "may_split": store.may_split(viewer, row),
     }  # fmt: skip
+
+
+@app.get("/api/older")
+def older(db=Depends(database), viewer=Depends(signed_in)):
+    """What was finished or cancelled long ago, for the pages that look back."""
+    # shortcut: all of it at once, add a search on the server when it takes a phone too long, at about 20,000
+    packed = gzip.compress(json.dumps(_cards(db, viewer, _visible(db, viewer, OLD)), default=str).encode(), 1)
+    return Response(packed, media_type="application/json", headers={"Content-Encoding": "gzip"})
 
 
 @app.get("/api/file/{file_id}")
@@ -448,11 +569,16 @@ def comment(ticket_id: int, words: Comment, db=Depends(database), viewer=Depends
 async def add_file(ticket_id: int, request: Request, name: str = "file", db=Depends(database), viewer=Depends(signed_in)):
     _part_in(db, viewer, ticket_id)
     contents = bytearray()
-    async for part in request.stream():
-        contents += part
-        if len(contents) > MAX_FILE:
-            raise HTTPException(413, "Files can be up to 25 MB.")
-    await asyncio.to_thread(store.add_file, db, ticket_id, name, bytes(contents), viewer["id"])  # looking at a picture takes a moment
+    with _place(viewer["id"], "file"):
+        try:
+            async with asyncio.timeout(UPLOAD_SECONDS):
+                async for part in request.stream():
+                    contents += part
+                    if len(contents) > MAX_FILE:
+                        raise HTTPException(413, "Files can be up to 25 MB.")
+        except TimeoutError:
+            raise HTTPException(408, "That took too long. Try again on a faster connection.")
+        await asyncio.to_thread(store.add_file, db, ticket_id, name, bytes(contents), viewer["id"])  # looking at a picture takes a moment
     return {"ok": True}
 
 
@@ -484,6 +610,19 @@ class Approval(BaseModel):
     role: Literal[store.ROLES] = ""
 
 
+class Engineer(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    id: int  # who is asking
+    person: int | None
+    name: str = Field(max_length=80)
+
+
+@app.exception_handler(RequestValidationError)
+def not_understood(request: Request, error: RequestValidationError):
+    """The usual answer repeats what was sent, and fails on half a letter."""
+    return JSONResponse({"detail": "That couldn't be saved. Check the fields and try again."}, status_code=422)
+
+
 @app.exception_handler(store.NotAllowed)
 def not_allowed(request: Request, error: store.NotAllowed):
     return JSONResponse({"detail": str(error)}, status_code=409)
@@ -494,14 +633,19 @@ def team(db=Depends(database), viewer=Depends(admin)):
     link = lambda p: f"https://t.me/{app.state.bot}?start={p['invite_code']}" if app.state.bot and p["invite_code"] else None
     everyone = store.people(db)
     free = [p for p in everyone if p["telegram_id"] is None]
+    with_work = _with_work(db)
     asking = db.execute("SELECT telegram_id AS id, name, username, at FROM pending WHERE NOT refused ORDER BY at")
     return {
-        "people": [{key: p[key] for key in ("id", "name", "team", "also_called")} | {"role": store.level(p), "joined": p["telegram_id"] is not None, "link": link(p)} for p in everyone],
+        "people": [{key: p[key] for key in ("id", "name", "team", "also_called")} | {"role": store.level(p), "joined": p["telegram_id"] is not None, "link": link(p), "work": p["id"] in with_work} for p in everyone],
         # `like`: who on the list this may be, so nobody ends up on it twice
         "asking": [dict(row) | {"like": like["id"] if (like := store.match(free, row["name"])) else None} for row in asking],
         "invite": f"https://t.me/{app.state.bot}" if app.state.bot else None,
         "requests_to": next((p["id"] for p in everyone if p["role"] == "head"), None),
     }  # fmt: skip
+
+
+def _with_work(db) -> set[int]:
+    return {row[0] for row in db.execute("SELECT owner_id FROM tickets UNION SELECT requester_id FROM tickets")}
 
 
 def _decent(*texts: str) -> None:
@@ -536,13 +680,33 @@ def disconnect(person_id: int, action: Literal["relink", "remove"], db=Depends(d
     return {"ok": True}
 
 
+def _let_in(db, telegram_id: int, person_id: int | None, name: str, role: str) -> None:
+    if not person_id and len(name) < 2:
+        raise HTTPException(422, "Type their name first.")
+    _decent(name)
+    with db:
+        store.approve(db, telegram_id, person_id or store.add_person(db, name, role))
+
+
+@app.post("/api/asking")
+def approve_all(asking: list[Engineer], db=Depends(database), viewer=Depends(admin)):
+    """Lets a crowd in as engineers. Whoever would see any ticket at once is looked at one by one: anybody can call themselves anything in Telegram."""
+    joined, with_work = 0, _with_work(db)
+    for one in asking:
+        someone = store.person(db, one.person)
+        if someone and (store.level(someone) or someone["id"] in with_work):
+            continue
+        try:
+            _let_in(db, one.id, one.person, one.name, "")
+            joined += 1
+        except (HTTPException, store.NotAllowed):  # they stay on the list, and the admin gets the reason when approving that one
+            pass
+    return {"joined": joined}
+
+
 @app.post("/api/asking/{telegram_id}")
 def approve(telegram_id: int, approval: Approval, db=Depends(database), viewer=Depends(admin)):
-    if not approval.person and len(approval.name) < 2:
-        raise HTTPException(422, "Type their name first.")
-    _decent(approval.name)
-    with db:
-        store.approve(db, telegram_id, approval.person or store.add_person(db, approval.name, approval.role))
+    _let_in(db, telegram_id, approval.person, approval.name, approval.role)
     return {"ok": True}
 
 
@@ -560,8 +724,7 @@ def export(finished: bool = False, db=Depends(database), viewer=Depends(signed_i
     sheet = io.StringIO()
     rows = csv.writer(sheet)
     rows.writerow(["Ticket", "Title", "Status", "Priority", "Program", "Owner", "Raised by", "Due", "Raised", "Started", "Done", "Blocked on", "Details", "Part of", "Days taken"])
-    seen = _visible(db, viewer)
-    for t in _cards(db, seen, {row["id"] for row in seen}):
+    for t in _cards(db, viewer, _visible(db, viewer)):
         if finished and t["status"] != "done":
             continue
         days = (date.fromisoformat(t["done"][:10]) - date.fromisoformat(t["created"][:10])).days if t["done"] else None
@@ -575,11 +738,14 @@ def serve() -> None:
     """Runs for as long as the bot does, and starts again if it ever stops."""
     # access log off: it would write the sign-in links to the log
     # with a tunnel, only the tunnel may connect; plain http on the office network would expose the sign-ins
-    config = uvicorn.Config(app, host="127.0.0.1" if https() else "0.0.0.0", port=PORT, log_level="warning", access_log=False)
+    config = uvicorn.Config(
+        app, host="127.0.0.1" if https() else "0.0.0.0", port=PORT, log_level="error", ws="none", access_log=False, server_header=False,
+        limit_concurrency=400,  # Windows can hold 512 connections here; the ones over this are told to come back
+    )  # fmt: skip
     while True:
         try:
             # Windows' default loop stops taking visitors for good if one phone drops off the Wi-Fi while connecting
             asyncio.run(uvicorn.Server(config).serve(), loop_factory=asyncio.SelectorEventLoop)
-        except (SystemExit, OSError) as error:
-            logging.getLogger("web").error("The dashboard stopped (%s). Is port %s already in use? Trying again.", error, PORT)
+        except (SystemExit, Exception) as error:
+            logging.getLogger("web").error("The dashboard stopped (%r). Is port %s already in use? Trying again.", error, PORT)
         time.sleep(2)

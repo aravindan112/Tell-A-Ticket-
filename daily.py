@@ -218,17 +218,20 @@ def evening(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: da
         said = told_today(db, row, today)
         parts.append(_block(db, row, today) + ("\n👍 Thanks, noted" if said else ""))
         if not said and row["status"] in ("assigned", "in_progress"):
-            buttons.append([(f"✅ #{ticket_id} Done", f"day:done:{ticket_id}"), ("⛔ Blocked", f"day:blocked:{ticket_id}"), ("🔧 Still on it", f"day:still:{ticket_id}")])
+            buttons.append((f"✅ Done #{ticket_id}", f"day:done:{ticket_id}"))
     first = escape(person["name"].split()[0])
-    hello = f"🌇 <b>{first}, how far are these?</b> One tap each." if buttons else f"🌙 <b>All updated, thank you {first}.</b>"
-    return "\n\n".join([hello, *parts]), buttons
+    hello = f"🌇 <b>{first}, how far are these?</b> Tap what is done." if buttons else f"🌙 <b>All updated, thank you {first}.</b>"
+    if len(buttons) == 1:
+        return "\n\n".join([hello, *parts]), [[*buttons, ("🔧 Still on it", "day:still:0")]]
+    still = [[("🔧 Still on the rest", "day:still:0")]] if buttons else []
+    return "\n\n".join([hello, *parts]), [buttons[i : i + 2] for i in range(0, len(buttons), 2)] + still
 
 
 def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message | None:
     """What happened today with the tickets this person may see. Each ticket is named once."""
     today = now.date()
     day = today.isoformat()
-    rows = db.execute(f"SELECT * FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != '' AND {store.SEES}", store.sees(viewer)).fetchall()
+    rows = db.execute(f"SELECT * FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != '' AND {store.sees(viewer)}").fetchall()
     last = dict(
         db.execute(  # news about a part is news about its main ticket
             """SELECT id, max(at) FROM (SELECT ticket_id AS id, at FROM history UNION ALL SELECT parent_id, at FROM history

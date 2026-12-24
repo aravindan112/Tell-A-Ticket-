@@ -95,6 +95,7 @@ def _kind(text: str) -> str:
 # this exact version of the file, so nobody can swap it for another one
 EYE = {"repo_id": "AdamCodd/vit-base-nsfw-detector", "filename": "onnx/model_int8.onnx", "revision": "8587de998f441aac03fdd57a85d2e4cb808c7d64"}
 TOO_NAKED = 0.3  # pictures of boards, screens and people at work score under 0.1
+PICTURE_FORMATS = "png_pipe,jpeg_pipe,gif,bmp_pipe,tiff_pipe,webp_pipe,ico,mov"  # mov: from phones. Others can make the reader go and wait for a video stream
 MOST_PIXELS = 80_000_000  # a small file can unpack to a picture that fills the memory
 PICTURE = re.compile(rb"\x89PNG|\xff\xd8\xff|GIF8|BM.{4}\0{4}|II\*\0|MM\0\*|RIFF....WEBP|....ftyp(?:hei|hev|avi|mif|msf)", re.S)
 SOUND_OR_VIDEO = re.compile(rb"....ftyp|\x1aE\xdf\xa3|RIFF....(?:AVI |WAVE)|ID3|OggS|FLV|\0\0\x01\xba|#!AMR", re.S)
@@ -132,7 +133,7 @@ def nakedness(contents: bytes) -> float:
     import numpy
 
     limit = {"max_pixels": str(MOST_PIXELS)}
-    with av.open(io.BytesIO(contents), stream_options=[limit]) as picture:
+    with av.open(io.BytesIO(contents), container_options={"format_whitelist": PICTURE_FORMATS}, stream_options=[limit]) as picture:
         stream = picture.streams.video[0]
         stream.codec_context.options = limit
         if stream.width * stream.height > MOST_PIXELS:
