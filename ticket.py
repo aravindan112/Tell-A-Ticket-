@@ -44,20 +44,26 @@ class Words(NamedTuple):
 def load_words(people: Iterable[tuple[str, str]]) -> Words:
     """Names with their nicknames, plus the vocabulary files, read fresh so edits work at once."""
     words = Words([], [], [], [], {})
+
+    def heard(right: str, others: str) -> None:
+        # a lone sign or letter would be found in every note: "-" for "no nickname"
+        words.heard_as.update({other.strip(): right for other in others.split(",") if len(_letters(other)) > 1})
+
     for name, nicknames in people:
         words.names.append(name)
-        words.heard_as.update({nick.strip(): name for nick in (nicknames or "").split(",") if nick.strip()})
-    for line in "\n".join(file.read_text(encoding="utf-8") for file in VOCAB_FILES if file.exists()).splitlines():
-        if not line.strip() or line.startswith("#"):
-            continue
+        heard(name, nicknames or "")
+    # utf-8-sig, because Notepad can put a mark at the start of a file
+    for line in "\n".join(file.read_text(encoding="utf-8-sig") for file in VOCAB_FILES if file.exists()).splitlines():
         term, _, wrong = line.partition("=")
-        mark, term = term[0], term.strip("!@ ")
+        mark, term = line[:1], term.strip("!@ ")
+        if mark == "#" or not term:
+            continue
         if mark in "!@":
             words.listen.append(term)
         if mark == "@":
             words.projects.append(term)
         words.terms.append(term)
-        words.heard_as.update({heard.strip(): term for heard in wrong.split(",") if heard.strip()})
+        heard(term, wrong)
     return words
 
 
@@ -66,6 +72,8 @@ def _spellings(term: str) -> str:
     if term.isalpha() and term.isupper():
         return r"[\s.-]?".join(term)
     parts = [re.escape(part) for part in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\w\s-]", term)]
+    if not parts or not term.isascii():  # a name in another alphabet, or only signs: as written. No parts would fit everywhere
+        return rf"(?i:{re.escape(term)})"
     if re.search("[a-z]", term):
         return rf"(?i:{r'[\s-]?'.join(parts)})"
     return rf"(?i:{'-?'.join(parts)})|{r'[\s-]?'.join(parts)}"  # "do 254 tests" is not DO-254

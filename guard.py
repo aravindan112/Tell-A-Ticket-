@@ -32,7 +32,7 @@ LOOKALIKES = str.maketrans("01347@$!асеорхуі", "oieatasiaceopxyi")
 
 @lru_cache(1)
 def _blocked() -> re.Pattern:
-    lines = Path(__file__).with_name("blocked.txt").read_text(encoding="utf-8").splitlines()
+    lines = Path(__file__).with_name("blocked.txt").read_text(encoding="utf-8-sig").splitlines()
     words = [re.escape(line.strip().rstrip("*")) + r"\w*" * line.strip().endswith("*") for line in lines if line.strip() and not line.startswith("#")]
     return re.compile(rf"\b(?:{'|'.join(words)})\b")
 
@@ -127,6 +127,7 @@ def _moves(contents: bytes) -> bool:
     return contents[:4] == b"GIF8" or bool(webp) or contents[4:8] == b"ftyp" and bool(re.search(rb"avis|msf1", contents[8:48]))
 
 
+@lru_cache(1)  # a photo from Telegram is checked before it is saved, and once more when it is
 def nakedness(contents: bytes) -> float:
     """0 to 1. Raises if this isn't a picture it can read."""
     import av

@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     status TEXT NOT NULL DEFAULT 'draft',  -- draft, cancelled, new, assigned, in_progress, blocked, done
     requester_id INTEGER NOT NULL REFERENCES people(id), owner_id INTEGER REFERENCES people(id),
     source TEXT NOT NULL, ticket TEXT NOT NULL, blocked_reason TEXT,
-    voice_message_id INTEGER NOT NULL, draft_message_id INTEGER,
+    voice_message_id INTEGER NOT NULL,
     created_at TEXT NOT NULL, assigned_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS voice_corrections (
     ticket_id INTEGER NOT NULL REFERENCES tickets(id), message_id INTEGER NOT NULL);
@@ -64,12 +64,6 @@ ADDED = {  # columns that older databases lack; `session` is part of every sign-
     # note: what to check before sending it; parent_id: the main ticket of a subticket
     "tickets": {"revision": "TEXT", "started_at": "TEXT", "done_at": "TEXT", "note": "TEXT", "parent_id": "INTEGER"},
     "outbox": {"history_id": "INTEGER", "read_at": "TEXT"},  # what the news is, and when the person saw it
-}
-ONCE = {  # for databases that lack the column: what was there before counts as read, and open drafts keep their message
-    "read_at": """UPDATE outbox SET read_at = created_at;
-        INSERT OR IGNORE INTO cards (ticket_id, person_id, message_id)
-        SELECT id, requester_id, draft_message_id FROM tickets WHERE status = 'draft' AND draft_message_id
-        AND datetime(created_at) > datetime('now', '-1 day');""",  # an abandoned draft must not catch what they type next
 }
 INDEXES = """
 CREATE INDEX IF NOT EXISTS tickets_owner ON tickets(owner_id);
@@ -128,7 +122,6 @@ def open_db(path: str | Path = DB_FILE) -> sqlite3.Connection:
         for name, kind in columns.items():
             if name not in have:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
-                db.executescript(ONCE.get(name, ""))
     db.executescript(INDEXES)
     return db
 

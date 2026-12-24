@@ -632,8 +632,9 @@ function loadBar(someone, most) {
   }));
 }
 
+/** `team` comes busiest first. */
 function workloadRows(team) {
-  const most = Math.max(...busiest().map((someone) => someone.open.length), 1);
+  const most = team[0]?.open.length || 1;
   return team.map((someone) => h("button.person", { "data-id": `person-${someone.id}`, onclick: () => go("board", { owner: someone.id }), "data-tip": loadText(someone) },
     h("span.row", face(someone.id), h("span.cut", someone.name)), loadBar(someone, most), busyChip(someone)));
 }
@@ -651,7 +652,7 @@ function loadText(someone) {
 
 function people() {
   const { q = "", team = "", free } = place();
-  const everyone = busiest(), seeing = reader() ? { all: "1" } : {}, most = Math.max(...everyone.map((someone) => someone.open.length), 1), teams = [...new Set(everyone.map((someone) => someone.team).filter(Boolean))].sort();
+  const everyone = busiest(), seeing = reader() ? { all: "1" } : {}, most = everyone[0]?.open.length || 1, teams = [...new Set(everyone.map((someone) => someone.team).filter(Boolean))].sort();
   const some = everyone.filter((someone) => someone.name.toLowerCase().includes(q.toLowerCase()) && (!team || someone.team === team) && (!free || !someone.open.length));
   return [heading("Workload"),
     h(".filters", h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Find a person", "aria-label": "Find a person", value: q, oninput: (event) => setFilter({ q: event.target.value }, true) })),
@@ -840,7 +841,7 @@ async function openTicket(id) {
       if (!(await sure(`Cancel ticket #${id}${left ? ` and its ${plural(left, "open subticket")}` : ""}? ${left ? "Everyone working on them will be told." : ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`, "Cancel ticket", true, "Keep it"))) return;
       if (await send(`/api/ticket/${id}/status`, "POST", { status: "cancelled" })) say(`#${id} cancelled`), panel.close();
     } }, "Cancel ticket")),
-    discussion(ticket));
+    discussion(ticket, talk));
   const label = `Ticket #${id}: ${ticket.title}`;
   if (!same || !ticket.may_write === !!panel.querySelector(".composer")) present(panel, label, inside, ticket.may_write ? composer(ticket) : "");
   else { // the message box stays as it is, so nobody loses their place while typing
@@ -856,8 +857,7 @@ async function openTicket(id) {
 }
 
 /** The thread, as a chat: mine on the right, everyone else on the left. Replies sent in Telegram land here too. */
-function discussion(ticket) {
-  const talk = ticket.history.filter((line) => ["comment", "file"].includes(line.kind));
+function discussion(ticket, talk) {
   return h("section.talk", { "aria-label": "Discussion" }, h("h2", "Discussion"),
     !talk.length && h("p.soft.small", ticket.may_write ? "No messages yet. Ask a question or add a file." : "No messages yet."),
     talk.map((line) => h(".message", { class: line.who === data.me.id ? "mine" : "" }, line.who !== data.me.id && face(line.who),

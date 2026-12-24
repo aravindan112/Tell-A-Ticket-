@@ -231,7 +231,9 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
     """What happened today with the tickets this person may see. Each ticket is named once."""
     today = now.date()
     day = today.isoformat()
-    rows = db.execute(f"SELECT * FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != '' AND {store.sees(viewer)}").fetchall()
+    rows = db.execute(  # what was finished before today isn't in here
+        f"SELECT * FROM tickets WHERE (status IN {store.OPEN} OR status = 'done' AND done_at >= ?) AND ticket != '' AND {store.sees(viewer)}", (day,)
+    ).fetchall()
     last = dict(
         db.execute(  # news about a part is news about its main ticket
             """SELECT id, max(at) FROM (SELECT ticket_id AS id, at FROM history UNION ALL SELECT parent_id, at FROM history
@@ -248,7 +250,7 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
     for row in rows:
         ticket = tk.Ticket.model_validate_json(row["ticket"])
         if row["status"] == "done":
-            (row["done_at"] or "").startswith(day) and done.append((row, ticket))
+            done.append((row, ticket))
         elif row["status"] == "blocked" or row["id"] in stuck:
             blocked.append((row, ticket))
         elif ticket.due_date and ticket.due_date < today:

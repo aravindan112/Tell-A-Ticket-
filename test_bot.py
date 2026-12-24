@@ -12,6 +12,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
 import pytest
+from telegram import Update
 from telegram.error import BadRequest, Forbidden, TimedOut
 from telegram.ext import ApplicationHandlerStop
 
@@ -452,17 +453,6 @@ def test_buttons_work_even_if_telegram_never_confirmed_showing_them(chat):
     assert chat.row()["status"] == "assigned" and chat.bot.visible(LEAD) == [card]
 
 
-def test_next_voice_note_is_a_new_ticket_even_in_an_old_question(chat):
-    chat.voice()
-    asyncio.run(chat.bot.send_message(LEAD, "Ticket #1: I didn't hear a priority. Say it or type it here."))  # from the earlier bot
-    question = chat.last(LEAD)
-    chat.tap("Send to Meera", chat.bot.visible(LEAD)[0])
-    chat.voice(reply_to=question)
-    assert chat.row(2)["status"] == "draft" and len(chat.to(MEERA)) == 1
-    chat.text("P1", question)  # typed, it can only be the late answer
-    assert chat.asked[-1][2] == "P1" and chat.row(3) is None
-
-
 def test_note_without_a_task_is_asked_about(chat):
     chat.ticket.title = "No task heard"
     chat.voice()
@@ -791,20 +781,6 @@ def test_nobody_is_messaged_about_what_they_did_themselves(sent):
     store.comment(sent.db, 1, "My own words", 3)  # joins in on the dashboard, with no card
     sent.deliver()
     assert sent.to(ANAND) == []
-
-
-def test_an_old_unsent_draft_gets_no_card_at_the_upgrade(tmp_path):
-    db = store.open_db(tmp_path / "t.db")
-    person = store.add_person(db, "Lead", "admin")
-    for age in ("2020-01-01T00:00:00+05:30", store.now()):
-        store.update(db, store.add_draft(db, person, "check pin", 1), draft_message_id=5)
-        db.execute("UPDATE tickets SET created_at = ? WHERE id = (SELECT max(id) FROM tickets)", (age,))
-    db.execute("DROP INDEX outbox_unread")
-    db.execute("ALTER TABLE outbox DROP COLUMN read_at")  # as the earlier bot left it
-    db.commit()
-    db.close()
-    db = store.open_db(tmp_path / "t.db")
-    assert [row["ticket_id"] for row in db.execute("SELECT ticket_id FROM cards")] == [2]
 
 
 def test_a_change_that_was_being_written_at_a_restart_gets_its_buttons_back(chat, monkeypatch):
@@ -1579,3 +1555,34 @@ def test_the_bot_restarts_itself_only_when_it_hangs(monkeypatch):
     monkeypatch.setattr(bot.os, "_exit", ended.append)
     bot.watch(NS(bot_data={"pulse": 90.0}))
     assert ended == [1] and answers == []
+
+
+def test_news_does_not_wait_for_hundreds_of_old_messages(sent, monkeypatch):
+    """After a restart every message is written again. That takes minutes, a few at a time."""
+    for number in range(50):
+        store.set_card(sent.db, store.add_draft(sent.db, 1, "old", 1), 1, message_id=1000 + number)
+    sent.db.execute("UPDATE cards SET stale = 1")
+    written = AsyncMock()
+    monkeypatch.setattr(bot, "refresh", written)
+    sent.deliver()
+    assert [call.args[2] for call in written.await_args_list] == list(range(51, 31, -1)), "the newest first"
+
+
+def test_everything_people_send_has_an_answer():
+    handlers = []
+    bot.listen_to(NS(add_handler=lambda handler, group=0: group == 0 and handlers.append(handler), add_error_handler=lambda handler: None))
+
+    def answers(**message):
+        sender = {"id": MEERA, "type": "private", "is_bot": False, "first_name": "Meera"}
+        update = Update.de_json({"update_id": 1, "message": {"message_id": 1, "date": 1, "chat": sender, "from": sender} | message}, NS(username="test_bot", defaults=None))
+        return next((handler.callback for handler in handlers if handler.check_update(update) not in (None, False)), None)
+
+    def command(text):
+        return answers(text=text, entities=[{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}])
+
+    file = {"file_id": "a", "file_unique_id": "a", "duration": 1, "width": 1, "height": 1, "length": 1}
+    assert [command(text) for text in ("/start", "/start abc", "/help", "/tickets", "/Dashboard", "/today", "/recap", "/reminders off")] == [
+        bot.start, bot.start, bot.start, bot.start, bot.dashboard, bot.on_command, bot.on_command, bot.on_command]  # fmt: skip
+    assert [answers(text="hello"), answers(voice=file), answers(audio=file), answers(photo=[file]), answers(document=file)] == [
+        bot.on_text, bot.on_voice, bot.on_voice, bot.on_file, bot.on_file]  # fmt: skip
+    assert [answers(video=file), answers(video_note=file)] == [bot.on_video, bot.on_video]

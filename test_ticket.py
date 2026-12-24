@@ -383,3 +383,18 @@ def test_task_for_the_speaker():
     ticket, today = make(owner="Lead"), date(2026, 12, 22)
     assert only_said("Remind me to fix K7 by Thursday, P1", ticket, today, "Lead").owner == "Lead"
     assert only_said("Fix K7 by Thursday, P1", ticket, today, "Lead").owner is None
+
+
+@pytest.mark.parametrize("name", ["कमल", "张伟", "Дмитрий", "--", "__", "🙂🙂"])
+def test_a_name_from_telegram_in_any_letters_changes_nothing_else(name):
+    """Whoever is let in brings the name they have in Telegram."""
+    said = "Ask Ganesh to re-check pin 40 - it's urgent, a big one."
+    assert tidy(said, load_words([("Ganesh Murthy", "-, a"), (name, "")])) == (said, [])
+    assert tidy(f"Ask {name} to check pin 40.", load_words([(name, "")])) == (f"Ask {name} to check pin 40.", [])
+
+
+def test_a_slip_in_the_word_file_does_not_break_every_note(monkeypatch, tmp_path):
+    file = tmp_path / "vocab.txt"
+    file.write_bytes("\ufeffHarrier = hairier\n= stray\n!\n---\n   \nKestrel = kes trail, -\n".encode())
+    monkeypatch.setattr(tk, "VOCAB_FILES", [file])
+    assert tidy("A stray hairier and the kes trail - today", load_words([]))[0] == "A stray Harrier and the Kestrel - today"

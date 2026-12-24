@@ -53,7 +53,7 @@ CUT = "… (the rest is on the dashboard)"
 TIMERS = set()  # asyncio forgets tasks nobody holds
 WORK_STATUS = {"start": "in_progress", "done": "done"}  # the rest is on the dashboard, to keep the chat simple
 # questions the bot asks; a reply to one of them says what the answer is for
-CHANGE, WHO, NOT_HEARD = "What should change?", "Who should do this?", "I didn't hear a "
+CHANGE, WHO = "What should change?", "Who should do this?"
 BLOCKED = "blocked the bot"
 TAPS_A_MINUTE = 40  # more than this from one person is a stuck phone or someone playing
 VOICE_WAITING = 10  # voice notes of one person that may wait to be written
@@ -477,8 +477,9 @@ async def deliver(context: Context) -> None:
             for item in queue:
                 if item["text"] or last[item["person_id"], item["ticket_id"]] == item["id"]:
                     await send_news(context, item)
-            stale = db.execute(
-                "SELECT ticket_id, person_id FROM cards JOIN people ON people.id = person_id WHERE stale AND telegram_id IS NOT NULL AND active"
+            stale = db.execute(  # a few at a time, newest first: after a restart hundreds may be waiting, and news must not wait for them
+                """SELECT ticket_id, person_id FROM cards JOIN people ON people.id = person_id
+                   WHERE stale AND telegram_id IS NOT NULL AND active ORDER BY message_id DESC LIMIT 20"""
             ).fetchall()
             for held in stale:
                 await refresh(context, store.person(db, held["person_id"]), held["ticket_id"])
@@ -741,12 +742,7 @@ def answering(db: sqlite3.Connection, me: sqlite3.Row, message: Message) -> tupl
         purpose = "comment"
         if row["status"] == "draft":
             purpose = "edit" if row["requester_id"] == me["id"] else ""
-        elif NOT_HEARD in question and (message.text or message.voice or message.audio):
-            # asked by the earlier bot, whose reply box stays open after Send, so a voice note about the next task lands here
-            purpose = "edit" if message.text and store.may_edit(me, row) else ""
-        elif CHANGE in question and store.may_edit(me, row) or (
-            (card or row["draft_message_id"] == reply.message_id) and editing(db, me, row) and not moved_on(db, me, row)
-        ):
+        elif CHANGE in question and store.may_edit(me, row) or card and editing(db, me, row) and not moved_on(db, me, row):
             purpose = "edit"
         elif (WHO in question or card) and row["status"] == "new" and store.may_edit(me, row):
             purpose = "owner"
@@ -876,7 +872,7 @@ async def on_file(update: Update, context: Context) -> None:
 
 
 async def on_video(update: Update, context: Context) -> None:
-    await say(context, update.effective_user.id, "I can't take videos. Send it as a file, as a reply to the ticket's message, and I'll add it.")
+    await say(context, update.effective_user.id, guard.VIDEO)
 
 
 async def on_text(update: Update, context: Context) -> None:
@@ -1062,19 +1058,18 @@ async def on_button(update: Update, context: Context) -> None:
     chat, tapped, held = me["telegram_id"], query.message.message_id, store.card(db, row["id"], me["id"])
 
     if action in DRAFT_ACTIONS:
-        current = held["message_id"] if held else row["draft_message_id"]
         if WRITING[row["id"]].locked():
             await quietly(query.answer("I'm still writing your change. Use the new version when it comes.", show_alert=True))
         elif not (row["status"] == "draft" and row["requester_id"] == me["id"]) and not editing(db, me, row):
             await quietly(query.answer("That ticket has already been dealt with."))
-        elif current not in (None, tapped):
+        elif held and held["message_id"] != tapped:
             await quietly(query.answer("This is an older version. Use the newest one.", show_alert=True))
         else:
             store.set_card(db, row["id"], me["id"], message_id=tapped)
             await on_draft(query, context, me, row, action)
         return
 
-    # buttons on messages from before there were cards
+    # they have no card, because they deleted it: the message they tapped takes its place
     if not held and (row["status"] != "draft" or row["requester_id"] == me["id"]):
         store.set_card(db, row["id"], me["id"], message_id=tapped)
     elif held and tapped < held["message_id"]:  # a newer one is their card still being sent
@@ -1262,10 +1257,11 @@ def listen_to(app: Application) -> None:
     app.add_handler(CommandHandler(["start", "help"], start, private))
     app.add_handler(CommandHandler("dashboard", dashboard, private))
     app.add_handler(CommandHandler(["today", "recap", "reminders"], on_command, private))
+    app.add_handler(MessageHandler(private & filters.COMMAND, start))  # any other command gets the help
     app.add_handler(MessageHandler(private & (filters.VOICE | filters.AUDIO), on_voice))
     app.add_handler(MessageHandler(private & (filters.PHOTO | filters.Document.ALL), on_file))
     app.add_handler(MessageHandler(private & (filters.VIDEO | filters.VIDEO_NOTE), on_video))
-    app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(private & filters.TEXT, on_text))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|start|done|change):\d+$|^give:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(on_day, pattern=r"^day:(start|done|still):\d+$"))
     app.add_handler(CallbackQueryHandler(on_old_button))
