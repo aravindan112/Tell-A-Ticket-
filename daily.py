@@ -252,9 +252,10 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
     seen = {row["parent_id"] for row in rows}
     # whoever doesn't see the parts, a project manager, hears here that one is blocked
     stuck = {ticket_id: part["blocked"] for ticket_id, part in store.progress(db).items() if part["blocked"] and ticket_id not in seen}
-    groups = {"✅ <b>Finished today</b>": [], "⛔ <b>Blocked</b>": [], "⏰ <b>Late</b>": [], "❓ <b>Nobody has these yet</b>": [],
+    groups = {"✅ <b>Finished today</b>": [], "⛔ <b>Blocked</b>": [], "⏰ <b>Late</b>": [], "❓ <b>Nobody has these yet</b>": [], "🙋 <b>Engineers added for themselves today</b>": [],
               "▶️ <b>Started today</b>": [], f"💤 <b>No news for {QUIET_DAYS} days or more</b>": []}  # fmt: skip
-    done, blocked, late, nobody, started, quiet = groups.values()
+    done, blocked, late, nobody, added, started, quiet = groups.values()
+    engineers = store.engineers(db)
     for row in rows:
         ticket = tk.Ticket.model_validate_json(row["ticket"])
         if row["status"] == "done":
@@ -265,6 +266,8 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
             late.append((row, ticket))
         elif row["status"] == "new":
             nobody.append((row, ticket))
+        elif store.self_added(row, engineers) and row["created_at"].startswith(day):
+            added.append((row, ticket))
         elif (row["started_at"] or "").startswith(day):
             started.append((row, ticket))
         elif row["status"] == "in_progress" and workdays_since(db, last.get(row["id"], row["created_at"]), today) >= QUIET_DAYS:
@@ -274,7 +277,7 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
         return None
 
     def line(row: sqlite3.Row, ticket: tk.Ticket) -> str:
-        who = row["owner_id"] and store.name(db, row["owner_id"])
+        who = row["owner_id"] and store.name(db, row["owner_id"]) + ", self-added" * store.self_added(row, engineers)
         why = None
         if row["status"] == "blocked":
             why = row["blocked_reason"]

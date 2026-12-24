@@ -140,6 +140,13 @@ def test_the_recap_says_what_happened_and_names_each_ticket_once(db, add):
     assert "ask in the ticket's messages on the /dashboard" in said
 
 
+def test_the_recap_shows_what_engineers_added_for_themselves(db, add):
+    add("Clock check", by=BEN, status="in_progress", priority="P1"), add("Given work", status="in_progress"), add("Older", by=BEN, status="blocked", reason="parts", age=3)
+    said = text(daily.write(db, someone(db, ASHA), "recap", NOON))
+    assert "Engineers added for themselves today\n🟠 K7-1 · P1 · Clock check (Ben, self-added)" in said.replace("</b>", "").replace("<b>", "")
+    assert "Given work (Ben)" in said and "Older (Ben, self-added): parts" in said and said.count("Clock check") == 1
+
+
 def test_a_project_manager_hears_only_about_their_own_tickets_and_an_engineer_gets_no_recap(db, add):
     add("Secret work"), add("Their work", by=MOHAN)
     said = text(daily.write(db, someone(db, MOHAN), "recap", NOON))

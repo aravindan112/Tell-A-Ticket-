@@ -53,6 +53,29 @@ _NOTHING = re.compile(r"(?:(?:hi|hello|hey|ok|okay|yes|yeah|so|please|thanks?|th
 _DOUBT = re.compile(r"\b(?:but|except|still|not|only|remaining|pending|left|fail(?:s|ed|ing)?|almost|nearly|half|until|once|when|if|after|however|though|no|never|yet|need(?:s|ed)?|wrong)\b|n't\b", re.I)
 
 
+_AGAIN = r"(?:new|sudden|quick|urgent|small|extra|separate|own)"
+_NEW = re.compile(
+    rf"^\W*(?:(?:a|an|one|another|hi|hello|hey|ok|okay|please|sir|also|and|so)\W+)*{_AGAIN} (?:ticket|task|job)\b(?! ?(?:number |no\.? ?)?#?\d)"
+    rf"|\b(?:create|add|make|raise|log|write|set up|need|want|got)\b(?: \w+){{0,3}}? (?:a|an|one|another|my)(?: {_AGAIN})* (?:ticket|task|job)\b(?! ?(?:number |no\.? ?)?#?\d)"
+    r"|\b(?:add|put)\b[^.?!]{0,80}? (?:to|in|on|into) my (?:own )?(?:to[ -]?do|list|tickets|tasks)\b",
+    re.I,
+)
+
+
+_OPENING = re.compile(rf"^\W*(?:(?:a|an|one|another|hi|hello|hey|ok|okay|please|sir|also|and|so)\W+)*{_AGAIN} (?:ticket|task|job)(?: for (?:me|myself))?\s*[,.:;-]+\s*(?=\w)", re.I)
+
+
+def without_opening(words: str) -> str:
+    """"New ticket, check pin 14" -> "Check pin 14". It is said to the bot and has no place in the ticket."""
+    rest = _OPENING.sub("", words, count=1)
+    return rest[:1].upper() + rest[1:]
+
+
+def asks_new(words: str) -> bool:
+    """They say themselves that this is a new ticket: "New ticket, Ravi asked me to ..." or "add this to my list"."""
+    return bool(_NEW.search(words))
+
+
 def _clause(text: str) -> Move | None:
     for pattern, order in CLAUSES:
         if m := pattern.fullmatch(text):
@@ -76,7 +99,7 @@ def said(words: str, programs: Iterable[str] = ()) -> list[Move]:
             named[ticket_id], spoken[str(ticket_id)] = program, found[0]
             return f"{ticket_id}{_NAMED}"
 
-        text = re.sub(rf"(?<!\w)(?:{_spellings(program)})[\s-]*(?:(?:ticket|task|number)\s*)*#?\s*(?P<id>\d+|one)(?!\w|\.\d)", alone, text, flags=re.I)
+        text = re.sub(rf"(?<!\w)(?:{_spellings(program)})[\s-]*(?:(?:ticket|task|number)\s*)*#?\s*(?P<id>\d+|one)(?!\w)", alone, text, flags=re.I)
     pieces, at = [], 0  # each with what stood before it and what comes after it
     joiner = ""
     for cut in [*_CUT.finditer(text), None]:

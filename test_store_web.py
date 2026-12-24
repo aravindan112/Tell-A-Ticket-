@@ -464,11 +464,11 @@ def test_employee_is_refused_everywhere_else(db):
     for method, path, body in (
         ("GET", f"/api/ticket/{other}", None), ("GET", "/api/file/1", None), ("PUT", f"/api/ticket/{other}", fields),
         ("POST", f"/api/ticket/{other}/status", {"status": "done"}), ("POST", f"/api/ticket/{other}/comment", {"text": "hi"}),
-        ("POST", f"/api/ticket/{other}/file?name=a", None),
+        ("POST", f"/api/ticket/{other}/file?name=a", None), ("POST", "/api/ticket", fields | {"parent": other}),
     ):  # fmt: skip
         assert ben.request(method, path, json=body).status_code == 404, path
     for method, path, body in (
-        ("POST", "/api/ticket", fields), ("GET", "/api/team", None), ("POST", "/api/person", {"name": "Friend", "role": "admin"}),
+        ("GET", "/api/team", None), ("POST", "/api/person", {"name": "Friend", "role": "admin"}),
         ("PUT", f"/api/person/{who(db, 'Ben')['id']}", {"name": "Ben", "role": "admin"}), ("POST", "/api/asking/5", {"name": "Friend"}),
         ("POST", f"/api/person/{who(db, 'Asha')['id']}/remove", None),
     ):  # fmt: skip
@@ -749,8 +749,24 @@ def test_admins_and_managers_read_everything_and_engineers_only_their_own(office
     for name in ("Asha", "Lata", "Hema", "Mohan"):
         assert set(board(office, name)) == {main, other}, name
     assert set(board(office, "Ben")) == {other} and board(office, "Chitra") == {}
-    raise_it(office, "Ben", expect=403)
     assert give(office, "Ben", other, "Chitra") == 403 and move(office, "Ben", other, "cancelled").status_code == 403
+
+
+def test_an_engineer_adds_work_to_their_own_list_and_everyone_can_see_that(office):
+    own, given = raise_it(office, "Ben"), raise_it(office, "Hema", "Ben")
+    raise_it(office, "Ben", "Chitra", expect=409), raise_it(office, "Ben", parent=given, expect=403)
+    assert (store.get(office, own)["owner_id"], store.get(office, own)["status"]) == (who(office, "Ben")["id"], "assigned")
+    assert not office.execute("SELECT 1 FROM outbox WHERE ticket_id = ?", (own,)).fetchall()  # nobody is disturbed
+    for name in ("Asha", "Mohan", "Ben"):
+        assert {t["id"]: t["self"] for t in board(office, name).values()} == {own: True, given: False}, name
+    assert board(office, "Chitra") == {}
+    assert give(office, "Ben", own, "Chitra") == 409 and move(office, "Ben", own, "done").status_code == 200
+    assert give(office, "Asha", own, "Chitra") == 200 and not board(office, "Asha")[own]["self"]  # it came from an admin then
+
+
+def test_an_admins_own_ticket_is_not_called_self_added(office):
+    ticket_id = raise_it(office, "Hema", "Hema")
+    assert not board(office, "Hema")[ticket_id]["self"]
 
 
 def test_a_manager_only_reads_what_others_raised(office):
@@ -817,7 +833,7 @@ def test_each_role_is_told_what_it_may_do(office):
     ids = lambda *names: sorted(who(office, name)["id"] for name in names)
     keys = ("admin", "raises", "gives")
     assert [me("Mohan")[key] for key in keys] == [False, True, ids("Hema")]
-    assert [me("Ben")[key] for key in keys] == [False, False, []]
+    assert [me("Ben")[key] for key in keys] == [False, False, ids("Ben")]
     assert [me("Hema")[key] for key in keys[:2]] == [True, True] and len(me("Hema")["gives"]) == len(me("Lata")["gives"]) == 7
     assert browser(office, "Hema").get("/api/team").status_code == 200 and browser(office, "Mohan").get("/api/team").status_code == 403
 

@@ -287,9 +287,9 @@ def _visible(db, viewer, which: str = "1", *values) -> list:
 
 def _cards(db, viewer, rows: list) -> list[dict]:
     """Someone who sees only a subticket isn't told that it is part of something."""
-    parts = store.progress(db)
+    parts, engineers = store.progress(db), store.engineers(db)
     seen = {row["id"]: store.number(row) for row in db.execute(f"SELECT id, ticket FROM tickets WHERE id IN (SELECT parent_id FROM tickets WHERE parent_id IS NOT NULL) AND {store.sees(viewer, reading=True)}")}
-    return [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "main": seen.get(row["parent_id"]), "parts": parts.get(row["id"])} for row in rows]
+    return [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "main": seen.get(row["parent_id"]), "parts": parts.get(row["id"]), "self": store.self_added(row, engineers)} for row in rows]
 
 
 def _card(row) -> dict:
@@ -524,8 +524,8 @@ def _as_ticket(db, fields: Fields) -> tuple[Ticket, object]:
 def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
     if fields.parent and not store.may_split(viewer, _find(db, viewer, fields.parent)):
         raise HTTPException(403, "You can't add a subticket to this ticket.")
-    if not fields.parent and not store.may_raise(viewer):
-        raise HTTPException(403, "Only admins and project managers can raise tickets.")
+    if not store.may_raise(viewer) and not store.takers(db, viewer):
+        raise HTTPException(403, "You can't raise tickets.")
     ticket, owner = _as_ticket(db, fields)
     if owner and not store.may_give(db, viewer, owner):
         raise store.NotAllowed(f"You can't give tickets to {owner['name']}.")

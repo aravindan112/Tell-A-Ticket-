@@ -2,7 +2,7 @@
 
 import pytest
 
-from moves import said
+from moves import asks_new, said, without_opening
 
 # said => status [numbers] <how they named it> [what else they said], ! for an order to the bot. "-" is: not about that, or not clear
 CASES = """
@@ -106,3 +106,43 @@ def test_a_ticket_can_be_named_with_its_program(line):
     moves = said(words, {"ATLAS", "ORION", "MK 2", "MK"})
     named = ", ".join(f"{ticket_id}: {program}" for ticket_id, program in sorted(moves[0].programs.items())) if moves else ""
     assert " ".join(filter(None, [" | ".join(map(short, moves)) or "-", f"{{{named}}}" * bool(named)])) == expected
+
+
+NEW = """
+New ticket, Ravi asked me to check the clock on the board
+new ticket for me: debug the UART
+Ok, a new task. The customer wants the report today
+Create a ticket, I am helping Nikhil with the DDR4 timing
+Please make me a new ticket for the FIFO test
+I got a sudden task from Asha, fix pin 14
+Add this to my to-do list, measure the ripple on the 3.3 volt rail
+Put the lab cleanup on my list
+"""
+NOT_NEW = """
+Ravi asked me to check the clock
+The new ticket is not clear to me
+15 is done
+Create subtickets, ticket 15 is blocked
+Add a comment to ticket 15
+Add a photo to the ticket
+I started on the new task
+Make ticket 15 critical
+Make the task due on Friday
+New ticket 15 is done
+I need a new board for this task
+What is on my to-do list?
+Mark my task as done
+"""
+
+
+@pytest.mark.parametrize(("words", "new"), [(words, True) for words in NEW.strip().splitlines()] + [(words, False) for words in NOT_NEW.strip().splitlines()])
+def test_only_someone_who_says_so_gets_a_new_ticket(words, new):
+    assert asks_new(words) is new
+
+
+@pytest.mark.parametrize(("words", "left"), [
+    ("New ticket, check pin 14", "Check pin 14"), ("Ok, new ticket for me: Ravi asked me to check it", "Ravi asked me to check it"), ("New ticket.", "New ticket."),
+    ("New ticket for Meera, check pin 14", "New ticket for Meera, check pin 14"), ("Check the new ticket, please", "Check the new ticket, please"),
+])  # fmt: skip
+def test_the_opening_is_no_part_of_the_ticket(words, left):
+    assert without_opening(words) == left

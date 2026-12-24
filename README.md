@@ -53,7 +53,7 @@ Tap **Send** and Meera gets it privately, with four buttons: **To do**, **In pro
 |---|---|---|---|
 | **Admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
 | **Project manager** | Their own requests first; everything else to read only | Yes, main tickets | An admin |
-| **Engineer** | Their own tickets | No | Nobody |
+| **Engineer** | Their own tickets | Only for work somebody gave them directly | Themselves |
 
 Each level has its own start page: admins see what needs a decision, project managers how far their requests are, and engineers what to do first.
 
@@ -165,6 +165,8 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 **Ticket numbers.** A ticket is called by its program and its own number, such as ORION-12, or #12 without a program. There is only one 12, so the number alone is enough when you speak. If the program is corrected later, ORION changes and 12 stays.
 
 **Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by number ("the second one is for Ravi"), then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
+
+**Work that came without a ticket.** An engineer who is told directly to do something says or types "new ticket, Ravi asked me to check the clock", or taps **New ticket** on the dashboard. It goes on their own list and nobody is messaged. Admins and project managers see it marked **Self-added**, can filter for these, and it is in the admins' recap.
 
 **Do a ticket.** Tap how far it is under the ticket, or say it: "12 is done" or "ORION 12 is done", or reply to the ticket with "this is done". For **Blocked** the bot asks what you are waiting for. To ask something, reply to the message by text, voice, photo or file.
 

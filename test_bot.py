@@ -58,7 +58,8 @@ class Telegram:
     async def send_message(self, to, text, parse_mode=None, reply_markup=None, **options):
         self.reach(to)
         shown, buttons = self.read(text, parse_mode, reply_markup)
-        message = NS(message_id=next(self.ids), text=shown)
+        reply = options.get("reply_parameters")
+        message = NS(message_id=next(self.ids), text=shown, reply_to_message=reply and self.chats[to].get(reply.message_id).message)
         sent = NS(to=to, message=message, text=shown, html=text, buttons=buttons, reactions=[], mine=False)
         self.chats[to][message.message_id] = sent
         self.log.append(sent)
@@ -261,9 +262,70 @@ def test_tapping_send_twice_sends_once(chat):
     assert len(chat.to(MEERA)) == 1 and "already" in chat.toast
 
 
-def test_an_engineer_cannot_raise_tickets_by_voice(chat):
+def pick(chat, name, on, who=MEERA):
+    query = NS(data=on.buttons[name], from_user=NS(id=who), message=on.message, answer=AsyncMock())
+    asyncio.run(bot.on_pick(NS(callback_query=query), chat.context))
+    return query.answer.await_args
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_an_engineer_adds_work_somebody_gave_them_directly(chat, typed):
+    chat.heard, chat.ticket.owner = "New ticket, Anand asked me to check pin 14 on the K7 board", "Anand"
+    note = chat.text(chat.heard, who=MEERA) if typed else chat.voice(who=MEERA)
+    card = chat.last(MEERA)
+    assert list(card.buttons) == ["Add to my list", "Edit", "Cancel"] and "on your own list" in card.text and "who asked for it" not in card.text
+    assert chat.now().owner == "Meera" and chat.see(LEAD) == [] and chat.see(ANAND) == []
+    chat.tap("Add to my list", card, MEERA)
+    assert owner(chat) == "Meera" and chat.row()["status"] == "assigned" and note.message_id not in chat.bot.chats[MEERA]
+    assert list(chat.last(MEERA).buttons) == [*STEPS, "Edit"] and chat.see(LEAD) == [] and chat.see(ANAND) == []
+
+
+def test_only_an_engineer_is_asked_who_gave_them_the_work(chat):
+    chat.heard = "Check pin 14 on the K7 board"
+    chat.voice()
+    assert "who asked for it" not in chat.last(LEAD).text
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_words_of_an_engineer_that_fit_nothing_become_a_ticket_with_one_tap(chat, typed):
+    chat.heard = "Please check pin 14 on the K7 board"
+    chat.text(chat.heard, who=MEERA) if typed else chat.voice(who=MEERA)
+    question = chat.last(MEERA)
+    assert chat.row() is None and "You have no open tickets right now" in question.text and list(question.buttons) == ["➕ New ticket for me"]
+    pick(chat, "➕ New ticket for me", question)
+    card = chat.last(MEERA)
+    assert "Add to my list" in card.buttons and "who asked for it" in card.text and chat.row()["source"] == chat.heard
+    assert question.message.message_id not in chat.bot.chats[MEERA]
+
+
+@pytest.mark.parametrize(("said", "written", "kept"), [
+    ("The customer asked me for it", "The customer asked me for it", "Check pin 14 on the K7 board. The customer asked me for it."),
+    ("Anand asked me, by Friday", "Check pin 14 on the K7 board.", "Check pin 14 on the K7 board. Anand asked me."),
+    ("Anand told me, and it is pin 40", "Check pin 40 on the K7 board.", "Check pin 40 on the K7 board. Anand told me."),
+    ("Anand told me to", "Check pin 14 on the K7 board. Anand told me to.", "Check pin 14 on the K7 board. Anand told me to."),
+    ("Pin 40, not 14", "Check pin 40 on the K7 board.", "Check pin 40 on the K7 board."),
+])  # fmt: skip
+def test_saying_who_asked_adds_to_the_details_and_replaces_nothing(chat, said, written, kept):
+    chat.heard = "New ticket, check pin 14 on the K7 board"
     chat.voice(who=MEERA)
-    assert chat.row() is None and "New tickets come from the admins and project managers." in chat.see(MEERA)[-1]
+    assert chat.asked[-1][0] == "Check pin 14 on the K7 board"
+    chat.heard, chat.ticket.details = said, written
+    chat.voice(who=MEERA)
+    assert chat.now().details == kept
+
+
+def test_a_new_ticket_from_a_message_that_is_gone_asks_for_it_again(chat):
+    chat.voice(who=MEERA)
+    question = chat.last(MEERA)
+    question.message.reply_to_message = None
+    assert "send it again" in pick(chat, "➕ New ticket for me", question).args[0] and chat.row() is None
+
+
+def test_a_new_ticket_is_never_taken_for_an_answer(sent):
+    sent.tap("Edit", sent.receipt), sent.text("Which revision?", sent.ping, LEAD)
+    sent.heard = "New ticket, Anand asked me to finish the report. Ticket 1 is done"
+    sent.voice(who=MEERA)
+    assert sent.row()["status"] == "assigned" and sent.row(2)["status"] == "draft"
 
 
 @pytest.mark.parametrize("owner", [None, "Suresh", "Meera and Anand"])

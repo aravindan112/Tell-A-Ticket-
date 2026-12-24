@@ -242,7 +242,7 @@ function shown() {
       (!owner || String(ticket.owner ?? "none") === owner) &&
       (!project || (ticket.project || "none") === project) &&
       (!priority || (ticket.priority || "none") === priority) &&
-      (!raised || own(ticket)) &&
+      (!raised || (raised === "self" ? ticket.self : own(ticket))) &&
       (!from || (ticket.done && ticket.done.slice(0, 10) >= from)) &&
       (!due || (due === "late" ? isLate(ticket) : due === "week" ? isOpen(ticket) && ticket.due && ticket.due <= week : !ticket.due))
     );
@@ -271,12 +271,12 @@ function filterBar(log = false) {
     log && choose("when", "Any time", [["week", "This week"], ["month", "This month"], ["year", "This year"]]),
     !log && choose("priority", "Any priority", [...Object.entries(PRIORITY).map(([code, text]) => [code, `${code} ${text}`]), ["none", "Not set"]]),
     !log && choose("due", "Any due date", [["late", "Overdue"], ["week", "Due this week"], ["none", "No due date"]]),
-    data.me.admin && choose("raised", "Raised by anyone", [["me", "Raised by me"]]),
+    (data.me.admin || now.all) && choose("raised", "Raised by anyone", [data.me.admin && ["me", "Raised by me"], ["self", "Self-added"]].filter(Boolean)),
     active && h("button.btn", { onclick: () => go(now.view) }, icon("close"), "Clear"))];
 }
 
 function heading(title, ...extra) {
-  return h(".top", h("h1", title), extra, data.me.raises && h("button.btn.main.wide", { onclick: () => openForm() }, icon("plus"), "New ticket"));
+  return h(".top", h("h1", title), extra, h("button.btn.main.wide", { onclick: () => openForm() }, icon("plus"), "New ticket"));
 }
 
 // --- the start page: one for each level --------------------------------------
@@ -291,7 +291,7 @@ function hero(summary, slim) {
   return h("header.hero.rise", { class: slim ? "slim" : "" }, surface, h("div",
     h("p.date", today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })),
     h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`), h("p", summary),
-    data.me.raises && h("button.btn.wide", { onclick: () => openForm() }, icon("plus"), "New ticket")));
+    h("button.btn.wide", { onclick: () => openForm() }, icon("plus"), "New ticket")));
 }
 
 /** The numbers the start pages share. Subtickets stand behind their main ticket. */
@@ -368,7 +368,7 @@ function job(ticket, n) {
     h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
     h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
       h("span.row", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), newMark(ticket.id)), h("b", ticket.title),
-      h("span.small.soft", `From ${nameOf(ticket.requester)}`, ticket.status === "blocked" && `, waiting on: ${ticket.reason || "no reason given yet"}`), progress(ticket)),
+      h("span.small.soft", ticket.self ? "Added by you" : `From ${nameOf(ticket.requester)}`, ticket.status === "blocked" && `, waiting on: ${ticket.reason || "no reason given yet"}`), progress(ticket)),
     h(".act", h("button.btn.main", { "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, icon(next === "done" ? "check" : "pulse"), step),
       ticket.status !== "blocked" && h("button.btn", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, icon("stop"), "Blocked")));
 }
@@ -392,7 +392,7 @@ function todayBox() {
 function ticketLine(ticket, status = false) {
   return h("button.item", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, face(ticket.owner),
     h("span.grow", h(".cut.wraps", ticket.title), h("span.row.small.soft", idOf(ticket), tag(ticket), ticket.status === "blocked" ? h("span.cut", ticket.reason || "No reason given yet") : progress(ticket))),
-    h("span.chips", (status || ticket.status === "blocked") && statusChip(ticket.status), !status && !ticket.owner && h("span.chip", "No owner"), dueChip(ticket)));
+    h("span.chips", selfMark(ticket), (status || ticket.status === "blocked") && statusChip(ticket.status), !status && !ticket.owner && h("span.chip", "No owner"), dueChip(ticket)));
 }
 
 /** Each program with its open tickets by priority, and how much is finished. */
@@ -467,7 +467,7 @@ function card(ticket, n) {
     onkeydown: press(() => openTicket(ticket.id)),
   },
     h(".row", idOf(ticket), h("span.grow"), tag(ticket)),
-    h("h3", ticket.title),
+    h("h3", ticket.title), ticket.self && h(".row", selfMark(ticket)),
     progress(ticket), closing(ticket),
     ticket.status === "blocked" && h("p.why", icon("stop"), ticket.reason || "No reason given yet"),
     newMark(ticket.id),
@@ -475,6 +475,8 @@ function card(ticket, n) {
 }
 
 /** Marks what a project manager raised, wherever everyone's tickets are on show. */
+/** An engineer put it on their own list. */
+const selfMark = (ticket) => ticket.self && h("span.chip", { "data-tip": `${nameOf(ticket.owner)} added this to their own list.\nIt didn't come through an admin or project manager.` }, "Self-added");
 const yours = (ticket) => reader() && place().all && own(ticket) && h("span.chip.own", "Yours");
 
 /** Enter and Space, for things that work as a button but aren't one. */
@@ -594,7 +596,7 @@ function list() {
       h("thead", h("tr", COLUMNS.map(([key, label]) => h("th", { "aria-sort": sort.by === key ? (sort.down ? "descending" : "ascending") : undefined },
         h("button", { onclick: () => { sort = { by: key, down: sort.by === key && !sort.down }; draw(); } }, label, sort.by === key ? (sort.down ? " ↓" : " ↑") : ""))))),
       h("tbody", tickets.map((ticket) => h("tr", { "data-id": ticket.id, tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
-        h("td.a-id", idOf(ticket)), h("td.a-title", newMark(ticket.id), yours(ticket), ticket.title, progress(ticket)), h("td", statusChip(ticket.status)), h("td", tag({ priority: ticket.priority }) || h("span.soft.wide", "Not set")),
+        h("td.a-id", idOf(ticket)), h("td.a-title", newMark(ticket.id), yours(ticket), ticket.title, " ", selfMark(ticket), progress(ticket)), h("td", statusChip(ticket.status)), h("td", tag({ priority: ticket.priority }) || h("span.soft.wide", "Not set")),
         h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td.wide", ticket.project && h("span.chip.code", ticket.project)),
         h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
       all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
@@ -609,7 +611,7 @@ function finished() {
   const codes = [...new Set(top.map((ticket) => ticket.project))], row = (ticket) => {
     const days = Math.max(0, Math.round((day(ticket.done) - day(ticket.created)) / 864e5));
     return h("tr", { "data-id": ticket.id, class: ticket.parent && !top.includes(ticket) ? "part" : "", tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
-      h("td.a-id", idOf(ticket)), h("td.a-title", yours(ticket), ticket.title, progress(ticket)), h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody"))),
+      h("td.a-id", idOf(ticket)), h("td.a-title", yours(ticket), ticket.title, " ", selfMark(ticket), progress(ticket)), h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody"))),
       h("td", longDate(ticket.done)), h("td.soft", { "data-tip": [`Raised ${longDate(ticket.created)}`, ticket.started && `Started ${longDate(ticket.started)}`, `Finished ${longDate(ticket.done)}`].filter(Boolean).join("\n") }, days ? plural(days, "day") : "Same day"));
   };
   return [heading("Finished", h("a.btn", { href: "/export.csv?finished=1", download: true }, icon("export"), "Export for Excel")), ...filterBar(true),
@@ -770,11 +772,17 @@ function team() {
     h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Level", "Also called", "Telegram", ""].map((label) => h("th", { style: { padding: "12px 10px" } }, label)))),
       h("tbody.plain", crew.people.filter((someone) => `${someone.name} ${someone.team} ${someone.also_called}`.toLowerCase().includes((place().q || "").toLowerCase())).map((someone) => h("tr",
         h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", someone.team)))),
-        h("td", roleSelect(someone.role, async (event) => { if (await savePerson({ ...someone, role: event.target.value })) say(`${someone.name}: ${ROLES[event.target.value].toLowerCase()}`); else event.target.value = someone.role; event.target.blur(); }, `Role of ${someone.name}`)),
+        h("td", roleSelect(someone.role, async ({ target }) => {
+          const before = someone.role;
+          someone.role = target.value; // at once, or a redraw before the server's answer shows the old one
+          if (await savePerson(someone)) say(`${someone.name}: ${ROLES[someone.role].toLowerCase()}`);
+          else someone.role = before, draw();
+          target.blur();
+        }, `Role of ${someone.name}`)),
         h("td.wide", someone.also_called || h("span.soft", "None")),
         h("td", someone.joined ? h("span.chip.done", icon("check"), "Connected") : h("span.soft", "Not joined yet")),
         h("td", h("button.btn", { onclick: () => openPerson(someone) }, icon("edit"), "Edit"))))))),
-    h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "Admins see and change everything, split tickets and give them to anyone. Project managers raise main tickets and can read all the others. Engineers see only their own tickets. Under “Also called”, list nicknames and the ways a name gets misheard.")];
+    h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "Admins see and change everything, split tickets and give them to anyone. Project managers raise main tickets and can read all the others. Engineers see only their own tickets, and can add one for themselves when somebody gives them work directly. Under “Also called”, list nicknames and the ways a name gets misheard.")];
 }
 
 const roleSelect = (role, onchange, label = "Role") => h("select", { name: "role", "aria-label": label, onchange }, Object.entries(ROLES).map(([value, text]) => h("option", { value, selected: role === value }, text)));
@@ -852,7 +860,7 @@ async function openTicket(id) {
     h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), quick ? h("select", { name: "owner", "aria-label": "Owner", onchange: set("owner", Number) }, !ticket.owner && h("option", { value: "" }, "Choose who does it"), ownerOptions(ticket)) : ticket.owner ? nameOf(ticket.owner) : "Nobody yet"),
       h("dt", "Priority"), h("dd", quick ? h("select", { name: "priority", "aria-label": "Priority", class: ticket.priority || "", onchange: set("priority") }, priorityOptions(ticket)) : tag({ priority: ticket.priority }) || h("span.soft", "Not set")),
       h("dt", "Due"), h("dd.row", quick && h("input", { name: "due", type: "date", "aria-label": "Due", value: ticket.due || "", onchange: set("due") }), quick ? isLate(ticket) && dueChip(ticket) : dueChip(ticket) || h("span.soft", "Not set")),
-      h("dt", "Program"), h("dd", (ticket.project && h("span.chip.code", ticket.project)) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)))),
+      h("dt", "Program"), h("dd", (ticket.project && h("span.chip.code", ticket.project)) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)), selfMark(ticket))),
     (ticket.parts || ticket.may_split) && h("section", h(".row", h("h2", "Subtickets"), progress(ticket), h("span.grow"),
       ticket.may_split && h("button.btn", { onclick: () => openForm(null, ticket) }, icon("plus"), "Add")),
       ticket.subtickets.length > 0 && h(".inner", ticket.subtickets.map((part) => ticketLine({ ...part, parent: null }, true)))),
@@ -972,6 +980,7 @@ function openForm(ticket, main) {
     say(`${ticket ? "Saved" : "Raised"} ${saved.number}`);
   } },
     h("h1", heading), main && h("p.soft", main.title),
+    !ticket && !data.me.raises && h("p.soft", "For work somebody gave you directly. It goes on your own list, and admins and project managers can see it there. Say in the details who asked for it."),
     field("Title", h("input", { name: "title", required: true, maxlength: 200, value: ticket?.title || "", placeholder: "Close timing on the channelizer" })),
     field("Details", h("textarea", { name: "details", maxlength: 8000, rows: 6 }, ticket?.details || "")),
     h(".pair",
@@ -980,7 +989,7 @@ function openForm(ticket, main) {
     h(".pair",
       field("Due", h("input", { name: "due", type: "date", value: ticket?.due || "" })),
       field("Program", programField((ticket || main)?.project || ""))),
-    h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", ticket ? "Save changes" : main ? "Add subticket" : "Raise ticket")))));
+    h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", ticket ? "Save changes" : main ? "Add subticket" : data.me.raises ? "Raise ticket" : "Add to my list")))));
   const first = read();
   form.querySelector(ticket && !ticket.owner ? "[name=owner]" : "[name=title]").focus();
 }
@@ -1073,7 +1082,7 @@ function sideBar(view) {
     h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", ROLES[data.me.role])),
       h("button", { onclick: () => { const dark = document.documentElement.dataset.theme !== "dark"; setTheme(dark ? "dark" : "light"); localStorage.theme = dark ? "dark" : "light"; }, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
       h("button", { onclick: async () => (await send("/logout", "POST", {})) && location.reload(), "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))),
-    data.me.raises && view !== "team" && h("button.float", { onclick: () => openForm() }, icon("plus"), "New ticket")].filter(Boolean));
+    view !== "team" && h("button.float", { onclick: () => openForm() }, icon("plus"), "New ticket")].filter(Boolean));
 }
 
 const setTheme = (name) => (document.documentElement.dataset.theme = name);
@@ -1323,7 +1332,7 @@ $("panel").addEventListener("focusout", (event) => event.target.closest("dl :is(
 addEventListener("keydown", (event) => {
   if (event.target.closest("input,textarea,select") || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) return;
   if (event.key === "/") event.preventDefault(), $("search")?.focus();
-  if (event.key === "c" && data?.me.raises) event.preventDefault(), openForm();
+  if (event.key === "c" && data) event.preventDefault(), openForm();
 });
 
 // a phone that wakes up holds a dead connection, so ask again at once

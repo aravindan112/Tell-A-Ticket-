@@ -685,7 +685,7 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
 # Three levels:
 #   admin            sees and does everything
 #   project manager  raises main tickets, which go to an admin, and can read everything else on the dashboard
-#   engineer         sees and works on their own tickets
+#   engineer         sees and works on their own tickets, and can add one for themselves when somebody gives them work directly
 
 
 def sees(viewer: sqlite3.Row, reading: bool = False) -> str:
@@ -725,7 +725,17 @@ def may_move(viewer: sqlite3.Row, row: sqlite3.Row, status: str) -> bool:
     return may_edit(viewer, row) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled"
 
 
+def engineers(db: sqlite3.Connection) -> set[int]:
+    return {row["id"] for row in db.execute("SELECT id FROM people WHERE role = ''")}
+
+
+def self_added(row: sqlite3.Row, engineers: set[int]) -> bool:
+    """An engineer put this on their own list, so it didn't come through an admin or project manager."""
+    return row["requester_id"] == row["owner_id"] and row["owner_id"] in engineers
+
+
 def may_raise(viewer: sqlite3.Row) -> bool:
+    """Tickets for others."""
     return full(viewer) or viewer["role"] == "manager"
 
 
@@ -741,7 +751,7 @@ def takers(db: sqlite3.Connection, viewer: sqlite3.Row) -> list[sqlite3.Row]:
     if viewer["role"] == "manager":
         admins = [someone for someone in people(db) if full(someone)]
         return [someone for someone in admins if someone["role"] == "head"] or admins
-    return []
+    return [] if viewer["role"] else [viewer]
 
 
 def may_give(db: sqlite3.Connection, viewer: sqlite3.Row, someone: sqlite3.Row) -> bool:
@@ -749,8 +759,8 @@ def may_give(db: sqlite3.Connection, viewer: sqlite3.Row, someone: sqlite3.Row) 
 
 
 def owner_for(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> sqlite3.Row | None:
-    """Who a new ticket goes to: the person they named, if they may give them work. A project manager's goes to an admin anyway."""
+    """Who a new ticket goes to: the person they named, if they may give them work. A project manager's goes to an admin anyway, an engineer's stays with them."""
     named, allowed = match(people(db), spoken), takers(db, viewer)
     if named and may_give(db, viewer, named):
         return named
-    return allowed[0] if viewer["role"] == "manager" and len(allowed) == 1 else None
+    return allowed[0] if not full(viewer) and len(allowed) == 1 else None
