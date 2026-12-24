@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 import guard
 import store
 import web
-from ticket import Ticket
+from ticket import Part, Ticket
 
 BOARD = {"x-board": "1"}  # the header our own page sends with every change
 
@@ -967,6 +967,28 @@ def test_only_the_owner_and_admins_say_how_far_a_ticket_is(office):
     store.assign(office, ticket_id, who(office, "Ben"), who(office, "Hema")["id"])
     assert [move("Ben", "in_progress"), move("Ben", "done"), move("Ben", "in_progress"), move("Ben", "cancelled"), move("Mohan", "cancelled"), move("Ben", "assigned")] == [200, 200, 200, 403, 200, 403]
 
+
+
+def test_subtickets_checked_together_are_sent_together_or_not_at_all(db, monkeypatch):
+    main, asha = add(db, owner="Asha"), who(db, "Asha")["id"]
+    parts = [Part(said="said", ticket=Ticket(title=title, project_code=None, owner=owner, priority=priority, due_date=None, details="")) for title, owner, priority in (("One", "Ben", None), ("Two", "Chitra", "P3"), ("Three", None, None))]
+    assign, given = store.assign, []
+
+    def fails(db, ticket_id, *rest):
+        if given:
+            raise store.NotAllowed("no")
+        given.append(ticket_id)
+        assign(db, ticket_id, *rest)
+
+    monkeypatch.setattr(store, "assign", fails)
+    news = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+    with pytest.raises(store.NotAllowed):
+        store.add_parts(db, main, parts, asha)
+    assert db.execute("SELECT count(*) FROM tickets").fetchone()[0] == 1 and db.execute("SELECT count(*) FROM outbox").fetchone()[0] == news
+    monkeypatch.setattr(store, "assign", assign)
+    made = store.add_parts(db, main, parts, asha)
+    assert [(row["status"], json.loads(row["ticket"])["priority"]) for row in made] == [("assigned", "P1"), ("assigned", "P3"), ("new", "P1")]
+    assert store.progress(db)[main]["total"] == 3
 
 def test_an_engineer_does_not_learn_what_the_other_subtickets_are(office):
     main = raise_it(office, "Mohan")

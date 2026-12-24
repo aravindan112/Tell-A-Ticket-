@@ -159,6 +159,8 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 **Change a ticket after sending.** Tap **Edit** under the bot's message and say or type the change. Or open it on the dashboard, where the owner, priority and date can be changed with one tap. The owner is told what changed.
 
+**Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by number ("the second one is for Ravi"), then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
+
 **Do a ticket.** Tap **Start** under it, and **Done** when it is. Leave it alone and it stays **To do**. To ask something, reply to the message by text, voice, photo or file. If you are stuck, mark it **Blocked** on the dashboard and say why.
 
 **Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works for 10 minutes; that phone or computer then stays signed in for 30 days. **Sign out** ends your sign-in on all your devices.

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import guard
-from ticket import IST, Ticket, Words, changes, load_words
+from ticket import IST, Part, Ticket, Words, changes, load_words
 
 HERE = Path(__file__).parent
 DB_FILE = HERE / "tickets.db"
@@ -508,6 +508,24 @@ def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
         log(db, main["id"], by, "subtickets", f"added subticket #{ticket_id}")  # no title: a project manager reads this too
         tell(db, main["owner_id"], main["id"], by)
     return bool(done)
+
+
+@whole
+def add_parts(db: sqlite3.Connection, main_id: int, parts: list[Part], by: int) -> list[sqlite3.Row]:
+    """Send subtickets that were checked together, all of them or none. They get the main ticket's priority if none was said."""
+    priority, everyone, made = Ticket.model_validate_json(get(db, main_id)["ticket"]).priority, people(db), []
+    for part in parts:
+        ticket = part.ticket.model_copy(update={"priority": part.ticket.priority or priority})
+        part_id = add_draft(db, by, part.said, 0, main_id)
+        update(db, part_id, ticket=ticket.model_dump_json())
+        confirm(db, part_id)
+        owner = match(everyone, ticket.owner)
+        if owner:
+            assign(db, part_id, owner, by)
+        if not owner or not owner["telegram_id"]:
+            tell(db, by, part_id, by, own=True)  # their message about it asks who should do it, or has the link to forward
+        made.append(get(db, part_id))
+    return made
 
 
 def _main_follows(db: sqlite3.Connection, row: sqlite3.Row, status: str, by: int) -> None:

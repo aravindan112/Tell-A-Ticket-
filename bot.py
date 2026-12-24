@@ -69,8 +69,9 @@ def help_text(me: sqlite3.Row) -> str:
     if store.full(me):
         return (
             "Send me a voice note about one task and I'll turn it into a ticket. Say who should do it, for which program, how "
-            "urgent it is and when it's due. /today shows what to do first, /recap what got done, and /reminders when I send "
-            "messages by myself. Everything else, such as splitting or cancelling a ticket, is on the /dashboard."
+            "urgent it is and when it's due. To divide a ticket, tap Edit under it and say who does what, or say \"make subtickets\" "
+            "in the first note. /today shows what to do first, /recap what got done, and /reminders when I send messages by "
+            "myself. Everything else, such as cancelling a ticket, is on the /dashboard."
         )
     if me["role"] == "manager":
         return (
@@ -140,6 +141,10 @@ def history(db: sqlite3.Connection, ticket_id: int) -> list[sqlite3.Row]:
     return db.execute("SELECT * FROM history WHERE ticket_id = ? ORDER BY id DESC", (ticket_id,)).fetchall()
 
 
+def _seconds(old: sqlite3.Row, new: sqlite3.Row) -> float:
+    return (datetime.fromisoformat(new["at"]) - datetime.fromisoformat(old["at"])).total_seconds()
+
+
 def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines: list[sqlite3.Row]) -> str:
     """The newest thing that happened. It is the first line, which is what a phone's notification shows."""
     line = lines[0]
@@ -159,6 +164,9 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
     if kind == "still":
         return f"🔧 {'You are' if mine else f'{name} is'} still on it"
     if kind == "subtickets":
+        together = [old for old in lines if old["kind"] == kind and old["person_id"] == by and old["text"].startswith("added") and _seconds(old, line) < 60]
+        if text.startswith("added") and len(together) > 1:
+            return f"➕ {name} added {len(together)} subtickets"
         return "✅ Every subticket is done" if text == store.ALL_DONE else f"{'✅' if text.startswith('finished') else '➕'} {name} {text}"
     if kind == "assigned":
         to = text.removeprefix("assigned it to ")
@@ -290,6 +298,37 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     return f"{head}\n{esc(about)}{details}{after}", keyboard(*rows) if rows else None
 
 
+def parts_waiting(row: sqlite3.Row) -> list[tk.Part]:
+    """The subtickets on this draft or change that are not sent yet."""
+    note = row["note"] if row["status"] == "draft" else row["revision"] and json.loads(row["revision"]).get("note")
+    return [tk.Part.model_validate(part) for part in json.loads(note or "{}").get("parts", [])]
+
+
+def main_owner(db: sqlite3.Connection, me: sqlite3.Row, t: tk.Ticket, parts: list[tk.Part]) -> sqlite3.Row | None:
+    """Who a new ticket goes to. One that is divided stays with the admin who divides it, unless they named someone."""
+    return me if parts and not t.owner else store.owner_for(db, me, t.owner)
+
+
+def parts_text(db: sqlite3.Connection, main: tk.Ticket, parts: list[tk.Part], room: int) -> str:
+    """The subtickets to check, as HTML."""
+    everyone, shown = store.people(db), []
+    for n, part in enumerate(parts, 1):
+        t, owner = part.ticket, store.match(everyone, part.ticket.owner)
+        busy = owner and store.open_count(db, owner["id"])
+        unknown = f"⚠️ I can't tell who “{clip(t.owner, 40)}” is, so I'll ask" if t.owner else "⚠️ Nobody named, so I'll ask"
+        name = f"👤 {owner['name']} ({busy or 'nothing'} open)" if owner else unknown
+        same = {name: None for name in ("priority", "project_code") if getattr(t, name) == getattr(main, name)}
+        lines = [facts(t.model_copy(update=same), name)]
+        if tk._letters(t.details) != tk._letters(t.title):
+            lines.append(clip(t.details, max(room // len(parts) - 160, 60), "…"))
+        if part.missing:
+            lines.append(clip(f"⚠️ Heard, but not in it: {', '.join(part.missing)}", 200))
+        if part.invented:
+            lines.append(clip(f"⚠️ In it, but not heard: {', '.join(part.invented)}", 200))
+        shown.append(f"<b>{n}. {esc(clip(t.title, 90, '…'))}</b>\n{esc(chr(10).join(lines))}")
+    return "\n\n".join(shown)
+
+
 def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) -> tuple[str, InlineKeyboardMarkup]:
     """A new ticket to check before it is sent, or a change to a sent one before it is saved."""
     ticket_id, is_draft = row["id"], row["status"] == "draft"
@@ -299,13 +338,17 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     named = store.match(store.people(db), t.owner)
     moved = not is_draft and tk.Ticket.model_validate_json(row["ticket"]).owner != t.owner
     refused = named and (is_draft or moved) and not store.may_give(db, viewer, named)
-    owner = store.owner_for(db, viewer, t.owner) if is_draft else store.person(db, row["owner_id"]) if refused else named
+    parts = parts_waiting(row)
+    owner = main_owner(db, viewer, t, parts) if is_draft else store.person(db, row["owner_id"]) if refused else named
     wish = suggested(db, viewer, t, owner) if is_draft and owner else None
 
     checks = []
     if not is_draft:
         different = tk.changes(tk.Ticket.model_validate_json(row["ticket"]), t)
-        checks.append(clip("\n".join(["Changed, not saved yet:", *(f"• {line}" for line in different)]), 600))
+        if different or not parts:
+            checks.append(clip("\n".join(["Changed, not saved yet:", *(f"• {line}" for line in different)]), 600))
+    if note.get("unclear"):
+        checks.append(clip(f"⚠️ In none of the subtickets: {' '.join(note['unclear'])} Tap Edit and say which one it is for, or who does it.", 400))
     if note.get("missing"):
         checks.append(clip(f"⚠️ Heard, but not in the ticket: {', '.join(note['missing'])}", 400))
     if note.get("invented"):
@@ -322,7 +365,9 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     if unsaid and is_draft:
         checks.append(f"Missing: {', '.join(unsaid)}. Reply to add {'them' if len(unsaid) > 1 else 'it'}, or send it as it is.")
     if owner and (is_draft or moved and not refused):
-        checks.append(workload(db, owner))
+        checks.append("The main ticket stays with you, as you named nobody for it." if parts and not t.owner else workload(db, owner))
+    if parts and t.priority:
+        checks.append(f"The subtickets get the same priority, {daily.LEVELS[t.priority]}, unless it says otherwise below.")
 
     title = f"Ticket #{ticket_id}: {clip(t.title, 200)}"
     about = facts(t, owner["name"] if owner else "No owner yet", part_of(db, viewer, row))
@@ -332,13 +377,19 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     said = row["source"] if is_draft else pending["said"]
     news = clip(latest(db, row, viewer, history(db, ticket_id)), 600) if not is_draft and moved_on(db, viewer, row) else ""
     room = CARD_MOST - len(news) - len(title) - len(about) - len(checks) - len(spelled)
-    details = clip(t.details, room - min(len(said), 500))
-    said = clip(said, room - len(details))
-    text = f"{esc(news)}\n<b>{esc(title)}</b>\n{esc(about)}\n\n{esc(details)}".lstrip()
+    details = clip(t.details, room - min(len(said), 500) if not parts else 300) if is_draft or not parts else ""
+    listed = parts_text(db, t, parts, room - len(details) - 300) if parts else ""
+    said = clip(said, max(room - len(details) - len(listed), 300 if parts else 0))
+    text = f"{esc(news)}\n<b>{esc(title)}</b>\n{esc(about)}\n\n{esc(details)}".strip()
     if checks:
         text += f"\n\n{esc(checks)}"
+    if parts:
+        count = f"{len(parts)} subticket{'s' * (len(parts) != 1)}"
+        text += f"\n\n➕ {count}, not sent yet\n\n{listed}"
     if said:
         text += f"\n<blockquote expandable>{'What I heard' if is_draft else 'Your change'}:\n{esc(said + spelled)}</blockquote>"
+    if parts:
+        return text, keyboard([(f"Send {count}", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel" if is_draft else "Discard", f"cancel:{ticket_id}")])
     if is_draft:
         return text, keyboard([(f"Send to {owner['name']}" if owner else "Confirm", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel", f"cancel:{ticket_id}")])
     return text, keyboard([("Save changes", f"confirm:{ticket_id}")], [("Edit more", f"edit:{ticket_id}"), ("Discard", f"cancel:{ticket_id}")])
@@ -958,22 +1009,41 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
     if correction and not before:  # writing it failed the first time
         source += f"\nCorrection: {correction}"
     today = datetime.now(tk.IST).date()
+    old = json.loads((row["note"] if is_draft else pending.get("note")) or "{}")
+    had = [tk.Part.model_validate(part) for part in old.get("parts", [])] if before else []
+    about, parts, unclear, heard = correction if before else source, had, [], correction if before else source
     await quietly(context.bot.send_chat_action(chat, ChatAction.TYPING))
     async with MODELS:
-        after = await asyncio.to_thread(tk.write_ticket, source, words, today, me["name"], before, correction)
+        if store.full(me) and not row["parent_id"] and (had or tk.may_divide(heard, words, bool(before))):
+            about, parts, unclear = await asyncio.to_thread(tk.divide, heard, words, today, me["name"], had, bool(before))
+        if about:
+            # what was said about subtickets must not find its way into the main ticket
+            told = f"{before.title}. {before.details}" if before and parts else source if before else about
+            after = await asyncio.to_thread(tk.write_ticket, told, words, today, me["name"], before, about if before else correction)
+        else:
+            after = before or tk.Ticket(title=tk.NO_TASK, details="", owner=None, project_code=None, priority=None, due_date=None)
 
-    if before and after == before:
+    if before and after == before and parts == had and unclear:
+        await show(context, me, ticket_id)
+        await ask(context, me, ticket_id, f"{CHANGE} I don't know which subticket you mean. Say its number.", "The second one is for Meera")
+        return False
+    if before and after == before and parts == had:
         await show(context, me, ticket_id)
         await ask(context, me, ticket_id, f"{CHANGE} I couldn't find a change in that, so nothing is different.", "Pin 40, not 14")
         return False
-    if before:
-        missing, invented = tk.edit_gaps(before, correction, after, words)
+    if before and not about:
+        missing, invented = old.get("missing", []), old.get("invented", [])
+    elif before:
+        missing, invented = tk.edit_gaps(before, about, after, words)
     else:
-        missing, invented = tk.find_gaps(source, after, words)
+        missing, invented = tk.find_gaps(about, after, words)
     missing = [word for word in missing if word not in me["name"]]  # "GM here" needn't be in the ticket
-    old = json.loads((row["note"] if is_draft else pending.get("note")) or "{}")
     spelled = list(dict.fromkeys(old.get("spelled", []) + spelled))
-    note = json.dumps({"missing": missing, "invented": invented, "spelled": spelled})
+    note = {"missing": missing, "invented": invented, "spelled": spelled}
+    if parts:
+        unclear = list(dict.fromkeys([*tk.still_open(old.get("unclear", []), parts), *unclear]))
+        note |= {"unclear": unclear, "parts": [part.model_dump(mode="json") for part in parts]}
+    note = json.dumps(note)
 
     latest_row = store.get(db, ticket_id)  # the dashboard and other buttons don't wait for this
     if before and (latest_row["status"] == "cancelled" or latest_row["ticket"] != row["ticket"]):
@@ -1041,6 +1111,15 @@ def name_buttons(db: sqlite3.Connection, me: sqlite3.Row, action: str) -> list[l
     return [names[i : i + 2] for i in range(0, len(names), 2)]
 
 
+def dividing(db: sqlite3.Connection, me: sqlite3.Row, row: sqlite3.Row) -> str:
+    """For an admin, who may divide the ticket: how, and who has nothing to do."""
+    if not store.full(me) or row["parent_id"]:
+        return ""
+    free = [someone["name"] for someone in store.people(db) if someone["telegram_id"] and not someone["role"] and not store.open_count(db, someone["id"])]
+    more = f" and {len(free) - 8} more" if len(free) > 8 else ""
+    return "\n\nTo divide it, say who does what." + (f"\nFree now: {', '.join(free[:8])}{more}." if free else "")
+
+
 async def clear_question(context: Context, me: sqlite3.Row, ticket_id: int) -> None:
     db = context.bot_data["db"]
     held = store.card(db, ticket_id, me["id"])
@@ -1106,7 +1185,7 @@ async def on_button(update: Update, context: Context) -> None:
     elif action == "change":
         await quietly(query.answer())
         mine = row["owner_id"] == me["id"]
-        await ask(context, me, row["id"], f"{CHANGE} Say it or type it.", "Give it to Meera" if mine else "Pin 40, not 14")
+        await ask(context, me, row["id"], f"{CHANGE} Say it or type it.{dividing(db, me, row)}", "Give it to Meera" if mine else "Pin 40, not 14")
 
 
 async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, action: str) -> None:
@@ -1114,7 +1193,10 @@ async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, a
     db, is_draft = context.bot_data["db"], row["status"] == "draft"
     if action == "edit":
         await quietly(query.answer())
-        await ask(context, me, row["id"], f"{CHANGE} Say it or type it.", "Pin 40, not 14")
+        if parts_waiting(row):
+            await ask(context, me, row["id"], f"{CHANGE} Name the subticket by its number.", "The second one is for Meera")
+        else:
+            await ask(context, me, row["id"], f"{CHANGE} Say it or type it.{dividing(db, me, row)}", "Pin 40, not 14")
         return
     if action == "cancel":
         store.update(db, row["id"], **({"status": "cancelled"} if is_draft else {"revision": None}))
@@ -1126,25 +1208,38 @@ async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, a
         await deliver(context)
         return
 
-    owner = None
+    owner, parts, made = None, parts_waiting(row), []
     if is_draft:
         ticket = tk.Ticket.model_validate_json(row["ticket"])
-        owner = store.owner_for(db, me, ticket.owner)
+        owner = main_owner(db, me, ticket, parts)
         if wish := suggested(db, me, ticket, owner):
             store.update(db, row["id"], ticket=ticket.model_copy(update={"details": f"{ticket.details}\n\nSuggested person: {wish}".strip()}).model_dump_json())
         try:
-            if not store.confirm(db, row["id"]):
-                return
+            with db:
+                if not store.confirm(db, row["id"]):
+                    return
+                made = store.add_parts(db, row["id"], parts, me["id"])
         except store.NotAllowed as error:
             await quietly(query.answer(str(error), show_alert=True))
             return
     else:
         revision = json.loads(row["revision"])
-        store.update(db, row["id"], revision=None)
-        store.edit(db, row["id"], tk.Ticket.model_validate_json(revision["ticket"]), me["id"], revision["said"])
+        try:
+            with db:
+                store.update(db, row["id"], revision=None)
+                store.edit(db, row["id"], tk.Ticket.model_validate_json(revision["ticket"]), me["id"], revision["said"])
+                made = store.add_parts(db, row["id"], parts, me["id"])
+        except store.NotAllowed as error:
+            await quietly(query.answer(str(error), show_alert=True))
+            return
     said, alert = ("Saved", False) if not is_draft else ("Saved. Who should do it?", False)
     if owner:
         said, alert = await hand_over(context, me, row["id"], owner)
+    if made:
+        reached = [part for part in made if part["owner_id"] and store.person(db, part["owner_id"])["telegram_id"]]
+        said, alert = f"Sent {len(reached)} of {len(made)} subtickets", len(reached) < len(made)
+        if alert:
+            said += ". The messages below say what is missing for the others."
     await clear_question(context, me, row["id"])
     if await delete_voice_notes(context, me, row["id"]):
         said, alert = f"{said}. I couldn't delete a voice note, so please delete it yourself.".replace("..", "."), True

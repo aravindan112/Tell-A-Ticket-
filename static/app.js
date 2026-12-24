@@ -978,7 +978,7 @@ function openForm(ticket, main) {
     field("Details", h("textarea", { name: "details", maxlength: 8000, rows: 6 }, ticket?.details || "")),
     h(".pair",
       field("Owner", h("select", { name: "owner", required: data.me.role === "manager" || !!person(ticket?.owner)?.active }, !only && h("option", { value: "" }, "Nobody yet"), team)),
-      field("Priority", h("select", { name: "priority" }, priorityOptions(ticket)))),
+      field("Priority", h("select", { name: "priority" }, priorityOptions(ticket || main)))),
     h(".pair",
       field("Due", h("input", { name: "due", type: "date", value: ticket?.due || "" })),
       field("Program", programField((ticket || main)?.project || ""))),

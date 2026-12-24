@@ -398,3 +398,144 @@ def test_a_slip_in_the_word_file_does_not_break_every_note(monkeypatch, tmp_path
     file.write_bytes("\ufeffHarrier = hairier\n= stray\n!\n---\n   \nKestrel = kes trail, -\n".encode())
     monkeypatch.setattr(tk, "VOCAB_FILES", [file])
     assert tidy("A stray hairier and the kes trail - today", load_words([]))[0] == "A stray Harrier and the Kestrel - today"
+
+
+# --- one note, several tickets ----------------------------------------------
+
+TEAM = Words(["Meera Iyer", "Rohith Nair", "Nikhil P"], [], [], [], {})
+
+
+@pytest.fixture
+def split_note(monkeypatch):
+    """`split_note(answers, said, ...)`: what `divide` makes of a note when the model sorts its lines like this."""
+
+    def run(answers, said, before=[], sent=False):
+        run.asked, run.written = [], []
+
+        def ask(seconds, **request):
+            run.asked.append(request)
+            keys = request["format"]["required"]
+            assert len(keys) == len(answers.split()), request["messages"][1]["content"]
+            return type("Answer", (), {"json": lambda self: {"message": {"content": json.dumps(dict(zip(keys, answers.split())))}}})()
+
+        def write(source, words, today, speaker, before=None, correction=""):
+            run.written.append(correction or source)
+            text = before.title if before else source.split(".")[0]
+            return Ticket(title=text, details=f"{before.details} {correction}" if before else source, owner=before and before.owner, project_code=None, priority=None, due_date=None)
+
+        monkeypatch.setattr(tk, "_ask_model", ask)
+        monkeypatch.setattr(tk, "write_ticket", write)
+        return tk.divide(said, TEAM, date(2026, 12, 24), "Lead", before, sent)
+
+    return run
+
+
+def waiting(*owned):
+    return [tk.Part(said=text, ticket=Ticket(title=text, details=f"{text}.", owner=owner, project_code=None, priority=None, due_date=None)) for owner, text in owned]
+
+
+@pytest.mark.parametrize(
+    "said, on_new, on_sent",
+    [
+        ("Fix the clock, with three subtickets for Meera, Rohith and Nikhil.", True, True),
+        ("Split it into two parts.", True, True),
+        ("Meera checks the pins and Rohith writes the driver.", False, True),
+        ("Meera checks the pins and tells Meera Iyer.", False, False),  # one person, twice
+        ("Pin 40, not 14.", False, False),
+    ],
+)
+def test_only_a_note_that_may_divide_a_ticket_is_sorted(said, on_new, on_sent):
+    assert (tk.may_divide(said, TEAM, False), tk.may_divide(said, TEAM, True)) == (on_new, on_sent)
+
+
+def test_a_long_sentence_is_cut_where_the_next_person_begins():
+    said = "Meera checks the pins at 3.3 volts, and Rohith writes the driver, then Nikhil tests the FIFO and the clock. He starts today."
+    assert tk.spoken_lines(said, TEAM) == ["Meera checks the pins at 3.3 volts.", "Rohith writes the driver.", "Nikhil tests the FIFO and the clock.", "He starts today."]
+
+
+@pytest.mark.parametrize(
+    "said, told",
+    [
+        ("Rohith writes the UART driver.", "Rohith, write the UART driver."),
+        ("Nikhil P fixes the CDC and carries it over.", "Nikhil P, fix the CDC and carry it over."),
+        ("Meera has to close timing.", "Meera, close timing."),
+        ("Meera should not touch the pins.", "Meera should not touch the pins."),
+        ("Meera is on leave.", "Meera is on leave."),
+        ("Meera, check the buffers and the pins.", "Meera, check the buffers and the pins."),
+    ],
+)
+def test_work_for_someone_reads_as_an_instruction_to_them(said, told):
+    assert tk._told(said, tk._first_names(TEAM)) == told
+
+
+def test_each_subticket_is_written_from_its_own_lines_only(split_note):
+    said = "The receiver has to work, high priority. Meera checks pin 14. It must hold 3.3 volts. Rohith writes the driver. All of them report to me. Please create subtickets."
+    divided = split_note("main new same new all talk", said)
+    assert divided.main == "The receiver has to work, high priority." and divided.unclear == []
+    assert split_note.written == ["Meera, check pin 14. It must hold 3.3 volts. All of them report to me.", "Rohith, write the driver. All of them report to me."]
+    assert [part.ticket.owner for part in divided.parts] == ["Meera", "Rohith"]  # each line starts with who does it
+    assert "pin 14" in divided.parts[0].said and "pin 14" not in divided.parts[1].said
+
+
+def test_a_line_that_fits_nowhere_is_shown_and_not_dropped(split_note):
+    divided = split_note("new new talk", "Meera checks pin 14 with subtickets. Rohith writes the driver. The old bench supply trips at 2 amps.")
+    assert divided.unclear == ["The old bench supply trips at 2 amps."] and len(divided.parts) == 2
+
+
+@pytest.mark.parametrize("answers, said", [("new new", "Give it to Meera. Nikhil is on leave."), ("new", "Create a ticket for Meera to check the subticket page.")])
+def test_a_note_with_nothing_to_divide_stays_one_ticket(split_note, monkeypatch, answers, said):
+    plain = Ticket(title=tk.NO_TASK, details="", owner=None, project_code=None, priority=None, due_date=None)
+    run = split_note
+    if "leave" in said:
+        monkeypatch.setattr(tk, "NO_TASK", "Nikhil is on leave")  # the writer finds no work in it
+    assert plain and run(answers, said, sent="leave" in said) == tk.Divided(said, [], [])
+
+
+@pytest.mark.parametrize(
+    "said, changed",
+    [
+        ("The second one is urgent.", 2),
+        ("Number 1 is due Friday.", 1),
+        ("The last one is for Nikhil.", 3),
+        ("Give the driver to Nikhil.", 2),
+        ("Rohith should test at 115200 baud.", 2),
+    ],
+)
+def test_a_correction_finds_its_subticket_without_the_model(split_note, said, changed):
+    before = waiting(("Meera", "Check pin 14"), ("Rohith", "Write the UART driver"), (None, "Prepare the ICD"))
+    divided = split_note("", said, before)
+    assert split_note.asked == [] and divided.main == "" and divided.unclear == []
+    assert [new == old for new, old in zip(divided.parts, before)] == [n != changed for n in (1, 2, 3)]
+    assert divided.parts[changed - 1].said.startswith(f"{before[changed - 1].said}\nCorrection: ")
+
+
+def test_a_correction_can_add_remove_and_change_all_subtickets(split_note):
+    before = waiting(("Meera", "Check pin 14"), ("Rohith", "Write the UART driver"))
+    assert [part.ticket.title for part in split_note("", "Remove the first one.", before).parts] == ["Write the UART driver"]
+    added = split_note("", "Add one more for Nikhil, test the FIFO.", before)
+    assert added.parts[:2] == before and split_note.written == ["Nikhil, test the FIFO."] and added.parts[2].ticket.owner == "Nikhil"
+    everyone = split_note("all", "All of them are due Friday.", before)
+    assert split_note.written == ["It are due Friday."] * 2 and len(everyone.parts) == 2
+
+
+def test_a_correction_for_a_subticket_that_does_not_exist_changes_nothing(split_note):
+    before = waiting(("Meera", "Check pin 14"), ("Rohith", "Write the UART driver"))
+    divided = split_note("", "The seventh one is urgent.", before)
+    assert divided == tk.Divided("", before, ["The seventh one is urgent."]) and split_note.written == []
+
+
+def test_what_was_unclear_goes_once_a_subticket_covers_it():
+    parts = waiting(("Meera", "Check the bench supply at 2 amps"))
+    assert tk.still_open(["The bench supply trips at 2 amps.", "The chamber is booked on Monday morning."], parts) == ["The chamber is booked on Monday morning."]
+
+
+def test_naming_the_old_owner_in_an_edit_only_changes_the_owner(monkeypatch):
+    team = Words(["Meera", "Lavanya"], ["K7", "ATE", "self-cal"], ["K7"], [], {})
+    monkeypatch.setattr(tk, "_written", lambda messages: make(owner="Lavanya", details="It is for Lavanya, not Meera."))
+    after = tk.write_ticket(HEARD, team, date(2026, 12, 23), "Lead", make(), "It is for Lavanya, not Meera")
+    assert after == make(owner="Lavanya") and edit_gaps(make(), "It is for Lavanya, not Meera", after, team) == ([], [])
+
+
+def test_a_new_number_the_model_forgot_is_written_down(monkeypatch):
+    after = write(monkeypatch, make(), HEARD, make(), "Make it pin 40")
+    assert "40" in after.title + after.details

@@ -1,5 +1,6 @@
 """Voice note -> transcript -> ticket -> check. Runs entirely on this PC; no Telegram code here."""
 
+import json
 import logging
 import os
 import re
@@ -492,6 +493,255 @@ def settle(ticket: Ticket, today: date) -> str:
     return " ".join(filter(None, kept)) or ticket.details
 
 
+# --- one note, several tickets ----------------------------------------------
+# An admin divides a ticket by saying who does what. The model only says which line belongs to which subticket, never what it
+# says. Each subticket is then written from its own lines, with the same checks as any other ticket.
+
+SUBTICKET = r"sub[- ]?(?:ticket|task)s?"
+_THINGS = rf"(?:{SUBTICKET}|tickets?|tasks?|parts?|pieces?)"
+_SPLIT_IT = r"\b(?:split|divide|break) (?:it|this|them|(?:this|the) (?:ticket|task|work|job))\b"
+_NTH = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth".split()
+_ANY_NTH = rf"(?:{'|'.join(_NTH)}|last)"
+_SEVERAL = r"\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|some|several|a few|a couple of"
+# "the third one", "number 3", "subticket three": one that is in the list already
+_POINTER = re.compile(
+    rf"\b(?:the )?(?P<nth>{_ANY_NTH}) (?:one\b|{_THINGS}\b|(?=(?:is|should|must|will|needs?|goes)\b))"
+    rf"|\b(?:number|{SUBTICKET}|ticket) (?:number )?(?P<n>\d+|{'|'.join(name for name in COUNT if len(name) > 1)})\b",
+    re.I,
+)
+# what only introduces a subticket: "The first one is for", "Add one more for", "Subticket for"
+_OPENING = re.compile(
+    rf"^(?:(?:please|also|now|okay|and|then) )*(?:(?:create|make|add|give) )?(?:(?:the|an?|one) )?(?:(?:{_ANY_NTH}|next|other|another|new|separate|more)\b ?)?"
+    rf"(?:one more|one|another(?= for\b)|{_THINGS})\b,? ?(?:(?:is|goes|will be|should be) )?(?:(?:for|to) )?[,:]? ?|^(?:{_ANY_NTH}|next|then)(?:ly)?\b[,:]? ?",
+    re.I,
+)
+# asking for subtickets, inside a line about the main ticket: "... with four subtickets"
+_ASKED = re.compile(rf"(?:[,;]? ?\b(?:and|then|also))* ?{_SPLIT_IT}(?: (?:up|down))?(?: into (?:(?:{_SEVERAL}|separate|different|smaller) )*{_THINGS})?\b|[,;]?(?: ?\b(?:and|with|into|in|has|have|create|make|add|then|it|under|also))* ?\b(?:(?:{_SEVERAL}|the|these|following|separate|different)\b ?)*{SUBTICKET}\b(?: (?:for|under|of) (?:it|this|that|them)\b)?", re.I)
+_TALK = rf"\b(?:{SUBTICKET}|tickets?|tasks?|split|divide|break|into|up|down|create|add|more|follow(?:s|ing)|here|there|them|detail(?:s|ed)?|separate|different|under|main|pieces?|parts?|{_SEVERAL})\b"
+_EVERY = r"\b(?:all|each|every(?:one|body)?|both)\b(?: (?:one )?of (?:them|these|those|you)\b)?(?: (?:the )?(?:\w+ )?sub[- ]?tickets?\b)?"
+_MAIN = rf"\b(?:main|whole|overall|entire|original|parent)\b"
+
+
+class Part(BaseModel):
+    """A subticket that is not sent yet."""
+
+    said: str
+    ticket: Ticket
+    missing: list[str] = []
+    invented: list[str] = []
+
+
+class Divided(NamedTuple):
+    main: str  # what was said about the ticket itself
+    parts: list[Part]
+    unclear: list[str]  # lines that belong to nothing in particular
+
+
+_TOLD = r",? (?:will|should|must|shall|can|has to|needs to|have to|is going to|to)(?! not\b)(?: also)?"
+_OBJECT = r"(?=(?:the|an?|its?|all|that|this|them|every|each|his|her|their|our)\b)"
+_NOBODY = r"(?:someone|somebody|anyone|anybody|whoever)\b"
+
+
+def _first_names(words: Words) -> str:
+    names = {part for name in words.names for part in (name, name.split()[0])}
+    return "|".join(sorted(map(re.escape, names), key=len, reverse=True)) or "(?!)"
+
+
+def _told(line: str, names: str) -> str:
+    """"Meera should close timing" and "Meera closes timing" as an instruction to her: "Meera, close timing"."""
+
+    def verb(m: re.Match) -> str:
+        does = m["does"]
+        return m["before"] + (does[:-3] + "y" if re.search("[a-z]{2}ies$", does) else does[:-2] if re.search("(?:sh|ch|x|ss|zz|o)es$", does) else does[:-1])
+
+    told = re.sub(rf"^({names}|{_NOBODY}){_TOLD} ", r"\1, ", line, flags=re.I)
+    if told == line:
+        told = re.sub(rf"^(?P<before>(?:{names}) )(?!(?:is|was|has|needs|wants|knows|says|thinks|always)\b)(?P<does>[a-z]+[^\Ws]s)(?= )", verb, line, flags=re.I)
+        if told != line:
+            told = re.sub(rf"(?P<before>\band )(?P<does>[a-z]+[^\Ws]s)(?= {_OBJECT})", verb, re.sub(rf"^({names}) ", r"\1, ", told, flags=re.I))
+    return told
+
+
+def may_divide(said: str, words: Words, sent: bool) -> bool:
+    """Worth asking the model. A new note must say "subtickets"; on a ticket that is there already, giving work to two people is enough."""
+    if re.search(rf"\b{SUBTICKET}\b", said, re.I) or re.search(rf"{_SPLIT_IT}[^.]*\b(?:{_SEVERAL})\b", said, re.I):
+        return True
+    return sent and len({name.split()[0].lower() for name in re.findall(rf"\b(?:{_first_names(words)})\b", said, re.I)}) > 1
+
+
+def spoken_lines(said: str, words: Words) -> list[str]:
+    """Sentences, cut again wherever someone else or the next subticket begins. Cutting too often does no harm."""
+    start = rf"(?:{_first_names(words)})\b|(?:the |a )?(?:{_ANY_NTH}|next|another|one more) (?:one|{_THINGS})\b|(?:the |a )?{_ANY_NTH} (?:is|should|must|will)\b|one (?:is )?(?:for|to)\b|(?:a )?{SUBTICKET}\b"
+    cut = re.compile(rf"(?:[,;:]|\b(?:and|then|while|but)\b)[\s,]*(?:(?:and|then|also|while) )*(?={start})", re.I)
+    lines = []
+    for sentence in _sentences(said):
+        at = 0
+        for m in cut.finditer(sentence):
+            if len(re.findall(r"\w+", sentence[at : m.start()])) > 2:
+                lines.append(sentence[at : m.start()])
+                at = m.start()
+        lines.append(sentence[at:])
+    lines = [re.sub(r"^(?:[\s,;:]+|(?:and|then|while|but)\b)+", "", line, flags=re.I).strip(" ,;:") for line in lines]
+    return [_capital(line) if line[-1] in ".!?" else f"{_capital(line)}." for line in lines if re.search(r"\w", line)]
+
+
+SORT_NEW = """You sort the lines of a spoken note. A team lead divides one main ticket into subtickets, each done by one engineer. For every line, answer:
+- "new": a piece of work starts here for an engineer who had none in this note yet, or the next item of a list of work. This starts a subticket.
+- "same": it goes on about the work of the line before, for the same engineer: more detail, a reason, a condition, or "he", "she", "also".
+- "all": it holds for every subticket: "all of them", "each", "everyone".
+- "main": it describes the whole job, before it is divided: what it is, its program, priority or deadline.
+- "talk": no work in it: a greeting, thanks, or only asking for subtickets.
+A person who is only to be asked, told or helped does not start a subticket.
+
+Example:
+Line 1: We have to ship the radio by March, high priority.
+Line 2: Split it up.
+Line 3: Ravi tests the amplifier at 5 watts.
+Line 4: He should ask Priya for the cable.
+Line 5: Priya writes the boot code.
+Line 6: Arjun lays out the board.
+Line 7: It must fit the old case.
+Line 8: Everyone reports on Fridays.
+Line 9: Thank you.
+Answer: 1 main, 2 talk, 3 new, 4 same, 5 new, 6 new, 7 same, 8 all, 9 talk"""
+SORT_CHANGE = """A team lead divided a main ticket into the subtickets below. They are not sent yet, and the lead says what to change. For every line, answer:
+- a number: the subticket it changes. Find it by its work or its engineer: "give the driver to Asha" is about the subticket whose work is the driver.
+- "new": it adds a subticket for work that is not in the list.
+- "same": it goes on about the subticket of the line before.
+- "all": it holds for every subticket.
+- "main": it is about the main ticket.
+- "unclear": it fits none of these, or several subtickets at once.
+
+Subtickets:
+{parts}"""
+
+
+def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
+    """For each line the number of its subticket, or "all", "main", "talk" or "unclear"."""
+    known: dict[int, str] = {}
+    for i, line in enumerate(lines):
+        only_talk = not re.sub(rf"{_TALK}|{FIELD_WORDS}|{FILLER}|\W|_", "", line, flags=re.I)
+        if not parts:
+            if only_talk:
+                known[i] = "talk"
+            elif re.match(_NOBODY, line, re.I):  # "someone should prepare the ICD"
+                known[i] = "new"
+            continue
+        if re.match(r"(?:(?:please|also|and) )*(?:add|create|make)\b.*\b(?:for|one|new|another|more)\b", line, re.I) or re.match(r"(?:one more|another)\b", line, re.I):
+            known[i] = "new"
+        elif m := _POINTER.search(line):
+            said = (m["nth"] or m["n"]).lower()
+            n = len(parts) if said == "last" else _NTH.index(said) + 1 if said in _NTH else _count(said)
+            known[i] = str(n) if 0 < n <= len(parts) else "unclear"
+        elif re.search(_MAIN, line, re.I):
+            known[i] = "main"
+        elif m := re.match(rf"({_first_names(words)})(?:'s)?\b", line, re.I):  # "Nikhil should test at 300 MHz"
+            named = m[1].split()[0].lower()
+            theirs = [n for n, part in enumerate(parts, 1) if (part.ticket.owner or "").lower().split()[:1] == [named]]
+            if len(theirs) == 1:
+                known[i] = str(theirs[0])
+        if i not in known and not re.search(_EVERY, line, re.I):  # "give the driver to Asha": the one whose work is the driver
+            about = {word for word in _content(re.sub(rf"\b(?:{_first_names(words)})\b|{FIELD_WORDS}|{FILLER}", "", line, flags=re.I))}
+            shared = [len(about & {*_content(f"{part.ticket.title} {part.ticket.details}")}) for part in parts]
+            if max(shared) and shared.count(max(shared)) == 1:
+                known[i] = str(shared.index(max(shared)) + 1)
+    answers = dict(known)
+    if len(known) < len(lines):
+        choices = [*map(str, range(1, len(parts) + 1)), "new", "same", "all", "main", "unclear" if parts else "talk"]
+        keys = [str(i) for i in range(1, len(lines) + 1)]
+        listed = "\n".join(f"{n}. {part.ticket.owner or 'Nobody yet'}: {part.ticket.title}" for n, part in enumerate(parts, 1))
+        response = _ask_model(
+            180, think=False, format={"type": "object", "properties": {key: {"enum": choices} for key in keys}, "required": keys},
+            messages=[
+                {"role": "system", "content": SORT_CHANGE.format(parts=listed) if parts else SORT_NEW},
+                {"role": "user", "content": "\n".join(f"Line {key}: {line}" for key, line in zip(keys, lines))},
+            ],
+        )  # fmt: skip
+        answers = {i: answer for i, answer in enumerate(json.loads(response.json()["message"]["content"]).values())} | known
+    where, at, last, theirs = [], "unclear" if parts else "main", len(parts), {}
+    begins = re.compile(rf"(?:(?:after that|also|later|meanwhile|finally),? )*({_first_names(words)})\b", re.I)
+    for i, line in enumerate(lines):
+        answer = answers[i]
+        if answer == "main" and parts and i not in known:
+            answer = "unclear"  # while the list is on the table, the main ticket has to be named
+        if answer == "new":
+            last += 1
+            answer = str(last)
+        elif answer == "same":
+            answer = at
+            if (m := begins.match(line)) and re.search(r"\b(?:also|after that|too|as well)\b", line, re.I):
+                answer = theirs.get(m[1].split()[0].lower(), at)  # "after that Nikhil also ...", said while Meera's was the last
+        if answer.isdigit() and (m := begins.match(_OPENING.sub("", line, count=1))):
+            theirs.setdefault(m[1].split()[0].lower(), answer)
+        if answer.isdigit() or answer in ("main", "unclear"):
+            at = answer
+        where.append(answer)
+    return where
+
+
+def _work(line: str) -> list[str]:
+    return _content(re.sub(f"{_TALK}|{FIELD_WORDS}|{FILLER}", "", line, flags=re.I))
+
+
+def still_open(lines: list[str], parts: list[Part]) -> list[str]:
+    """Lines that fitted nowhere and that no subticket covers now either."""
+    covered = " ".join(f"{part.ticket.title} {part.ticket.details}" for part in parts)
+    return [line for line in lines if len(_unsaid(_work(line), covered)) > 1]
+
+
+def _for_each(line: str) -> str:
+    """"All of them are due Friday" as one subticket would hear it. A real instruction stays as it was said."""
+    alone = re.sub(_EVERY, "It", line, flags=re.I)
+    levels = "|".join(map(_spoken_as, PRIORITIES))
+    left = re.sub(rf"{levels}|{_ANY_LEVEL}", "", DATE_PHRASES.sub("", alone), flags=re.I)
+    return line if re.search(r"\w", re.sub(FIELD_WORDS, "", left, flags=re.I)) else alone
+
+
+def divide(said: str, words: Words, today: date, speaker: str, before: list[Part] = [], sent: bool = False) -> Divided:
+    """What was said, taken apart: the ticket itself and its subtickets. `before`: those on the table, which this may change.
+    `sent`: the ticket itself is there already. Without parts, nothing was to be divided."""
+    lines = spoken_lines(said, words)
+    where = _sorted(lines, before, words)
+    told = lambda at: [line for line, answer in zip(lines, where) if answer == at]
+    everyone = told("all")
+    parts, numbers = [], sorted({int(answer) for answer in where if answer.isdigit()} | set(range(1, len(before) + 1)))
+
+    def written(own: list[str], old: Part | None = None) -> Part:
+        shared = [_for_each(line) for line in everyone]
+        if old:
+            own = [_capital(_POINTER.sub("it", line)) for line in own]
+            correction = " ".join([*own, *shared])
+            ticket = write_ticket(f"{old.ticket.title}. {old.ticket.details}", words, today, speaker, old.ticket, correction)
+            missing, invented = edit_gaps(old.ticket, correction, ticket, words)
+            return Part(said=f"{old.said}\nCorrection: {correction}", ticket=ticket, missing=missing, invented=invented)
+        clear = [_told(_capital(_OPENING.sub("", line, count=1)) or line, _first_names(words)) for line in own]
+        clear[0] = _capital(re.sub(rf"^{_NOBODY},? ", "", clear[0], flags=re.I))
+        source = " ".join([*clear, *shared])
+        ticket = write_ticket(source, words, today, speaker)
+        if not ticket.owner and (named := re.match(rf"({_first_names(words)})\b(?!'s)", clear[0], re.I)):
+            ticket.owner = named[1]  # the line starts with who does it
+        missing, invented = find_gaps(source, ticket, words)
+        return Part(said=" ".join([*own, *everyone]), ticket=ticket, missing=missing, invented=invented)
+
+    for n in numbers:
+        old, own = before[n - 1] if n <= len(before) else None, told(str(n))
+        if old and re.search(REMOVE + r"|\bcancel\b", " ".join(own), re.I) and not re.sub(
+            rf"{REMOVE}|\bcancel\b|{_POINTER.pattern}|{_TALK}|{FIELD_WORDS}|{FILLER}|\b(?:{_first_names(words)})(?:'s)?\b|\W", "", " ".join(own), flags=re.I):  # fmt: skip
+            continue
+        parts.append(old if old and not own and not everyone else written(own, old))
+    main = " ".join(told("main"))
+    if not before:
+        main = re.sub(r"\s+([.,])", r"\1", _ASKED.sub("", main)) if parts else ""
+        main = _capital(re.sub(r"^(?:please )?(?:create|make|raise|open|write) (?:an?|the|one)(?: new| main)? ticket (?:for|to|about) ", "", main, flags=re.I))
+        named = {part.ticket.owner for part in parts} - {None}
+        plain = not re.search(rf"\b{SUBTICKET}\b|{_SPLIT_IT}", said, re.I)
+        # "give it to Meera, Nikhil is on leave" names two people and divides nothing
+        if not main and len(parts) == 1 and not sent or plain and (len(named) < 2 or any(part.ticket.title == NO_TASK for part in parts)):
+            return Divided(said, [], [])
+    unclear = told("unclear") + [line for line in told("talk") if len(_work(line)) > 1]
+    return Divided(main if parts or before else said, parts, unclear)
+
+
 # --- check that nothing was lost or invented --------------------------------
 
 UNITS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
@@ -604,7 +854,7 @@ def edit_gaps(before: Ticket, correction: str, after: Ticket, words: Words) -> t
     if re.search(REMOVE, correction, re.I):
         vanished = [word for word in vanished if word[0] != "“"]
     # "make the title shorter" isn't something to write down, nor is the old priority in "it's not P1, it's P0"
-    not_added = [word for word in not_added if word[0] != "“" and word != before.priority]
+    not_added = [word for word in not_added if word[0] != "“" and word != before.priority and word not in (before.owner or "").split()]
     _, invented = find_gaps(f"{old}\n{correction}", after, words)
     said, was = _numbers(correction), _numbers(old)
     # "pin 40, not 14": the 14 is meant to go, and so is the "not"
@@ -656,7 +906,7 @@ def _unsaid(words: list[str], said: str) -> list[str]:
 
 
 FIELD_WORDS = (  # what people say around a priority, a date or a name
-    r"\b(?:and|so|the|an?|it|its|it's|this|that|is|are|be|to|by|on|for|of|with|as|at|in|make|set|change|move|mark|give|assign|put|keep|due|dates?|deadline|priority|level"
+    r"\b(?:(?:this|that) one|and|so|the|an?|it|its|it's|this|that|is|are|be|to|by|on|for|of|with|as|at|in|make|set|change|move|mark|give|assign|put|keep|due|dates?|deadline|priority|level"
     r"|owner|should|must|will|needs?|do|done|finish(?:ed)?|completed?|please|instead|now|okay|ok|hi|hello|hey|good (?:morning|afternoon|evening)|thanks?|you|know|um+|uh+)\b"
 )
 # the model may leave these out, but only the model: "the receiver, no sorry, the transmitter" needs its "no sorry"
@@ -693,7 +943,10 @@ def _capital(text: str) -> str:
 def in_their_words(source: str, ticket: Ticket, words: Words, today: date, before: Ticket | None = None, correction: str = "") -> Ticket:
     """The last word on the text: if the model lost or added anything, the ticket says what the speaker said instead."""
     if before:
-        if _only_fields(re.sub(EXTEND, "", correction, flags=re.I) if _moves(correction, before, ticket) else correction, ticket, today):
+        fields = re.sub(EXTEND, "", correction, flags=re.I) if _moves(correction, before, ticket) else correction
+        if before.owner and ticket.owner != before.owner:  # "for Lavanya, not Rohith"
+            fields = re.sub(rf",? ?\b(?:not|instead of|rather than|from) (?:{'|'.join(map(re.escape, [before.owner, *before.owner.split()]))})\b", "", fields, flags=re.I)
+        if _only_fields(fields, ticket, today):
             return ticket.model_copy(update={"title": before.title, "details": before.details})
     if not before:
         ticket = ticket.model_copy(update={"details": as_said(ticket.details, ticket, today), "title": _capital(ticket.title)})
@@ -704,7 +957,8 @@ def in_their_words(source: str, ticket: Ticket, words: Words, today: date, befor
     if before:
         # "make it pin 40" is meant to push out one number, and "remove..." anything
         new = _numbers(correction).keys() - _numbers(f"{before.title}\n{before.details}").keys()
-        missing = [] if re.search(REMOVE, correction, re.I) else missing[len(new) :]
+        lost = [word for word in missing if _numbers(word).keys() & new]
+        missing = [] if re.search(REMOVE, correction, re.I) else lost + [word for word in missing if word not in lost][len(new) :]
     if missing or invented:
         own = as_said(correction if before else source, ticket, today)
         own = settle(ticket.model_copy(update={"details": own, "priority": None if before else ticket.priority}), today)

@@ -1369,6 +1369,141 @@ def test_an_engineer_with_a_main_ticket_is_not_told_who_does_the_rest(with_lead)
     assert list(card.buttons) == ["Done"]
 
 
+
+def part(title, owner=None, **more):
+    fields = dict(title=title, project_code=None, owner=owner, priority=None, due_date=None, details=f"{title} on the bench.")
+    return bot.tk.Part(said=f"said: {title}", ticket=Ticket(**(fields | more)))
+
+
+@pytest.fixture
+def dividing(with_lead, monkeypatch):
+    """`dividing.next` is what a note will be taken apart into; `dividing.divided` is what was asked. Lata has ticket #1."""
+    with_lead.divided = []
+    with_lead.next = bot.tk.Divided("", [part("Test the FIFO", "Meera"), part("Write the driver", "Anand", priority="P0")], [])
+
+    def divide(said, words, today, speaker, before=[], sent=False):
+        with_lead.divided.append((said, before, sent))
+        return with_lead.next
+
+    monkeypatch.setattr(bot.tk, "divide", divide)
+    return with_lead
+
+
+WHO_DOES_WHAT = "Meera tests the FIFO and Anand writes the driver"
+
+
+def say_who(chat, words=WHO_DOES_WHAT):
+    chat.tap("Edit", chat.last(LATA), LATA)
+    chat.text(words, chat.last(LATA), LATA)
+    return chat.last(LATA)
+
+
+def subtickets(chat):
+    return chat.db.execute("SELECT * FROM tickets WHERE parent_id IS NOT NULL ORDER BY id").fetchall()
+
+
+def test_a_lead_divides_a_ticket_by_saying_who_does_what(dividing):
+    before, told = dividing.row()["ticket"], len(dividing.to(MEERA))
+    dividing.tap("Edit", dividing.last(LATA), LATA)
+    assert "To divide it, say who does what.\nFree now: Meera." in dividing.last(LATA).text  # Anand has not joined
+    dividing.text(WHO_DOES_WHAT, dividing.last(LATA), LATA)
+    card = dividing.last(LATA)
+    assert dividing.divided == [(WHO_DOES_WHAT, [], True)]
+    assert list(card.buttons) == ["Send 2 subtickets", "Edit", "Discard"]
+    for line in ("➕ 2 subtickets, not sent yet", "1. Test the FIFO\n👤 Meera (nothing open)", "2. Write the driver\n👤 Anand (nothing open) · 🔴 P0 Critical", "The subtickets get the same priority, P1 High"):
+        assert line in card.text
+    assert subtickets(dividing) == [] and len(dividing.to(MEERA)) == told  # nothing before the tap
+
+    dividing.tap("Send 2 subtickets", card, LATA)
+    first, second = subtickets(dividing)
+    assert [(row["status"], row["parent_id"], store.name(dividing.db, row["owner_id"]), Ticket.model_validate_json(row["ticket"]).priority) for row in (first, second)] == [
+        ("assigned", 1, "Meera", "P1"), ("assigned", 1, "Anand", "P0")]  # fmt: skip
+    assert dividing.row()["ticket"] == before and dividing.row()["revision"] is None and owner(dividing) == "Lata"
+    hers = dividing.last(MEERA)
+    assert first_line(hers) == "🔔 New from Lata: K7 · P1 High" and list(hers.buttons) == ["Start"]
+    assert "Test the FIFO" in hers.text and "subticket" not in hers.text and "#1" not in hers.text and "driver" not in hers.text
+    assert "Sent 1 of 2 subtickets" in dividing.toast  # Anand has no Telegram yet
+    assert any("t.me/" in text and "Anand" in text for text in dividing.see(LATA))
+    assert any("0 of 2 subtickets done" in text and "Lata" not in first_line(entry) for text, entry in zip(dividing.see(LATA), dividing.bot.visible(LATA)))
+
+
+def test_the_list_can_be_changed_before_it_is_sent(dividing):
+    say_who(dividing)
+    old = dividing.next.parts
+    dividing.next = bot.tk.Divided("", [old[0], part("Write the driver", "Meera")], [])
+    dividing.tap("Edit", dividing.last(LATA), LATA)
+    assert "Name the subticket by its number" in dividing.last(LATA).text
+    dividing.text("The second one is for Meera", dividing.last(LATA), LATA)
+    assert dividing.divided[-1] == ("The second one is for Meera", old, True)
+    dividing.tap("Send 2 subtickets", dividing.last(LATA), LATA)
+    assert [store.name(dividing.db, row["owner_id"]) for row in subtickets(dividing)] == ["Meera", "Meera"]
+    assert dividing.toast == "Sent 2 of 2 subtickets"
+
+
+def test_a_discarded_list_leaves_the_ticket_as_it_was(dividing):
+    before, told = dividing.row()["ticket"], len(dividing.to(MEERA))
+    say_who(dividing)
+    dividing.tap("Discard", dividing.last(LATA), LATA)
+    assert subtickets(dividing) == [] and dividing.row()["ticket"] == before and len(dividing.to(MEERA)) == told
+    assert list(dividing.last(LATA).buttons) == ["Start", "Edit"]
+
+
+def test_the_bot_asks_who_does_a_subticket_nobody_was_named_for(dividing):
+    dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Meera"), part("Prepare the ICD"), part("Fix the clock", "Zubin")], [])
+    card = say_who(dividing)
+    assert "⚠️ Nobody named, so I'll ask" in card.text and "⚠️ I can't tell who “Zubin” is, so I'll ask" in card.text
+    dividing.tap("Send 3 subtickets", card, LATA)
+    assert [row["status"] for row in subtickets(dividing)] == ["assigned", "new", "new"] and "Sent 1 of 3" in dividing.toast
+    asking = [entry for entry in dividing.bot.visible(LATA) if "Meera (1 open)" in entry.buttons]
+    assert len(asking) == 2
+    dividing.tap("Meera (1 open)", asking[0], LATA)
+    assert [row["status"] for row in subtickets(dividing)].count("assigned") == 2
+
+
+def test_a_line_that_fits_no_subticket_is_shown_before_sending(dividing):
+    dividing.next = dividing.next._replace(unclear=["The chamber is booked on Monday morning."])
+    assert "⚠️ In none of the subtickets: The chamber is booked on Monday morning." in say_who(dividing).text
+    dividing.next = bot.tk.Divided("", dividing.next.parts, ["Give that to Meera."])
+    dividing.tap("Edit", dividing.last(LATA), LATA)
+    dividing.text("Give that to Meera", dividing.last(LATA), LATA)
+    assert "I don't know which subticket you mean" in dividing.last(LATA).text and subtickets(dividing) == []
+
+
+def test_one_note_makes_a_ticket_and_its_subtickets(dividing):
+    dividing.next = dividing.next._replace(main="The receiver has to work.")
+    dividing.heard, dividing.ticket.owner = "The receiver has to work. Make subtickets: Meera tests the FIFO, Anand writes the driver.", None
+    dividing.voice(who=LATA)
+    card = dividing.last(LATA)
+    assert dividing.asked[-1][0] == "The receiver has to work." and dividing.divided[-1][2] is False  # its writer never sees the rest
+    assert list(card.buttons) == ["Send 2 subtickets", "Edit", "Cancel"] and "The main ticket stays with you, as you named nobody for it." in card.text
+    dividing.tap("Send 2 subtickets", card, LATA)
+    assert owner(dividing, 2) == "Lata" and [row["parent_id"] for row in subtickets(dividing)] == [2, 2]
+
+
+def test_only_an_admin_divides_and_only_a_main_ticket(dividing):
+    dividing.heard = "Make two subtickets: Meera tests the FIFO, Anand writes the driver."
+    dividing.voice(who=MOHAN)  # a project manager
+    assert dividing.divided == [] and "subtickets" not in dividing.last(MOHAN).text.split("What I heard")[0]
+    split(dividing)
+    part_id = subtickets(dividing)[0]["id"]
+    lata, row = store.by_telegram(dividing.db, LATA), store.get(dividing.db, part_id)
+    assert "divide" not in bot.dividing(dividing.db, lata, row) and bot.dividing(dividing.db, store.by_telegram(dividing.db, MOHAN), dividing.row()) == ""
+    asyncio.run(bot.draft(dividing.context, lata, part_id, WHO_DOES_WHAT))
+    assert dividing.divided == []
+
+
+def test_nothing_is_sent_when_the_main_ticket_was_closed_meanwhile(dividing):
+    card, told = say_who(dividing), len(dividing.to(MEERA))
+    store.set_status(dividing.db, 1, "cancelled", store.by_telegram(dividing.db, LATA)["id"])
+    dividing.tap("Send 2 subtickets", card, LATA)
+    assert subtickets(dividing) == [] and len(dividing.to(MEERA)) == told
+
+
+def test_twelve_long_subtickets_still_fit_in_one_message(dividing):
+    dividing.next = bot.tk.Divided("", [part(f"Part {n} " + "x" * 150, "Meera", details="Long <b>& odd</b> details. " * 60) for n in range(12)], ["y" * 900])
+    card = say_who(dividing, WHO_DOES_WHAT + " and more" * 400)
+    assert len(card.text) <= 4096 and "12. Part 11" in card.text and "Send 12 subtickets" in card.buttons
+
 def test_a_long_list_of_subtickets_shows_only_what_is_left(with_lead):
     for _ in range(12):
         split(with_lead)
