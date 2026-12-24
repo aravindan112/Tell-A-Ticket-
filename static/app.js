@@ -165,11 +165,14 @@ const since = (iso) => h("time", { "data-at": iso }, ago(iso));
 
 const TINTS = ["#0a8272", "#4a68b8", "#b1541a", "#2f7f9e", "#7a5fa8", "#5d7d2c"];
 
+const initials = (name) => name.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase();
+/** One person in a menu. The face is drawn by the style sheet, so a phone's own list shows only the words. */
+const personOption = ({ id, name }, selected, more = "") => h("option", { value: id, selected, "data-face": initials(name), style: { "--tone": TINTS[id % TINTS.length] } }, name + more);
+
 function face(id, className = "") {
   if (!id) return h("span.face.none", { class: className, "data-tip": "Nobody yet" }, "?");
   const name = nameOf(id);
-  const letters = name.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase();
-  return h("span.face", { class: className, style: { "--tone": TINTS[id % TINTS.length] }, "data-tip": name, "aria-label": name, role: "img" }, letters);
+  return h("span.face", { class: className, style: { "--tone": TINTS[id % TINTS.length] }, "data-tip": name, "aria-label": name, role: "img" }, initials(name));
 }
 
 /** Program and priority as one label, such as "ORION | P0 Critical". */
@@ -251,7 +254,7 @@ function shown() {
 /** For a project manager, above the filters: only what they raised, or everything. */
 function viewSwitch() {
   const choice = (all, text) => h("button", { "aria-pressed": String(!!place().all === all), "data-id": `all-${all}`, onclick: () => setFilter({ all: all ? "1" : "", owner: "" }) }, text);
-  return reader() && h(".switch", { role: "group", "aria-label": "Whose tickets" }, choice(false, "My requests"), choice(true, "Everyone's"),
+  return reader() && h(".switch", h(".pick", { role: "group", "aria-label": "Whose tickets" }, choice(false, "My requests"), choice(true, "Everyone's")),
     h("span.small.soft", place().all ? "Yours are marked. The others are to read only." : "What you raised"));
 }
 
@@ -260,12 +263,12 @@ function filterBar(log = false) {
   const now = place();
   const choose = (key, all, options) =>
     h("select", { name: key, "aria-label": all, class: now[key] ? "on" : "", onchange: (event) => setFilter({ [key]: event.target.value }) },
-      h("option", { value: "" }, all), options.map(([value, text]) => h("option", { value, selected: now[key] === String(value) }, text)));
+      h("option", { value: "" }, all), options.map((one) => (one.name ? personOption(one, now[key] === String(one.id)) : h("option", { value: one[0], selected: now[key] === one[0] }, one[1]))));
   const chosen = ["owner", "project", "priority", "due", "raised", "when"].filter((key) => now[key]).length, active = chosen || now.q;
   return [viewSwitch(), h(".filters", { class: unfolded ? "open" : "" },
     h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Search tickets", "aria-label": "Search tickets", value: now.q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
     h("button.btn.fold", { "aria-expanded": String(unfolded), "aria-label": "Filters", onclick: () => { unfolded = !unfolded; draw(); } }, icon("filter"), chosen > 0 && h("span.chip.done.num", String(chosen))),
-    (data.me.admin || now.all) && choose("owner", "Anyone", [["none", "No owner"], ...data.people.map((someone) => [someone.id, someone.name])]),
+    (data.me.admin || now.all) && choose("owner", "Anyone", [["none", "No owner"], ...data.people]),
     choose("project", "Any program", [...data.projects.map((code) => [code, code]), ["none", "No program"]]),
     log && choose("when", "Any time", [["week", "This week"], ["month", "This month"], ["year", "This year"]]),
     !log && choose("priority", "Any priority", [...Object.entries(PRIORITY).map(([code, text]) => [code, `${code} ${text}`]), ["none", "Not set"]]),
@@ -735,7 +738,7 @@ function whoIsIt(stranger, free) {
   if (someone) return [h("span.is", "Already on your list: ", h("b", someone.name), known(someone)), h("button.more", { type: "button", onclick: turn({ who: "" }, "name") }, "Not them")];
   if (now.picking) return [
     h("select", { name: "who", required: true, "data-id": `who-${stranger.id}`, "aria-label": `Who is ${stranger.name}`, onchange: (event) => turn({ who: event.target.value, picking: false }, "yes")() },
-      h("option", { value: "" }, "Choose their name"), free.map((one) => h("option", { value: one.id }, `${one.name}${known(one)}`))),
+      h("option", { value: "" }, "Choose their name"), free.map((one) => personOption(one, false, known(one)))),
     h("button.more", { type: "button", onclick: turn({ picking: false }, "name") }, "They are new")];
   return [free.length > 0 && h("button.more", { type: "button", onclick: turn({ picking: true }, "who") }, "Already on your list?"),
     h("input", { name: "name", "data-id": `name-${stranger.id}`, autocomplete: "off", required: true, minlength: 2, "aria-label": "Name on tickets", "data-tip": "Write it the way you say it in a voice note", value: now.name, maxlength: 80 }), roleSelect(now.role, undefined, "Level")];
@@ -765,7 +768,7 @@ function team() {
       })),
     h(".filters", crew.people.length > 12 && h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Find a person", "aria-label": "Find a person", value: place().q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
       admins.length > 1 && h("label.row.goes", "Project managers' tickets go to", h("select", { name: "requests", onchange: async (event) => { if (await send("/api/requests-to", "PUT", { person: Number(event.target.value) || null })) say("Saved"); else event.target.value = crew.requests_to || ""; event.target.blur(); } },
-      h("option", { value: "" }, "the admin they choose"), admins.map((someone) => h("option", { value: someone.id, selected: someone.id === crew.requests_to }, someone.name))))),
+      h("option", { value: "" }, "the admin they choose"), admins.map((someone) => personOption(someone, someone.id === crew.requests_to))))),
     h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Level", "Also called", "Telegram", ""].map((label) => h("th", { style: { padding: "12px 10px" } }, label)))),
       h("tbody.plain", crew.people.filter((someone) => `${someone.name} ${someone.team} ${someone.also_called}`.toLowerCase().includes((place().q || "").toLowerCase())).map((someone) => h("tr",
         h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", someone.team)))),
@@ -824,7 +827,7 @@ async function openTicket(id) {
   if (wanted !== id) return; // they closed it or opened another one meanwhile
   if (!ticket) return void (panel.open && panel.dataset.id === String(id) && !offline && panel.close()); // it went to someone else
   const same = panel.dataset.id === String(id), reading = same && panel.open, scrolled = panel.scrollTop, fresh = JSON.stringify(ticket);
-  if (reading && (panel.dataset.shown === fresh || panel.querySelector("dl :is(select, input):focus"))) return readOpen(); // nothing new, or a menu is open: don't disturb
+  if (reading && (panel.dataset.shown === fresh || document.activeElement.closest("#panel dl :is(select, input)"))) return readOpen(); // nothing new, or a menu is open: don't disturb
   const talk = ticket.history.filter((line) => ["comment", "file"].includes(line.kind)), talked = reading ? panel.querySelectorAll(".message").length : talk.length;
   panel.dataset.shown = fresh;
   panel.dataset.id = id;
@@ -833,8 +836,8 @@ async function openTicket(id) {
   const quick = ticket.may_edit && isOpen(ticket), set = (key, read = String) => async ({ target }) => {
     if (key === "due" && target.value && target.value < "2020") return; // still typing the year
     const value = target.value ? read(target.value) : null;
-    target.blur(); // or the panel would wait for them to finish
     if (await saveFields(id, { [key]: value })) say(key === "owner" ? `#${id} is with ${nameOf(value)} now` : "Saved");
+    target.blur(); // or the panel would wait for them to finish; only now, because a menu that closes takes the keyboard back
     delete panel.dataset.shown; // what was refused goes back to what it was
     refreshPanel();
   };
@@ -924,7 +927,7 @@ async function upload(id, input) {
 
 const ownerOptions = (ticket) => data.people.filter((someone) => someone.active && (data.me.gives.includes(someone.id) || someone.id === ticket?.owner)).map((someone) => {
   const open = data.tickets.filter((one) => one.owner === someone.id && isOpen(one)).length;
-  return h("option", { value: someone.id, selected: ticket?.owner === someone.id }, `${someone.name}${data.me.admin ? ` (${open} open)` : ""}`);
+  return personOption(someone, ticket?.owner === someone.id, data.me.admin ? ` (${open} open)` : "");
 });
 const priorityOptions = (ticket) => [h("option", { value: "" }, "Not set"), ...Object.entries(PRIORITY).map(([code, text]) => h("option", { value: code, selected: ticket?.priority === code }, `${code} ${text}`))];
 
@@ -935,6 +938,19 @@ async function saveFields(id, changed) {
   const { title, details, owner, project, priority, due } = { ...latest, ...changed };
   // someone who left stays the owner of what they finished
   return send(`/api/ticket/${id}`, "PUT", { title, details, owner: person(owner)?.active ? owner : null, project, priority, due });
+}
+
+/** The programs there are, or a new one typed in. */
+function programField(now) {
+  const typed = () => h("input", { name: "project", maxlength: 40, autocomplete: "off", "aria-label": "Program", placeholder: "Name of the program" });
+  const known = [...new Set([...data.projects, now].filter(Boolean))];
+  if (!known.length) return typed();
+  const menu = h("select", { name: "project", "aria-label": "Program", onchange: () => {
+    if (menu.value !== "+") return;
+    const box = typed();
+    menu.replaceWith(box), box.focus();
+  } }, h("option", { value: "" }, "No program"), known.map((code) => h("option", { value: code, selected: code === now }, code)), h("option", { value: "+" }, "New program…"));
+  return menu;
 }
 
 /** `ticket`: one to edit. `main`: the ticket to add a subticket to. Neither: a new ticket. */
@@ -965,8 +981,7 @@ function openForm(ticket, main) {
       field("Priority", h("select", { name: "priority" }, priorityOptions(ticket)))),
     h(".pair",
       field("Due", h("input", { name: "due", type: "date", value: ticket?.due || "" })),
-      field("Program", h("input", { name: "project", maxlength: 40, list: "codes", value: (ticket || main)?.project || "" }))),
-    h("datalist", { id: "codes" }, data.projects.map((code) => h("option", { value: code }))),
+      field("Program", programField((ticket || main)?.project || ""))),
     h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", ticket ? "Save changes" : main ? "Add subticket" : "Raise ticket")))));
   const first = read();
   form.querySelector(ticket && !ticket.owner ? "[name=owner]" : "[name=title]").focus();
@@ -1068,13 +1083,13 @@ setTheme(localStorage.theme || (matchMedia("(prefers-color-scheme: dark)").match
 
 /** What a person is on, so the redrawn page can put them back there. */
 function focusKey() {
-  const on = document.activeElement;
+  const on = document.activeElement?.closest("select") || document.activeElement; // in an open menu they are on an option
   if (!on || on.closest("dialog")) return null;
   return on.dataset.id ? `[data-id="${on.dataset.id}"]` : on.id ? `#${on.id}` : on.name ? `[name="${on.name}"]` : null;
 }
 
 let stale = false; // an update is waiting until they finish with a menu or a field
-const busy = () => $("main").contains(document.activeElement) && document.activeElement.matches("form select, form input, td select");
+const busy = () => $("main").contains(document.activeElement) && !!document.activeElement.closest("form select, form input, td select");
 
 /** Redraw because of news, not because of something this person did. */
 function update() {
@@ -1269,6 +1284,16 @@ function say(text, bad = false, stay = false) {
   return toast;
 }
 
+// On a phone an open menu puts a shade over the page, so a tap there closes the menu and presses nothing underneath.
+let shaded = false;
+for (const kind of ["pointerdown", "pointerup", "mousedown", "click"]) addEventListener(kind, (event) => {
+  if (kind === "pointerdown") {
+    const on = document.activeElement; // on an option: that menu is open
+    shaded = on?.tagName === "OPTION" && !on.closest("select").contains(event.target) && matchMedia("(max-width:860px)").matches;
+  }
+  if (shaded) event.preventDefault(), event.stopPropagation();
+}, true);
+
 // tooltips, for the mouse and for the keyboard
 const hideTip = () => (tip.hidden = true);
 function showTip(event) {
@@ -1296,9 +1321,9 @@ $("panel").addEventListener("close", () => {
   if (on === document.body || $("panel").contains(on)) $("main").querySelector(`[data-id="${$("panel").dataset.id}"]`)?.focus({ preventScroll: true });
 });
 $("form").addEventListener("close", refreshPanel); // it wasn't updated while the form was over it
-$("panel").addEventListener("focusout", (event) => event.target.matches("dl :is(select, input)") && setTimeout(refreshPanel, 400)); // nor while they were in a menu
+$("panel").addEventListener("focusout", (event) => event.target.closest("dl :is(select, input)") && setTimeout(refreshPanel, 400)); // nor while they were in a menu
 addEventListener("keydown", (event) => {
-  if (event.target.matches("input,textarea,select") || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) return;
+  if (event.target.closest("input,textarea,select") || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) return;
   if (event.key === "/") event.preventDefault(), $("search")?.focus();
   if (event.key === "c" && data?.me.raises) event.preventDefault(), openForm();
 });
