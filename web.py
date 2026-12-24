@@ -8,7 +8,6 @@ import mimetypes
 import os
 import re
 import secrets
-import shutil
 import socket
 import sqlite3
 import time
@@ -23,6 +22,8 @@ from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import BaseModel, ConfigDict, Field
 
+import daily
+import guard
 import store
 from ticket import IST, Ticket
 
@@ -31,8 +32,8 @@ LINK_SECONDS = 10 * 60
 COOKIE_SECONDS = 30 * 24 * 3600
 WAIT_SECONDS = 25  # how long a page's question may stay open; tunnels and phones cut much longer ones off
 MAX_FILE = 25_000_000
+CHANGES_A_MINUTE = 35  # by one person. Fewer than the 40 the server handles at once, so nobody can keep it busy alone
 MAX_BODY = 65_536  # everything except files is a short form
-KEEP_FREE = 5_000_000_000  # a full disk would stop the bot and the backups too
 SHOWN_INLINE = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # anything else is only ever downloaded
 CODE = store.HERE  # templates and static files stay here even when tests move the data
 
@@ -114,7 +115,10 @@ def _person(db, purpose: str, text: str, seconds: int) -> tuple:
 
 
 def signed_in(request: Request, db=Depends(database)):
-    return _person(db, "cookie", request.cookies.get("who", ""), COOKIE_SECONDS)[0]
+    viewer = _person(db, "cookie", request.cookies.get("who", ""), COOKIE_SECONDS)[0]
+    if request.method != "GET" and guard.too_many(("web", viewer["id"]), CHANGES_A_MINUTE):
+        raise HTTPException(429, "That's a lot at once. Please wait a minute.")
+    return viewer
 
 
 def admin(viewer=Depends(signed_in)):
@@ -189,7 +193,7 @@ def _card(row) -> dict:
 def _version(db, person_id: int) -> str:
     """Changes whenever anything on this person's page would."""
     last = db.execute("SELECT max(id) FROM history").fetchone()[0]
-    team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, reports_to, telegram_id FROM people")]
+    team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, telegram_id FROM people")]
     asking = db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0]
     unsent = db.execute("SELECT count(*) FROM outbox WHERE sent_at IS NULL").fetchone()[0]
     news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (person_id,)).fetchone())
@@ -223,9 +227,8 @@ def _everything(db, viewer, version: str) -> dict:
     ]
     return {
         "version": version,
-        "me": {"id": viewer["id"], "name": viewer["name"], "role": viewer["role"], "admin": is_admin, "raises": store.may_raise(viewer),
-               "leads": is_admin or viewer["role"] == "lead", "gives": sorted(gives)},
-        "today": datetime.now(IST).date(), "people": team, "tickets": tickets, "recent": _recent(db, tickets), "news": _news(db, viewer, tickets),
+        "me": {"id": viewer["id"], "name": viewer["name"], "role": viewer["role"], "admin": is_admin, "raises": store.may_raise(viewer), "gives": sorted(gives)},
+        "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, tickets), "news": _news(db, viewer, tickets),
         "projects": sorted({ticket["project"] for ticket in tickets if ticket["project"]} | (set(store.words(db).projects) if store.may_raise(viewer) else set())),
         "busy": store.BUSY, "overloaded": store.OVERLOADED,
         "asking": db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0] if is_admin else 0,
@@ -307,7 +310,7 @@ def ticket(ticket_id: int, db=Depends(database), viewer=Depends(signed_in)):
     return {
         **card, "tells": tells, "said": row["source"], "history": [dict(line) for line in history], "undelivered": undelivered or None,
         "subtickets": [other for other in others if other["parent"] == ticket_id],
-        "may_edit": store.may_edit(db, viewer, row), "may_cancel": store.may_cancel(viewer, row), "may_split": store.may_split(viewer, row),
+        "may_edit": store.may_edit(viewer, row), "may_split": store.may_split(viewer, row),
     }  # fmt: skip
 
 
@@ -354,6 +357,15 @@ class Seen(BaseModel):
     ticket: int | None  # None: everything. It must be said, so an empty request clears nothing
 
 
+def _for_work(*texts: str, new_ticket: bool = False) -> None:
+    """Stops what doesn't belong on the board, with the reason, before anything of it is saved."""
+    kind = guard.judge("\n".join(filter(None, texts)))
+    if kind == "unchecked":
+        raise HTTPException(503, guard.UNCHECKED)
+    if kind == "offensive" or kind == "personal" and new_ticket:
+        raise HTTPException(422, guard.OFFENSIVE if kind == "offensive" else guard.PERSONAL)
+
+
 def _as_ticket(db, fields: Fields) -> tuple[Ticket, object]:
     owner = store.person(db, fields.owner)
     if fields.owner and not owner:
@@ -370,13 +382,14 @@ def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
     if fields.parent and not store.may_split(viewer, _find(db, viewer, fields.parent)):
         raise HTTPException(403, "You can't add a subticket to this ticket.")
     if not fields.parent and not store.may_raise(viewer):
-        raise HTTPException(403, "Only admins, department heads and project managers can raise tickets.")
+        raise HTTPException(403, "Only admins and project managers can raise tickets.")
     ticket, owner = _as_ticket(db, fields)
     if owner and not store.may_give(db, viewer, owner):
         raise store.NotAllowed(f"You can't give tickets to {owner['name']}.")
     owner = owner or store.owner_for(db, viewer, None)
     if not owner and viewer["role"] == "manager":
-        raise store.NotAllowed("Choose which department head it goes to." if store.takers(db, viewer) else store.NO_HEAD)
+        raise store.NotAllowed("Choose which admin it goes to." if store.takers(db, viewer) else store.NO_HEAD)
+    _for_work(ticket.title, ticket.details, ticket.project_code, new_ticket=True)
     ticket_id = store.add_draft(db, viewer["id"], f"{ticket.title}. {ticket.details}", 0, fields.parent)
     store.update(db, ticket_id, ticket=ticket.model_dump_json())
     store.confirm(db, ticket_id)
@@ -388,9 +401,12 @@ def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
 @app.put("/api/ticket/{ticket_id}")
 def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(signed_in)):
     row = _find(db, viewer, ticket_id)
-    if not store.may_edit(db, viewer, row):
-        raise HTTPException(403, "Only the person who raised this ticket, a team lead or an admin can edit it.")
+    if not store.may_edit(viewer, row):
+        raise HTTPException(403, "Only the person who raised this ticket, or an admin, can edit it.")
     after, owner = _as_ticket(db, fields)
+    before = Ticket.model_validate_json(row["ticket"])
+    if (after.title, after.details, after.project_code) != (before.title, before.details, before.project_code):
+        _for_work(after.title, after.details, after.project_code)
     store.edit(db, ticket_id, after, viewer["id"], owner=owner)
     return {"ok": True}
 
@@ -398,10 +414,12 @@ def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(
 @app.post("/api/ticket/{ticket_id}/status")
 def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signed_in)):
     row = _find(db, viewer, ticket_id)
-    if "cancelled" in (new.status, row["status"]) and not store.may_cancel(viewer, row):
-        raise HTTPException(403, "Only the person who raised this ticket, or an admin, can cancel or reopen it.")
+    if not store.may_move(viewer, row, new.status):
+        raise HTTPException(403, "Only the person who does this ticket, or an admin, can change that. Write them a message instead.")
     if not row["owner_id"] and new.status != "cancelled":
         raise HTTPException(409, "Choose who should do it first.")
+    if new.reason.strip():
+        _for_work(new.reason)
     store.set_status(db, ticket_id, new.status, viewer["id"], new.reason.strip() or None)
     return {"ok": True}
 
@@ -409,6 +427,7 @@ def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signe
 @app.post("/api/ticket/{ticket_id}/comment")
 def comment(ticket_id: int, words: Comment, db=Depends(database), viewer=Depends(signed_in)):
     _find(db, viewer, ticket_id)
+    _for_work(words.text)
     store.comment(db, ticket_id, words.text.strip(), viewer["id"])
     return {"ok": True}
 
@@ -416,14 +435,12 @@ def comment(ticket_id: int, words: Comment, db=Depends(database), viewer=Depends
 @app.post("/api/ticket/{ticket_id}/file")
 async def add_file(ticket_id: int, request: Request, name: str = "file", db=Depends(database), viewer=Depends(signed_in)):
     _find(db, viewer, ticket_id)
-    if shutil.disk_usage(store.HERE).free < KEEP_FREE:
-        raise HTTPException(507, "The server's disk is nearly full, so files can't be added. Please tell an admin.")
     contents = bytearray()
     async for part in request.stream():
         contents += part
         if len(contents) > MAX_FILE:
             raise HTTPException(413, "Files can be up to 25 MB.")
-    store.add_file(db, ticket_id, name, bytes(contents), viewer["id"])
+    await asyncio.to_thread(store.add_file, db, ticket_id, name, bytes(contents), viewer["id"])  # looking at a picture takes a moment
     return {"ok": True}
 
 
@@ -442,7 +459,6 @@ class Person(BaseModel):
     role: Literal[store.ROLES] = ""
     team: str = Field("", max_length=60)
     also_called: str = Field("", max_length=300)
-    reports_to: int | None = None
 
 
 class Approval(BaseModel):
@@ -461,19 +477,26 @@ def not_allowed(request: Request, error: store.NotAllowed):
 def team(db=Depends(database), viewer=Depends(admin)):
     link = lambda p: f"https://t.me/{app.state.bot}?start={p['invite_code']}" if app.state.bot and p["invite_code"] else None
     return {
-        "people": [{key: p[key] for key in ("id", "name", "role", "team", "also_called", "reports_to")} | {"joined": p["telegram_id"] is not None, "link": link(p)} for p in store.people(db)],
+        "people": [{key: p[key] for key in ("id", "name", "role", "team", "also_called")} | {"joined": p["telegram_id"] is not None, "link": link(p)} for p in store.people(db)],
         "asking": [dict(row) for row in db.execute("SELECT telegram_id AS id, name, username, at FROM pending WHERE NOT refused ORDER BY at")],
     }  # fmt: skip
 
 
+def _decent(*texts: str) -> None:
+    if guard.bad_words(" ".join(texts)):
+        raise HTTPException(422, guard.OFFENSIVE)
+
+
 @app.post("/api/person")
 def add_person(person: Person, db=Depends(database), viewer=Depends(admin)):
-    return {"id": store.add_person(db, person.name, person.role, person.team, person.also_called, person.reports_to)}
+    _decent(person.name, person.team, person.also_called)
+    return {"id": store.add_person(db, person.name, person.role, person.team, person.also_called)}
 
 
 @app.put("/api/person/{person_id}")
 def change_person(person_id: int, person: Person, db=Depends(database), viewer=Depends(admin)):
-    store.change_person(db, person_id, person.name, person.role, person.team, person.also_called, person.reports_to)
+    _decent(person.name, person.team, person.also_called)
+    store.change_person(db, person_id, person.name, person.role, person.team, person.also_called)
     return {"ok": True}
 
 
@@ -489,6 +512,7 @@ def disconnect(person_id: int, action: Literal["relink", "remove"], db=Depends(d
 def approve(telegram_id: int, approval: Approval, db=Depends(database), viewer=Depends(admin)):
     if not approval.person and len(approval.name) < 2:
         raise HTTPException(422, "Type their name first.")
+    _decent(approval.name)
     person_id = approval.person or store.add_person(db, approval.name, approval.role)
     store.approve(db, telegram_id, person_id)
     return {"ok": True}

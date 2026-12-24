@@ -17,6 +17,9 @@ dependencies = [
     "uvicorn",
     "jinja2",
     "itsdangerous",
+    "onnxruntime",  # these three also come with faster-whisper; guard.py uses them directly
+    "huggingface-hub",
+    "numpy",
 ]
 
 [dependency-groups]

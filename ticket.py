@@ -275,7 +275,7 @@ def _ask_model(timeout: int, **request) -> httpx.Response:
     options = {"temperature": 0, "num_ctx": 8192}
     # always kept loaded: loading takes longer than writing the ticket
     request |= {"model": os.getenv("LLM_MODEL", "qwen3:8b"), "keep_alive": -1, "stream": False, "options": options}
-    response = httpx.post(os.getenv("OLLAMA_URL", "http://localhost:11434") + "/api/chat", timeout=timeout, json=request)
+    response = httpx.post(os.getenv("OLLAMA_URL", "http://127.0.0.1:11434") + "/api/chat", timeout=timeout, json=request)
     response.raise_for_status()
     return response
 

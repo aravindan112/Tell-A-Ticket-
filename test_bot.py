@@ -16,6 +16,8 @@ from telegram.error import BadRequest, Forbidden, TimedOut
 from telegram.ext import ApplicationHandlerStop
 
 import bot
+import daily
+import guard
 import store
 from ticket import Ticket
 
@@ -206,7 +208,7 @@ def test_a_voice_note_gets_a_reaction_and_one_message_that_becomes_the_draft(cha
     [card] = chat.bot.visible(LEAD)
     assert chat.bot.chats[LEAD][note.message_id].reactions == ["👀"]
     assert len(chat.sent) == 1 and card.text.startswith("Ticket #1: Check pin 14")
-    for part in ("Meera · P1 · due Thu 24 Dec · K7", "Check pin 14 on the K7 board.", "Meera has no open tickets right now", f"What I heard:\n{SPOKEN}"):
+    for part in ("Meera · K7 · 🟠 P1 High · due Thu 24 Dec", "Check pin 14 on the K7 board.", "Meera has no open tickets right now", f"What I heard:\n{SPOKEN}"):
         assert part in card.text
     assert "<blockquote expandable>What I heard" in card.html and "⚠️" not in card.text
     assert list(card.buttons) == ["Send to Meera", "Edit", "Reassign", "Cancel"]
@@ -236,8 +238,8 @@ def test_confirmed_ticket_reaches_the_named_person_privately(chat):
     card = chat.last(LEAD)
     chat.tap("Send to Meera", card)
     [ping] = chat.bot.visible(MEERA)
-    assert first_line(ping) == "🔔 New from Lead"
-    for part in ("Ticket #1: Check pin 14", "From Lead · P1 · due Thu 24 Dec · K7 · To do", "Check pin 14 on the K7 board."):
+    assert first_line(ping) == "🔔 New from Lead: K7 · P1 High"
+    for part in ("Ticket #1: Check pin 14", "From Lead · K7 · 🟠 P1 High · due Thu 24 Dec · To do", "Check pin 14 on the K7 board."):
         assert part in ping.text
     assert list(ping.buttons) == ["Start", "Blocked", "Done", "Open on dashboard"]
     assert chat.row()["status"] == "assigned" and chat.row()["source"] == SPOKEN
@@ -257,7 +259,7 @@ def test_tapping_send_twice_sends_once(chat):
 
 def test_an_engineer_cannot_raise_tickets_by_voice(chat):
     chat.voice(who=MEERA)
-    assert chat.row() is None and "Your lead or manager raises the tickets" in chat.see(MEERA)[-1]
+    assert chat.row() is None and "Admins and project managers raise the tickets" in chat.see(MEERA)[-1]
 
 
 @pytest.mark.parametrize("owner", [None, "Suresh", "Meera and Anand"])
@@ -314,7 +316,7 @@ def test_unspoken_priority_is_asked_and_reply_corrects_the_ticket(chat):
     assert "Missing: priority. Reply to add it, or send it as it is." in card.text and len(chat.sent) == 1
     chat.ticket.priority = "P2"
     reply = chat.text("P2", card)
-    assert chat.asked[-1][2] == "P2" and "· P2 ·" in card.text and "Missing" not in card.text
+    assert chat.asked[-1][2] == "P2" and "🔵 P2 Medium" in card.text and "Missing" not in card.text
     assert reply.message_id not in chat.bot.chats[LEAD] and chat.bot.visible(LEAD) == [card]
 
 
@@ -638,7 +640,7 @@ def test_words_that_reply_to_nothing_correct_the_draft_at_the_bottom(chat):
     chat.voice()
     chat.ticket.priority = "P2"
     chat.text("P2")
-    assert chat.asked[-1][2] == "P2" and "· P2 ·" in chat.last(LEAD).text and len(chat.see(LEAD)) == 1
+    assert chat.asked[-1][2] == "P2" and "🔵 P2 Medium" in chat.last(LEAD).text and len(chat.see(LEAD)) == 1
 
 
 def test_words_that_reply_to_nothing_answer_the_comment_at_the_bottom(sent):
@@ -1256,11 +1258,10 @@ HEMA, MOHAN, LATA = 444, 555, 666
 
 @pytest.fixture
 def office(chat):
-    """Mohan, a project manager, sends work to Hema, the department head, who gives it to Lata. Meera is in Lata's team, Anand isn't."""
-    for name, role, telegram_id in (("Hema", "head", HEMA), ("Mohan", "manager", MOHAN), ("Lata", "lead", LATA)):
+    """Mohan, a project manager, sends work to Hema, the head of the department, who gives it to Lata, another admin."""
+    for name, role, telegram_id in (("Hema", "head", HEMA), ("Mohan", "manager", MOHAN), ("Lata", "admin", LATA)):
         store.add_person(chat.db, name, role)
         chat.db.execute("UPDATE people SET telegram_id = ?, invite_code = NULL WHERE name = ?", (telegram_id, name))
-    chat.db.execute("UPDATE people SET reports_to = (SELECT id FROM people WHERE name = 'Lata') WHERE name = 'Meera'")
     chat.db.commit()
     return chat
 
@@ -1290,6 +1291,15 @@ def test_a_managers_voice_note_goes_to_the_head_with_the_named_person_as_a_sugge
     assert list(office.last(HEMA).buttons) == ["Start", "Blocked", "Done", "Assign", "Split", "Open on dashboard"]
 
 
+def test_only_an_admin_sees_a_join_link(office):
+    """Whoever opens it becomes that person. A project manager could make themselves the head of the department with it."""
+    office.db.execute("UPDATE people SET telegram_id = NULL, invite_code = 'secret' WHERE name IN ('Hema')")
+    office.voice(who=MOHAN)
+    office.tap("Send to Hema", office.last(MOHAN), MOHAN)
+    said = office.toast + "".join(office.to(MOHAN)) + office.last(MOHAN).text
+    assert "Hema hasn't joined yet" in said and "secret" not in said and "t.me/" not in said and "Forward" not in said
+
+
 @pytest.mark.parametrize("named, noted", [(None, False), ("Hema", False), ("Suresh", True)])
 def test_only_a_different_name_is_noted_as_a_suggestion(office, named, noted):
     office.ticket.owner = named
@@ -1310,29 +1320,20 @@ def test_a_manager_cannot_take_the_ticket_to_someone_else_by_voice(with_lead):
 def test_a_manager_is_told_when_there_is_no_head(office):
     office.db.execute("UPDATE people SET role = '' WHERE name = 'Hema'")
     office.voice(who=MOHAN)
-    assert office.row() is None and "no department head yet" in office.see(MOHAN)[-1]
+    assert office.row() is None and "Nobody gets project managers' tickets yet" in office.see(MOHAN)[-1]
 
 
-def test_a_lead_assigns_within_the_team_and_still_has_the_ticket_in_sight(with_lead):
+def test_an_admin_passes_a_ticket_on_and_still_has_it_in_sight(with_lead):
     card = with_lead.last(LATA)
     with_lead.tap("Assign", card, LATA)
-    assert list(card.buttons) == ["Meera (0 open)", "Back"]
+    assert {"Meera (0 open)", "Back"} < set(card.buttons)
     with_lead.tap("Back", card, LATA)
     assert "Assign" in card.buttons
     with_lead.tap("Assign", card, LATA)
     with_lead.tap("Meera (0 open)", card, LATA)
-    assert owner(with_lead) == "Meera" and first_line(with_lead.last(MEERA)) == "🔔 New from Lata"
+    assert owner(with_lead) == "Meera" and first_line(with_lead.last(MEERA)) == "🔔 New from Lata: K7 · P1 High"
     assert with_lead.bot.visible(LATA) == [card] and list(card.buttons) == ["Open on dashboard"] and "Meera" in card.text
     assert list(with_lead.last(MEERA).buttons) == ["Start", "Blocked", "Done", "Open on dashboard"]
-
-
-def test_a_name_from_another_team_is_refused_even_if_the_button_is_old(with_lead):
-    card = with_lead.last(LATA)
-    anand = store.match(store.people(with_lead.db), "Anand")["id"]
-    with_lead.tap("x", NS(message=card.message, buttons={"x": f"give:1:{anand}"}), LATA)
-    assert owner(with_lead) == "Lata" and "can't give tickets to that person" in with_lead.toast
-    with_lead.tap("x", NS(message=card.message, buttons={"x": "drop:1"}), LATA)
-    assert with_lead.row()["status"] == "assigned"  # only who raised it may cancel it
 
 
 def split(chat, how="voice"):
@@ -1375,7 +1376,214 @@ def test_a_subticket_cannot_be_sent_after_the_main_ticket_was_cancelled(with_lea
     with_lead.tap("Send to Meera", draft, LATA)
     assert with_lead.row(2)["status"] == "draft" and "was cancelled" in with_lead.toast and with_lead.to(MEERA) == []
 
+# --- the day's messages -----------------------------------------------------
 
-def test_a_leads_voice_note_to_nothing_explains_split(with_lead):
-    with_lead.voice(who=LATA)
-    assert with_lead.row(2) is None and "tap Split" in with_lead.see(LATA)[-1]
+
+@pytest.fixture
+def day(sent, monkeypatch):
+    """Meera has ticket #1. `day.round(kinds)` is one look at the clock while those messages are due."""
+
+    def round(*kinds):
+        monkeypatch.setattr(daily, "due", lambda db, now: list(kinds))
+        asyncio.run(bot.daily_round(sent.context))
+
+    def tap(name, on, who=MEERA):
+        query = NS(data=on.buttons[name], from_user=NS(id=who), message=on.message, answer=AsyncMock())
+        asyncio.run(bot.on_day(NS(callback_query=query), sent.context))
+        sent.toast = query.answer.await_args.args[0]
+
+    def command(words, who=MEERA):
+        message = sent.bot.put(who, words)
+        asyncio.run(bot.on_command(NS(effective_message=message, effective_user=NS(id=who)), sent.context))
+        assert message.message_id not in sent.bot.chats[who]
+
+    sent.round, sent.tap_day, sent.command = round, tap, command
+    return sent
+
+
+def test_each_message_comes_once_a_day_even_after_a_restart(day):
+    day.round("morning"), day.round("morning"), day.round("morning")
+    assert [text.count("#1 Check pin 14") for text in day.see(MEERA)] == [0, 1] and "K7 · P1 High" in day.last(MEERA).text
+    assert len(day.see(LEAD)) == 1  # nothing for the lead to do
+
+
+def test_a_start_from_the_morning_message_reaches_everyone_and_changes_the_button(day):
+    day.round("morning")
+    message = day.last(MEERA)
+    day.tap_day("▶️ Start #1", message)
+    assert day.row()["status"] == "in_progress" and first_line(day.receipt) == "▶️ Meera started this"
+    assert list(message.buttons) == ["✅ Done #1", "Open dashboard"] and "in progress" in message.text
+
+
+def test_an_old_start_button_does_not_reopen_a_finished_ticket(day):
+    day.round("morning")
+    message = day.last(MEERA)
+    message.buttons = dict(message.buttons)
+    store.set_status(day.db, 1, "done", store.by_telegram(day.db, MEERA)["id"])
+    day.tap_day("▶️ Start #1", message)
+    assert day.row()["status"] == "done" and day.toast == "That ticket is already done."
+
+
+def test_the_evening_message_replaces_the_morning_one_and_is_answered_with_a_tap(day):
+    day.round("morning")
+    day.tap_day("▶️ Start #1", day.last(MEERA))
+    day.round("evening")
+    message = day.last(MEERA)
+    assert len(day.see(MEERA)) == 2 and list(message.buttons) == ["✅ #1 Done", "⛔ Blocked", "🔧 Still on it", "Open dashboard"]
+    day.tap_day("🔧 Still on it", message)
+    assert list(message.buttons) == ["Open dashboard"] and "All updated, thank you Meera" in message.text
+    assert first_line(day.receipt) == "🔧 Meera is still on it" and len(day.to(LEAD)) == 1  # silent for the lead
+
+
+def test_blocked_in_the_evening_asks_what_for(day):
+    day.tap("Start", day.ping, MEERA)
+    day.round("evening")
+    day.tap_day("⛔ Blocked", day.last(MEERA))
+    assert day.row()["status"] == "blocked" and "What are you waiting on?" in day.last(MEERA).text
+    day.text("the clock board", reply_to=day.last(MEERA), who=MEERA)
+    assert day.row()["blocked_reason"] == "the clock board"
+
+
+def test_someone_elses_button_does_nothing(day):
+    day.round("morning")
+    message = day.last(MEERA)
+    day.tap_day("▶️ Start #1", message, who=LEAD)
+    assert day.row()["status"] == "assigned" and "isn't assigned to you" in day.toast
+
+
+def test_asking_for_it_does_not_stop_the_days_own_message(day):
+    day.command("/today")
+    assert "#1 Check pin 14" in day.last(MEERA).text and len(day.see(MEERA)) == 2
+    first = day.last(MEERA)
+    day.round("morning")
+    assert day.last(MEERA) is not first and len(day.see(MEERA)) == 2
+    day.command("/recap")
+    assert "for admins and project managers" in day.last(MEERA).text
+    day.command("/recap", who=LEAD)
+    assert day.last(LEAD).text.startswith("📊 Recap") and "1 open" in day.last(LEAD).text
+
+
+def test_a_lost_connection_or_a_blocked_bot_does_not_stop_the_others(day):
+    day.offline.add(MEERA)
+    day.round("morning")
+    day.offline.clear()
+    day.round("morning")
+    assert "Start with:" in day.last(MEERA).text
+    day.blocked.add(MEERA)
+    store.set_status(day.db, 1, "in_progress", store.by_telegram(day.db, MEERA)["id"])
+    day.round("evening", "recap")
+    assert day.last(LEAD).text.startswith("📊 Recap")
+
+
+def test_someone_who_joins_later_is_not_greeted_for_this_morning(day):
+    day.round("morning")
+    day.db.execute("UPDATE people SET telegram_id = ? WHERE name = 'Anand'", (ANAND,))
+    store.assign(day.db, 1, store.by_telegram(day.db, ANAND), 1)
+    day.round("morning")
+    assert day.to(ANAND) == []
+
+
+def test_only_an_admin_changes_the_times(day):
+    day.command("/reminders morning 8:00")
+    assert "Only an admin" in day.last(MEERA).text and daily.time_of(day.db, "morning").hour == 9
+    day.command("/reminders morning 8:00", who=LEAD)
+    assert "Morning, each person's most important tickets: 08:00" in day.last(LEAD).text
+    day.command("/reminders sometimes", who=LEAD)
+    assert "I didn't understand “sometimes”" in day.last(LEAD).text
+
+
+# --- work only --------------------------------------------------------------
+
+
+def test_what_someone_types_is_kept_letter_for_letter(sent):
+    """Names are only put right in what was heard. "Mira" may be a customer, not Meera."""
+    sent.text("Ask Mira for the lead time", reply_to=sent.ping, who=MEERA)
+    assert "Meera: Ask Mira for the lead time" in sent.last(LEAD).text
+
+
+def test_nothing_goes_on_unread_while_the_checker_is_down(sent, monkeypatch):
+    answers = ["unchecked", "work"]
+    monkeypatch.setattr(guard, "judge", lambda text: answers.pop(0))
+    monkeypatch.setattr(bot, "CHECK_AGAIN", (0, 0.01))
+    sent.text("Which clock?", reply_to=sent.ping, who=MEERA)
+    assert "Which clock?" in sent.last(LEAD).text, "tried again by itself"
+    monkeypatch.setattr(guard, "judge", lambda text: "unchecked")
+    sent.text("Which board?", reply_to=sent.last(MEERA), who=MEERA)
+    assert "Which board?" not in sent.last(LEAD).text and sent.last(MEERA).text == guard.UNCHECKED
+
+
+def test_nothing_of_an_offensive_voice_note_is_kept(chat):
+    chat.heard = "Meera, you bitch, check pin 14"
+    chat.voice()
+    assert chat.row() is None and chat.see(LEAD) == [guard.OFFENSIVE]
+
+
+def test_a_private_voice_note_makes_no_ticket_but_a_private_remark_on_one_is_fine(sent, monkeypatch):
+    monkeypatch.setattr(guard, "judge", lambda text: "personal")
+    sent.voice()
+    assert sent.row(2) is None and sent.see(LEAD)[-1] == guard.PERSONAL
+    sent.text("My child is ill, so I'll finish it tomorrow.", reply_to=sent.ping, who=MEERA)
+    assert "My child is ill" in sent.last(LEAD).text
+
+
+@pytest.mark.parametrize("how", ["comment", "edit", "reason"])
+def test_offensive_words_never_reach_anyone_else(sent, how):
+    if how == "comment":
+        sent.text("you slut", reply_to=sent.ping, who=MEERA)
+    elif how == "edit":
+        sent.tap("Edit", sent.receipt)
+        sent.text("add that he is an asshole", reply_to=sent.last(LEAD))
+    else:
+        sent.tap("Blocked", sent.ping, MEERA)
+        sent.text("this whore of a board", reply_to=sent.last(MEERA), who=MEERA)
+    everything = " ".join(str(tuple(row)) for table in ("tickets", "history", "outbox") for row in sent.db.execute(f"SELECT * FROM {table}"))
+    assert not guard.bad_words(everything) and guard.OFFENSIVE in sent.see(LEAD if how == "edit" else MEERA)
+
+
+def test_a_naked_picture_is_refused_and_not_saved(sent, monkeypatch, tmp_path):
+    monkeypatch.setattr(guard, "nakedness", lambda contents: 0.9)
+
+    async def picture(contents):
+        contents.write(b"\xff\xd8\xff picture")
+
+    photo = NS(file_size=10, get_file=AsyncMock(return_value=NS(download_to_memory=picture)))
+    message = sent.bot.put(MEERA, document=None, photo=[photo], caption=None, reply_to_message=sent.ping.message)
+    asyncio.run(bot.on_file(NS(effective_message=message, effective_user=NS(id=MEERA)), sent.context))
+    assert guard.OFFENSIVE in sent.see(MEERA) and not (tmp_path / "files").exists() and sent.to(LEAD)[1:] == []
+
+
+def test_a_flood_is_stopped_with_one_answer(chat):
+    user = NS(id=MEERA, full_name="Meera", username=None)
+    update = NS(effective_user=user, effective_message=NS(text="hello"))
+    for _ in range(bot.TAPS_A_MINUTE):
+        asyncio.run(bot.only_registered(update, chat.context))
+    for _ in range(5):
+        with pytest.raises(ApplicationHandlerStop):
+            asyncio.run(bot.only_registered(update, chat.context))
+    assert len(chat.to(MEERA)) == 1 and "a lot at once" in chat.to(MEERA)[0]
+
+
+def test_admins_hear_who_used_a_join_link(chat):
+    code = chat.db.execute("SELECT invite_code FROM people WHERE name = 'Anand'").fetchone()[0]
+    chat.knock(f"/start {code}", who=ANAND, name="Somebody Else")
+    assert "👋 Anand joined, from the Telegram account Somebody Else (@asha)" in chat.last(LEAD).text
+
+
+def test_a_strangers_rude_name_is_not_shown(chat):
+    chat.knock("/start", name="Fuck You")
+    assert "Someone (name hidden) wants to use the bot" in chat.last(LEAD).text
+
+
+def test_the_bot_restarts_itself_only_when_it_hangs(monkeypatch):
+    ended, answers = [], [True] * 3 + [False] * 3 + [True] + [False] * bot.HANGS
+
+    def get(*_, **__):
+        if not answers.pop(0):
+            raise bot.httpx.ConnectTimeout("hangs")
+        return NS(raise_for_status=lambda: None)
+
+    monkeypatch.setattr(bot, "time", NS(sleep=lambda _: None, monotonic=lambda: 100.0))
+    monkeypatch.setattr(bot.httpx, "get", get)
+    monkeypatch.setattr(bot.os, "_exit", ended.append)
+    bot.watch(NS(bot_data={"pulse": 90.0}))
+    assert ended == [1] and answers == []

@@ -4,7 +4,9 @@
 const LABELS = { new: "No owner", assigned: "To do", in_progress: "In progress", blocked: "Blocked", done: "Done", cancelled: "Cancelled" };
 const TONES = { new: "var(--soft)", assigned: "var(--blue)", in_progress: "var(--power)", blocked: "var(--copper)", done: "var(--power)", cancelled: "var(--soft)" };
 const PRIORITY = { P0: "Critical", P1: "High", P2: "Medium", P3: "Low" };
-const ROLES = { "": "Engineer", lead: "Team lead", manager: "Project manager", head: "Department head", admin: "Admin" };
+const ROLES = { "": "Engineer", manager: "Project manager", admin: "Admin", head: "Admin, gets new requests" };
+/** The three levels. The admin who gets the project managers' tickets is an admin like the others. */
+const levelOf = (role) => (role === "head" ? "Admin" : ROLES[role] || "Engineer");
 const OPEN = ["new", "assigned", "in_progress", "blocked"];
 const DONE_SHOWN = 20;
 const LIST_SHOWN = 200;
@@ -157,9 +159,11 @@ function face(id, className = "") {
   return h("span.face", { class: className, style: { "--tone": TINTS[id % TINTS.length] }, "data-tip": name, "aria-label": name, role: "img" }, letters);
 }
 
-function urgency(priority) {
-  if (!priority) return null;
-  return h("span.row.small", { style: { gap: "5px" }, "data-tip": `${PRIORITY[priority]} priority` }, h("span.bars", { class: priority }, h("i"), h("i"), h("i")), priority === "P0" ? h("b.hot", priority) : priority);
+/** Program and priority as one label, such as "ORION | P0 Critical". */
+function tag({ project, priority }) {
+  if (!project && !priority) return null;
+  return h("span.tag", { "data-tip": [project && `Program ${project}`, priority && `${PRIORITY[priority]} priority`].filter(Boolean).join("\n") },
+    project && h("span.code", project), priority && h("span", { class: priority }, `${priority} ${PRIORITY[priority]}`));
 }
 
 const statusChip = (status) => h("span.chip", { class: status }, status === "blocked" ? icon("stop") : status === "done" ? icon("check") : null, LABELS[status]);
@@ -213,11 +217,11 @@ function filterBar() {
   return h(".filters", { class: unfolded ? "open" : "" },
     h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Search tickets", "aria-label": "Search tickets", value: now.q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
     h("button.btn.fold", { "aria-expanded": String(unfolded), "aria-label": "Filters", onclick: () => { unfolded = !unfolded; draw(); } }, icon("filter"), chosen > 0 && h("span.chip.done.num", String(chosen))),
-    data.me.leads && choose("owner", "Anyone", [["none", "No owner"], ...data.people.map((someone) => [someone.id, someone.name])]),
+    data.me.admin && choose("owner", "Anyone", [["none", "No owner"], ...data.people.map((someone) => [someone.id, someone.name])]),
     choose("project", "Any program", [...data.projects.map((code) => [code, code]), ["none", "No program"]]),
     choose("priority", "Any priority", [...Object.entries(PRIORITY).map(([code, text]) => [code, `${code} ${text}`]), ["none", "Not set"]]),
     choose("due", "Any due date", [["late", "Overdue"], ["week", "Due this week"], ["none", "No due date"]]),
-    data.me.leads && choose("raised", "Raised by anyone", [["me", "Raised by me"]]),
+    data.me.admin && choose("raised", "Raised by anyone", [["me", "Raised by me"]]),
     active && h("button.btn", { onclick: () => go(now.view) }, icon("close"), "Clear"));
 }
 
@@ -225,68 +229,133 @@ function heading(title, ...extra) {
   return h(".top", h("h1", title), extra, data.me.raises && h("button.btn.main.wide", { onclick: () => openForm() }, icon("plus"), "New ticket"));
 }
 
-// --- overview ---------------------------------------------------------------
+// --- the start page: one for each level --------------------------------------
 
 function overview() {
-  const all = data.tickets.filter((ticket) => !ticket.parent), every = data.tickets.filter(isOpen), open = outer(every), late = outer(every.filter(isLate));
-  const weekStart = isoDay(monday(today()));
-  const finished = all.filter((ticket) => ticket.status === "done");
-  const thisWeek = finished.filter((ticket) => ticket.done.slice(0, 10) >= weekStart);
-  const blocked = outer(every.filter((ticket) => ticket.status === "blocked"));
-  const spans = finished.filter((ticket) => ticket.assigned).map((ticket) => (new Date(ticket.done) - new Date(ticket.assigned)) / 864e5).sort((a, b) => a - b);
-  const typical = spans.length ? spans[Math.floor(spans.length / 2)] : null;
-  const hour = new Date().getHours();
-  const greeting = `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`;
-  const summary = !open.length ? "Nothing is open right now."
-    : late.length ? `${plural(late.length, "ticket")} overdue${blocked.length ? ` and ${blocked.length} blocked` : ""}. Start with ${late.length + blocked.length > 1 ? "those" : "that one"}.`
-    : blocked.length ? `Nothing is overdue. ${plural(blocked.length, "ticket")} blocked.` : `${plural(open.length, "ticket")} open, none late or blocked.`;
+  return data.me.admin ? everything() : data.me.raises ? myRequests() : myWork();
+}
 
-  const tile = (n, tone, symbol, label, value, click) =>
-    h(click ? "button.tile.rise" : ".tile.rise", { style: { "--n": n, "--tone": tone }, onclick: click }, h("span.badge", icon(symbol)), h("b", { "data-count": value }, String(value)), h("span.soft", label));
-  const surface = h("canvas", { "aria-hidden": "true" });
+function hero(summary, slim) {
+  const hour = new Date().getHours(), surface = h("canvas", { "aria-hidden": "true" });
   membrane(surface);
-  const urgent = [...new Set([...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || (!ticket.owner && data.me.leads)))])].slice(0, 7);
+  return h("header.hero.rise", { class: slim ? "slim" : "" }, surface, h("div",
+    h("p.date", today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })),
+    h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`), h("p", summary),
+    data.me.raises && h("button.btn.wide", { onclick: () => openForm() }, icon("plus"), "New ticket")));
+}
 
-  return [
-    h("header.hero.rise",
-      surface, h("div", h("p.date", today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })), h("h1", greeting), h("p", summary),
-        data.me.raises && h("button.btn.wide", { onclick: () => openForm() }, icon("plus"), "New ticket"))),
-    h("section.tiles", { "aria-label": "Totals" },
-      tile(1, "var(--blue)", "inbox", "Open", open.length, () => go("board")),
-      tile(2, "var(--power)", "pulse", "In progress", open.filter((ticket) => ticket.status === "in_progress").length, () => go("board")),
-      tile(3, "var(--copper)", "stop", "Blocked", blocked.length, () => go("board")),
-      tile(4, "var(--late)", "clock", "Overdue", late.length, () => go("list", { due: "late" })),
-      tile(5, "var(--power)", "check", "Finished this week", thisWeek.length, () => go("list")),
-      typical !== null && tile(6, "var(--soft)", "calendar", "Typical days to finish", typical < 10 ? Number(typical.toFixed(1)) : Math.round(typical))),
+/** The numbers the start pages share. Subtickets stand behind their main ticket. */
+function totals() {
+  const all = data.tickets.filter((ticket) => !ticket.parent), every = data.tickets.filter(isOpen), open = outer(every), weekStart = isoDay(monday(today()));
+  // a project manager doesn't see the subtickets, only that one is blocked: then the main ticket counts as blocked
+  const stuck = (ticket) => ticket.status === "blocked" || (ticket.parts?.blocked > 0 && !every.some((part) => part.parent === ticket.id));
+  return { all, every, open, late: outer(every.filter(isLate)), blocked: outer(every.filter(stuck)),
+    thisWeek: all.filter((ticket) => ticket.status === "done" && ticket.done.slice(0, 10) >= weekStart) };
+}
+
+function inWords({ open, late, blocked }) {
+  if (!open.length) return "Nothing is open right now.";
+  if (late.length) return `${plural(late.length, "ticket")} overdue${blocked.length ? ` and ${blocked.length} blocked` : ""}. Start with ${late.length + blocked.length > 1 ? "those" : "that one"}.`;
+  return blocked.length ? `Nothing is overdue. ${plural(blocked.length, "ticket")} blocked.` : `${plural(open.length, "ticket")} open, none late or blocked.`;
+}
+
+const tile = (n, tone, symbol, label, value, click) =>
+  h("button.tile.rise", { style: { "--n": n, "--tone": tone }, onclick: click }, h("span.badge", icon(symbol)), h("b", { "data-count": value }, String(value)), h("span.soft", label));
+
+function tiles({ open, late, blocked, thisWeek }) {
+  return h("section.tiles", { "aria-label": "Totals" },
+    tile(1, "var(--blue)", "inbox", "Open", open.length, () => go("board")),
+    tile(2, "var(--power)", "pulse", "In progress", open.filter((ticket) => ticket.status === "in_progress").length, () => go("board")),
+    tile(3, "var(--copper)", "stop", "Blocked", blocked.length, () => go("board")),
+    tile(4, "var(--late)", "clock", "Overdue", late.length, () => go("list", { due: "late" })),
+    tile(5, "var(--power)", "check", "Finished this week", thisWeek.length, () => go("list")));
+}
+
+/** Admin: everything, what needs a decision first. */
+function everything() {
+  const sums = totals(), { all, every, late, blocked } = sums, desk = openOnes(data.first);
+  const urgent = [...new Set([...outer(every.filter((ticket) => !ticket.owner)), ...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || ticket.priority === "P0"))])].slice(0, 8);
+  return [hero(inWords(sums)), tiles(sums),
     h(".two",
       h(".stack",
-        h("section.box.rise", { style: { "--n": 5 } }, h("header", h("h2", "Needs attention")),
-          urgent.length ? urgent.map((ticket) => ticketLine(ticket)) : h("p.soft", "Nothing late, blocked or due today.")),
-        weekChart(all), projectBox(all)),
-      h(".stack",
-        data.me.leads && h("section.box.rise", { style: { "--n": 6 } },
-          h("header", h("h2", "Workload"), h("a.small", { href: "#/people" }, "Everyone")), legend(), workloadRows(busiest().slice(0, 8))),
-        data.recent.length > 0 && h("section.box.rise", { style: { "--n": 8 } }, h("header", h("h2", "Latest activity")),
-          data.recent.slice(0, 8).map((line) => h("button.item", { onclick: () => openTicket(line.ticket) }, face(line.who),
-            h("span.grow", h(".cut", h("b", nameOf(line.who)), " ", line.kind === "comment" ? `said: ${line.text}` : line.text), h("span.small.soft", `#${line.ticket}, `, since(line.at)))))))),
-  ];
+        desk.length > 0 && box("On my desk", 4, h("span.small.soft", "yours to do or to hand on"), desk.slice(0, 5).map((ticket) => ticketLine(ticket, true))),
+        box("Needs attention", 5, null, urgent.length ? urgent.map((ticket) => ticketLine(ticket)) : h("p.soft", "Nothing late, blocked or due today.")),
+        weekChart(all)),
+      h(".stack", todayBox(),
+        box("Workload", 6, h("a.small", { href: "#/people" }, "Everyone"), legend(), workloadRows(busiest().slice(0, 8))),
+        projectBox(all),
+        data.recent.length > 0 && box("Latest activity", 8, null, activity(6))))];
+}
+
+/** Project manager: what they asked for, by program, and how far it is. */
+function myRequests() {
+  const sums = totals(), week = new Set(sums.thisWeek), shown = sums.all.filter((ticket) => isOpen(ticket) || week.has(ticket));
+  const codes = [...new Set(shown.map((ticket) => ticket.project))].sort((a, b) => !a - !b || a.localeCompare(b));
+  return [hero(inWords(sums)), tiles(sums),
+    !shown.length && h("section.box.rise", h("p.soft", "You have nothing open. Send the bot a voice note, or tap New ticket.")),
+    h(".two", codes.map((code, n) => {
+      const mine = shown.filter((ticket) => ticket.project === code).sort((a, b) => isOpen(b) - isOpen(a) || byUrgency(a, b));
+      return box(code || "No program", 5 + n, h("span.small.soft", `${mine.filter(isOpen).length} open`), mine.map((ticket) => ticketLine(ticket, true)));
+    }), data.recent.length > 0 && box("Latest activity", 8, null, activity(6)))];
+}
+
+/** Engineer: only their own tickets, in the order the bot's morning message has too, each with its next step. */
+function myWork() {
+  const sums = totals(), first = openOnes(data.first), waits = sums.open.filter((ticket) => !data.first.includes(ticket.id));
+  return [hero(inWords(sums), true),
+    h("section", { "aria-label": "What to do, the most important first" },
+      h(".top", h("h2", "Do these in this order"), h("span.small.soft", `${sums.thisWeek.length} finished this week`)),
+      h(".jobs", [...first, ...waits].map(job)),
+      !sums.open.length && h("section.box.rise", h("p.soft", "Nothing is waiting for you. New tickets show up here and in Telegram."))),
+    data.recent.length > 0 && box("Latest activity", 8, null, activity(5))];
+}
+
+function job(ticket, n) {
+  const [step, next] = { assigned: ["Start", "in_progress"], in_progress: ["Done", "done"], blocked: ["Go on", "in_progress"] }[ticket.status];
+  return h("article.job.rise", { class: `${ticket.status}${isLate(ticket) ? " late" : ""}`, style: { "--n": Math.min(n + 1, 8) } },
+    h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
+    h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
+      h("span.row", tag(ticket), dueChip(ticket), statusChip(ticket.status), newMark(ticket.id)), h("b", ticket.title),
+      h("span.small.soft", `#${ticket.id} from ${nameOf(ticket.requester)}`, ticket.status === "blocked" && `, waiting on: ${ticket.reason || "no reason given yet"}`), progress(ticket)),
+    h(".act", h("button.btn.main", { "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, icon(next === "done" ? "check" : "pulse"), step),
+      ticket.status !== "blocked" && h("button.btn", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, icon("stop"), "Blocked")));
+}
+
+/** Without what was finished on this page a moment ago, before the server's next answer. */
+const openOnes = (ids) => ids.map((id) => data.tickets.find((ticket) => ticket.id === id)).filter((ticket) => ticket && isOpen(ticket));
+const box = (title, n, extra, ...inside) => h("section.box.rise", { style: { "--n": n } }, h("header", h("h2", title), extra), inside);
+const activity = (most) => data.recent.slice(0, most).map((line) => h("button.item", { onclick: () => openTicket(line.ticket) }, face(line.who),
+  h("span.grow", h(".cut", h("b", nameOf(line.who)), " ", line.kind === "comment" ? `said: ${line.text}` : line.text), h("span.small.soft", `#${line.ticket}, `, since(line.at)))));
+
+/** The day so far, the same facts as the bot's evening recap. */
+function todayBox() {
+  const on = (iso) => iso?.slice(0, 10) === data.today, live = data.tickets.filter((ticket) => ticket.status !== "cancelled");
+  const groups = [["Finished", "done", live.filter((ticket) => ticket.status === "done" && on(ticket.done))], ["Started", "in_progress", live.filter((ticket) => ticket.status !== "done" && on(ticket.started))],
+    ["New", "assigned", live.filter((ticket) => on(ticket.created) && !on(ticket.started) && ticket.status !== "done")]].filter(([, , tickets]) => tickets.length);
+  return box("Today", 4, null, !groups.length && h("p.soft", "Nothing has moved yet today."), groups.map(([label, tone, tickets]) => h(".today-row", h("span.chip.num", { class: tone }, `${tickets.length} ${label.toLowerCase()}`),
+    h(".grow", tickets.slice(0, 4).map((ticket) => h("button.cut", { "data-id": `today-${ticket.id}`, onclick: () => openTicket(ticket.id) }, h("span.soft", ticket.owner ? `${nameOf(ticket.owner).split(" ")[0]}: ` : ""), ticket.title)),
+      tickets.length > 4 && h("span.small.soft", `and ${tickets.length - 4} more`)))));
 }
 
 function ticketLine(ticket, status = false) {
   return h("button.item", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, face(ticket.owner),
-    h("span.grow", h(".cut.wraps", ticket.title), h("span.row.small.soft", idOf(ticket), ticket.status === "blocked" && h("span.cut", ticket.reason || "No reason given yet"))),
+    h("span.grow", h(".cut.wraps", ticket.title), h("span.row.small.soft", idOf(ticket), tag(ticket), ticket.status === "blocked" ? h("span.cut", ticket.reason || "No reason given yet") : progress(ticket))),
     h("span.chips", (status || ticket.status === "blocked") && statusChip(ticket.status), !status && !ticket.owner && h("span.chip", "No owner"), dueChip(ticket)));
 }
 
+/** Each program with its open tickets by priority, and how much is finished. */
 function projectBox(all) {
-  const codes = [...new Set(all.filter((ticket) => ticket.status !== "cancelled").map((ticket) => ticket.project).filter(Boolean))].sort();
+  const live = all.filter((ticket) => ticket.status !== "cancelled"), codes = [...new Set(live.map((ticket) => ticket.project).filter(Boolean))];
   if (!codes.length) return null;
-  return h("section.box.rise", { style: { "--n": 7 } }, h("header", h("h2", "Programs"), h("span.small.soft", "share finished")),
-    codes.map((code) => {
-      const mine = all.filter((ticket) => ticket.project === code && ticket.status !== "cancelled"), done = mine.filter((ticket) => ticket.status === "done").length;
-      return h("button.person.code", { onclick: () => go("board", { project: code }), "data-tip": `${done} of ${mine.length} finished` },
-        h("span", h("span.chip.code", code)), h(".meter", h("i", { style: { width: `${(100 * done) / mine.length}%` } })), h("span.num.small", `${Math.round((100 * done) / mine.length)}%`));
-    }));
+  const rows = codes.map((code) => {
+    const mine = live.filter((ticket) => ticket.project === code), open = mine.filter(isOpen).sort(byUrgency);
+    return { code, open, done: mine.length - open.length, all: mine.length, first: `${open[0]?.priority || "P9"}${code}` };
+  }).sort((a, b) => a.first.localeCompare(b.first));
+  return box("Programs", 7, h("span.small.soft", "open tickets by priority"), rows.map(({ code, open, done, all }) =>
+    h("button.person.code", { onclick: () => go("board", { project: code }), "data-tip": `${open.length} open, ${done} of ${all} finished` },
+      h("span.chip.code", code),
+      h("span.levels", [...Object.keys(PRIORITY), null].map((level) => { const count = open.filter((ticket) => (ticket.priority || null) === level).length; return count > 0 && h("span.tag", h("span", { class: level || "" }, `${level || "Not set"} × ${count}`)); }), !open.length && h("span.small.soft", "All finished")),
+      h("span.num.small", `${Math.round((100 * done) / all)}% done`))));
 }
 
 function weekChart(all) {
@@ -312,7 +381,7 @@ function weekChart(all) {
 const byUrgency = (a, b) => (a.priority || "P9").localeCompare(b.priority || "P9") || (a.due || "9999").localeCompare(b.due || "9999") || a.id - b.id;
 
 function board() {
-  const tickets = outer(shown());
+  const found = shown(), main = new Set(outer(found)), tickets = found.filter((ticket) => main.has(ticket) || ticket.status === "blocked");
   const lanes = ["new", "assigned", "in_progress", "blocked", "done"].filter((status) => status !== "new" || tickets.some((ticket) => ticket.status === "new"));
   const count = (status) => tickets.filter((ticket) => ticket.status === status).length;
   const jump = (status) => document.querySelector(`.lane[data-status="${status}"]`).scrollIntoView({ behavior: calm.matches ? "auto" : "smooth", inline: "center", block: "nearest" });
@@ -344,7 +413,7 @@ function card(ticket, n) {
     onpointerdown: (event) => pickUp(event, ticket), onclick: () => openTicket(ticket.id),
     onkeydown: press(() => openTicket(ticket.id)),
   },
-    h(".row", idOf(ticket), ticket.project && h("span.chip.code", ticket.project), h("span.grow"), urgency(ticket.priority)),
+    h(".row", idOf(ticket), h("span.grow"), tag(ticket)),
     h("h3", ticket.title),
     progress(ticket),
     ticket.status === "blocked" && h("p.why", icon("stop"), ticket.reason || "No reason given yet"),
@@ -357,7 +426,7 @@ const press = (act) => (event) => ["Enter", " "].includes(event.key) && (event.p
 
 /** Drag a card with the mouse. On a phone, open the ticket and tap its new status instead. */
 function pickUp(event, ticket) {
-  if (event.pointerType === "touch" || event.button !== 0) return;
+  if (event.pointerType === "touch" || event.button !== 0 || !moves(ticket)) return;
   const original = event.currentTarget, box = original.getBoundingClientRect(), from = { x: event.clientX, y: event.clientY };
   let flying = null, lane = null;
   const allowed = (target) => target && target.dataset.status !== "new" && target.dataset.status !== ticket.status;
@@ -404,6 +473,10 @@ function pickUp(event, ticket) {
   addEventListener("keydown", escape);
 }
 let dragging = false;
+
+/** Its owner and admins say how far a ticket is. Whoever raised it can only put a finished or cancelled one back. store.py decides. */
+const moves = (ticket) => data.me.admin || (ticket.owner === data.me.id && ticket.status !== "cancelled");
+const mayMove = (ticket, status) => moves(ticket) || (ticket.requester === data.me.id && !isOpen(ticket) && status === "assigned");
 
 async function changeStatus(ticket, status, from) {
   if (status === "done" && ticket.parts?.done < ticket.parts?.total) return void say(`Finish the other subtickets first: ${ticket.parts.done} of ${ticket.parts.total} done.`, true);
@@ -465,7 +538,7 @@ function list() {
       h("thead", h("tr", COLUMNS.map(([key, label]) => h("th", { "aria-sort": sort.by === key ? (sort.down ? "descending" : "ascending") : undefined },
         h("button", { onclick: () => { sort = { by: key, down: sort.by === key && !sort.down }; draw(); } }, label, sort.by === key ? (sort.down ? " ↓" : " ↑") : ""))))),
       h("tbody", tickets.map((ticket) => h("tr", { "data-id": ticket.id, tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
-        h("td.a-id", idOf(ticket)), h("td.a-title", newMark(ticket.id), ticket.title, progress(ticket)), h("td", statusChip(ticket.status)), h("td", urgency(ticket.priority) || h("span.soft.wide", "Not set")),
+        h("td.a-id", idOf(ticket)), h("td.a-title", newMark(ticket.id), ticket.title, progress(ticket)), h("td", statusChip(ticket.status)), h("td", tag({ priority: ticket.priority }) || h("span.soft.wide", "Not set")),
         h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td", ticket.project && h("span.chip.code", ticket.project)),
         h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
       all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
@@ -518,7 +591,7 @@ function people() {
       h("button.btn", { "aria-pressed": String(!!free), class: free ? "main" : "", onclick: () => setFilter({ free: free ? "" : "1" }) }, "Free now")),
     h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Open work", "Open", "Overdue", "Blocked", "Finished in 30 days"].map((label, i) => h("th", { style: { padding: "12px 10px", width: i === 1 ? "38%" : "" } }, label)))),
       h("tbody", some.map((someone) => h("tr", { "data-id": `person-${someone.id}`, tabindex: 0, onclick: () => go("board", { owner: someone.id }), onkeydown: press(() => go("board", { owner: someone.id })) },
-        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", [someone.team, someone.role && ROLES[someone.role], !someone.joined && "Not on the bot yet"].filter(Boolean).join(", "))))),
+        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", [someone.team, someone.role && levelOf(someone.role), !someone.joined && "Not on the bot yet"].filter(Boolean).join(", "))))),
         h("td.a-bar", { "data-tip": loadText(someone) }, someone.open.length ? loadBar(someone, most) : h("span.soft", "Free")),
         h("td.a-count", h("span.row", busyChip(someone), h("span.small.soft", someone.open.length >= data.overloaded ? "Overloaded" : someone.open.length >= data.busy ? "Busy" : ""))),
         h("td", someone.late ? h("span.chip.late", icon("clock"), String(someone.late)) : h("span.soft.wide", "0")),
@@ -579,19 +652,19 @@ function team() {
           h("input", { name: "name", autocomplete: "off", "aria-label": "Name on tickets", value: now.name, maxlength: 80, hidden: known }), roleSelect(now.role, undefined, "Role", known),
           h("button.btn.main", "Approve"), h("button.btn.danger", { type: "button", onclick: () => send(`/api/asking/${stranger.id}`, "DELETE", {}) }, "Decline"));
       })),
-    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Role", "Also called", "Telegram", ""].map((label) => h("th", { style: { padding: "12px 10px" } }, label)))),
+    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Level", "Also called", "Telegram", ""].map((label) => h("th", { style: { padding: "12px 10px" } }, label)))),
       h("tbody.plain", crew.people.map((someone) => h("tr",
-        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", [someone.team, someone.reports_to && `reports to ${nameOf(someone.reports_to)}`].filter(Boolean).join(", "))))),
+        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", someone.team)))),
         h("td", roleSelect(someone.role, async (event) => { if (await savePerson({ ...someone, role: event.target.value })) say(`${someone.name}: ${ROLES[event.target.value].toLowerCase()}`); else event.target.value = someone.role; event.target.blur(); }, `Role of ${someone.name}`)),
         h("td.wide", someone.also_called || h("span.soft", "None")),
         h("td", someone.joined ? h("span.chip.done", icon("check"), "Connected") : someone.link ? h("button.btn", { onclick: () => copy(someone.link, someone.name) }, "Copy join link") : h("span.soft", "Bot not connected")),
         h("td", h("button.btn", { onclick: () => openPerson(someone) }, icon("edit"), "Edit"))))))),
-    h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "Admins and department heads see and change everything. A project manager's tickets go to the department head. A team lead gives work to the people who report to them, and can split a ticket into subtickets. Engineers see only their own tickets. A join link works once, for the person it was made for. Under “Also called”, list nicknames and the ways a name gets misheard.")];
+    h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "Admins see and change everything, split tickets and give them to anyone. Project managers raise main tickets and see how far those are; their tickets go to the admin who gets new requests. Engineers see only their own tickets. A join link works once, for the person it was made for. Under “Also called”, list nicknames and the ways a name gets misheard.")];
 }
 
 const roleSelect = (role, onchange, label = "Role", hidden = false) => h("select", { name: "role", "aria-label": label, onchange, hidden }, Object.entries(ROLES).map(([value, text]) => h("option", { value, selected: role === value }, text)));
 
-const savePerson = ({ id, name, role, team, also_called, reports_to }) => send(id ? `/api/person/${id}` : "/api/person", id ? "PUT" : "POST", { name, role, team, also_called, reports_to });
+const savePerson = ({ id, name, role, team, also_called }) => send(id ? `/api/person/${id}` : "/api/person", id ? "PUT" : "POST", { name, role, team, also_called });
 
 function openPerson(someone) {
   const form = $("form"), field = (label, control) => h("label", label, control);
@@ -601,15 +674,13 @@ function openPerson(someone) {
   };
   present(form, someone ? someone.name : "Add person", h(".inside", h("form", { onsubmit: async (event) => {
     event.preventDefault();
-    const { name, role, team, also_called, reports_to } = event.target;
-    if (await savePerson({ id: someone?.id, name: name.value, role: role.value, team: team.value, also_called: also_called.value, reports_to: Number(reports_to.value) || null })) form.close(), say(`Saved ${name.value}`);
+    const { name, role, team, also_called } = event.target;
+    if (await savePerson({ id: someone?.id, name: name.value, role: role.value, team: team.value, also_called: also_called.value })) form.close(), say(`Saved ${name.value}`);
   } },
     h("h1", someone ? someone.name : "Add person"),
     field("Full name", h("input", { name: "name", autocomplete: "off", required: true, minlength: 2, maxlength: 80, value: someone?.name || "" })),
     field("Also called", h("input", { name: "also_called", maxlength: 300, value: someone?.also_called || "", placeholder: "GM, Ganesh" })),
-    h(".pair", field("Role", roleSelect(someone?.role || "")), field("Reports to", h("select", { name: "reports_to" }, h("option", { value: "" }, "Nobody"),
-      crew.people.filter((other) => other.id !== someone?.id).map((other) => h("option", { value: other.id, selected: other.id === someone?.reports_to }, other.name))))),
-    field("Team", h("input", { name: "team", maxlength: 60, value: someone?.team || "", placeholder: "RTL design" })),
+    h(".pair", field("Level", roleSelect(someone?.role || "")), field("Team", h("input", { name: "team", maxlength: 60, value: someone?.team || "", placeholder: "RTL design" }))),
     h(".end", someone?.joined && h("button.btn", { type: "button", onclick: cut("relink", `Disconnect ${someone.name}'s phone and dashboard? They'll need a new join link.`, "Disconnected. Send them the new link.") }, "Disconnect phone"),
       someone && h("button.btn.danger", { type: "button", onclick: cut("remove", `Remove ${someone.name} from the team? Their finished tickets stay.`, `${someone.name} removed`) }, "Remove"),
       h("span.grow"), h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", "Save")))));
@@ -644,15 +715,15 @@ async function openTicket(id) {
   const steps = ["assigned", "in_progress", "blocked", "done"];
   const local = data.tickets.find((one) => one.id === id) || ticket;
   const inside = h(".inside",
-    h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, `#${ticket.parent} › #${ticket.id}`) : idOf(ticket), ticket.project && h("span.chip.code", ticket.project), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
+    h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, `#${ticket.parent} › #${ticket.id}`) : idOf(ticket), tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
       ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"), h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
     h("h1", ticket.title),
-    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), style: { "--tone": status === "blocked" ? "var(--copper)" : status === "assigned" ? "var(--blue)" : "var(--power)" },
+    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": status === "blocked" ? "var(--copper)" : status === "assigned" ? "var(--blue)" : "var(--power)" },
       onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status]))),
     ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
     ticket.undelivered && h("p.note", ticket.undelivered === "blocked" ? `Telegram refused this message, most likely because ${nameOf(ticket.owner)} has blocked the bot. Please tell them yourself.`
       : person(ticket.owner)?.joined ? "Telegram hasn't delivered this yet. The bot keeps trying." : `${nameOf(ticket.owner)} hasn't joined the bot, so they haven't seen this. ${data.me.admin ? "Their join link is on the Team page." : ""}`),
-    h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : "Nobody yet"), h("dt", "Priority"), h("dd", urgency(ticket.priority) || h("span.soft", "Not set")),
+    h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : "Nobody yet"), h("dt", "Program"), h("dd", tag({ project: ticket.project }) || h("span.soft", "Not set")), h("dt", "Priority"), h("dd", tag({ priority: ticket.priority }) || h("span.soft", "Not set")),
       h("dt", "Due"), h("dd", dueChip(ticket) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)))),
     (ticket.parts || ticket.may_split) && h("section", h(".row", h("h2", "Subtickets"), progress(ticket), h("span.grow"),
       ticket.may_split && h("button.btn", { onclick: () => openForm(null, ticket) }, icon("plus"), "Add")),
@@ -661,7 +732,7 @@ async function openTicket(id) {
     h("details.table", h("summary", "What was said"), h("p.said", ticket.said)),
     h("details.table", h("summary", `History (${ticket.history.length})`), h("ul.past", ticket.history.filter((line) => !["comment", "file"].includes(line.kind)).map((line) =>
       h("li", face(line.who), h("div", h("b", nameOf(line.who)), " ", line.text, " ", h("span.small.soft", since(line.at))))))),
-    ticket.may_cancel && !["cancelled", "done"].includes(ticket.status) && h(".end", h("button.btn.danger", { onclick: async () => {
+    ticket.may_edit && !["cancelled", "done"].includes(ticket.status) && h(".end", h("button.btn.danger", { onclick: async () => {
       const left = ticket.parts ? ticket.parts.total - ticket.parts.done : 0;
       if (!confirm(`Cancel ticket #${id}${left ? ` and its ${plural(left, "open subticket")}` : ""}? ${left ? "Everyone working on them will be told." : ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`)) return;
       if (await send(`/api/ticket/${id}/status`, "POST", { status: "cancelled" })) say(`#${id} cancelled`), panel.close();
@@ -757,7 +828,7 @@ function openForm(ticket, main) {
     h(".pair",
       field("Owner", h("select", { name: "owner", required: data.me.role === "manager" || team.some((someone) => someone.id === ticket?.owner) }, !only && h("option", { value: "" }, "Nobody yet"), team.map((someone) => {
         const open = data.tickets.filter((one) => one.owner === someone.id && isOpen(one)).length;
-        return h("option", { value: someone.id, selected: ticket?.owner === someone.id }, `${someone.name}${data.me.leads ? ` (${open} open)` : ""}`);
+        return h("option", { value: someone.id, selected: ticket?.owner === someone.id }, `${someone.name}${data.me.admin ? ` (${open} open)` : ""}`);
       }))),
       field("Priority", h("select", { name: "priority" }, h("option", { value: "" }, "Not set"), Object.entries(PRIORITY).map(([code, text]) => h("option", { value: code, selected: ticket?.priority === code }, `${code} ${text}`))))),
     h(".pair",
@@ -842,8 +913,8 @@ const VIEWS = {
   people: ["Workload", people, "Load"], calendar: ["Calendar", calendar, "Dates"], team: ["Team", team, "Team"],
 };
 
-const mayOpen = (view) => (view === "team" ? data.me.admin : view === "people" ? data.me.leads : true);
-const viewName = (view) => (view === "list" && !data.me.admin ? (data.me.leads ? "Team tickets" : "My tickets") : VIEWS[view][0]);
+const mayOpen = (view) => (view === "team" || view === "people" ? data.me.admin : view === "list" ? data.me.raises : true);
+const viewName = (view, short) => (view === "overview" && !data.me.admin ? (data.me.raises ? (short ? "Requests" : "My requests") : short ? "Work" : "My work") : view === "list" && !data.me.admin ? "My tickets" : VIEWS[view][short ? 2 : 0]);
 
 function sideBar(view) {
   const open = outer(data.tickets.filter(isOpen)).length;
@@ -852,9 +923,9 @@ function sideBar(view) {
   $("side").replaceChildren(...[
     drawing("0 0 224 400", "traces", [...traces, ...pads]),
     h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),
-    h("nav", { "aria-label": "Pages" }, Object.entries(VIEWS).filter(([key]) => mayOpen(key)).map(([key, [, , short]]) =>
-      h("button.nav", { "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": viewName(key) + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", viewName(key)), h("span.short", short), key === "board" && h("span.count.num", String(open)), key === "team" && data.asking > 0 && h("span.chip.blocked.count.num", { "data-tip": "Waiting for approval" }, String(data.asking))))),
-    h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", ROLES[data.me.role])),
+    h("nav", { "aria-label": "Pages" }, Object.entries(VIEWS).filter(([key]) => mayOpen(key)).map(([key]) =>
+      h("button.nav", { "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": viewName(key) + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", viewName(key)), h("span.short", viewName(key, true)), key === "board" && h("span.count.num", String(open)), key === "team" && data.asking > 0 && h("span.chip.blocked.count.num", { "data-tip": "Waiting for approval" }, String(data.asking))))),
+    h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", levelOf(data.me.role))),
       h("button", { onclick: () => { const dark = document.documentElement.dataset.theme !== "dark"; setTheme(dark ? "dark" : "light"); localStorage.theme = dark ? "dark" : "light"; }, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
       h("button", { onclick: async () => (await send("/logout", "POST", {})) && location.reload(), "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))),
     data.me.raises && h("button.float", { onclick: () => openForm() }, icon("plus"), "New ticket")].filter(Boolean));

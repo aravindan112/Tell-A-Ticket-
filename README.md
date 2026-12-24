@@ -16,7 +16,7 @@ The bot answers with one message:
 
 ```
 Ticket #12: Check J3 pin 14 and update self-test script
-Meera · P1 · due Thu 24 Dec · ORION
+Meera · ORION · 🟠 P1 High · due Thu 24 Dec
 
 J3 pin 14 on the ORION board is not giving any output at 3.3 V.
 Find the cause, then update the self-test script.
@@ -40,26 +40,63 @@ Tap **Send** and Meera gets it privately, with **Start**, **Blocked** and **Done
 
 | Board | Ticket and discussion |
 |---|---|
-| ![Board with cards in five columns, dark theme](docs/images/board.png) | ![One ticket with status buttons, details and a chat](docs/images/ticket.png) |
+| ![Board with one column for each status, dark theme](docs/images/board.png) | ![One ticket with status buttons, details and a chat](docs/images/ticket.png) |
 
-![The dashboard on a phone: overview, board and ticket list](docs/images/phone.png)
+![The start page on a phone for an admin, a project manager and an engineer](docs/images/phone.png)
 
 ## Who can do what
 
 | | Sees | Raises tickets | Gives them to |
 |---|---|---|---|
-| **Department head**, **Admin** | Everything, and manages the team | Yes | Anyone |
-| **Project manager** | The tickets they raised and how far they are | Yes | The department head only |
-| **Team lead** | Their own tickets and their team's | Subtickets of their own tickets | People who report to them |
+| **Admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
+| **Project manager** | The tickets they raised and how far they are | Yes, main tickets | The admin who gets new requests |
 | **Engineer** | Their own tickets | No | Nobody |
 
-Everyone can start, block and finish their own tickets, and comment on and add files to any ticket they see. If a project manager names someone in a voice note, the ticket still goes to the department head, with that name as a suggestion. An admin differs from a department head in one way: project managers' tickets don't go to them.
+Each level has its own start page: admins see what needs a decision, project managers how far their requests are, and engineers what to do first.
+
+Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. Everyone can comment on and add files to any ticket they see. One admin has the level **Admin, gets new requests**: project managers' tickets go there. If a project manager names someone in a voice note, that name goes along as a suggestion.
 
 These rules are checked on the server for every request.
 
 ### Subtickets
 
-A team lead can split a ticket: tap **Split** in Telegram and say one part and who should do it, or use **Add** on the dashboard. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked. It can be marked done only after all of them, and its owner gets a message with a **Done** button when the last one is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets only; open one to see its parts.
+An admin can split a ticket: tap **Split** in Telegram and say one part and who should do it, or use **Add** on the dashboard. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked. It can be marked done only after all of them, and its owner gets a message with a **Done** button when the last one is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
+
+## The day
+
+The bot writes by itself three times on a working day, and only to people it has something to tell.
+
+| When | Who | What |
+|---|---|---|
+| 09:00 | Everyone with open tickets | What to do first, at most five, with a button for each |
+| 17:00 | People with work in progress, or due and not started | "How far are these?" with **Done**, **Blocked** and **Still on it**. Not asked if they already said something that day |
+| 18:00 | Admins and project managers | A recap: finished, blocked, late, started, without an owner, and without news for two days |
+
+The order is: late, due today, P0, blocked, in progress, new, and the rest by priority and due date. A main ticket that waits for its parts is left out. So a new ticket is in the list from the first day, and nobody is reminded of all their tickets at once.
+
+![The messages an admin, a project manager and an engineer get](docs/images/telegram.png)
+
+`/today` and `/recap` give the same at any time. An admin sees and changes the times with `/reminders`:
+
+```
+/reminders morning 9:30
+/reminders evening off
+/reminders days mon-sat
+/reminders holiday 26 Jan
+```
+
+## Only work
+
+Every ticket, change, comment, reason, name and file is checked before anyone else can see it, in Telegram and on the dashboard:
+
+- Sexual or insulting text is refused, by a word list (`blocked.txt`) and by the writing model, which also knows other languages. A new ticket that is clearly private is refused too.
+- A long text is checked piece by piece, so an insult can't hide between ordinary sentences.
+- Pictures are looked at by a small model on this PC. Nudity is refused, and so is a picture it can't read.
+- Videos, moving pictures, sound files, programs and web pages can't be attached, and nobody can fill the disk: 300 MB a day for each person.
+- Nobody can send the bot more than 40 messages or taps a minute.
+- If the writing model isn't answering, nothing new is let through. It asks you to try again in a minute.
+
+No filter catches everything. It doesn't look inside PDF, Office or zip files, and an insult in a language written in English letters can get through. An admin can cancel a ticket, and each entry shows who wrote it.
 
 ## How it works
 
@@ -78,8 +115,10 @@ flowchart LR
 |---|---|
 | `ticket.py` | Speech to text, ticket writing and all the checks |
 | `bot.py` | Telegram messages and buttons |
-| `store.py` | People, tickets, history and unsent messages in SQLite |
-| `web.py` | Dashboard server: sign-in, permissions, live updates |
+| `daily.py` | The morning list, the evening question and the recap |
+| `guard.py`, `blocked.txt` | What may not get onto the board |
+| `store.py` | People, tickets, history, permissions and unsent messages in SQLite |
+| `web.py` | Dashboard server: sign-in, live updates |
 | `static/`, `templates/` | Dashboard page in plain JavaScript and CSS, no build step |
 | `vocab.txt` | Technical terms it should spell correctly |
 
@@ -95,17 +134,17 @@ You need a Windows PC that stays on, with an NVIDIA graphics card. It was built 
    ```
 2. In Telegram, open **@BotFather**, send `/newbot` and follow the questions. It gives you a token. Then send `/setjoingroups`, choose your bot and tap **Disable**.
 3. Copy `.env.example` to `.env` and paste the token after `TELEGRAM_BOT_TOKEN=`. Never share this file.
-4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `admin`. The other roles are `head`, `manager` and `lead`; leave it empty for an engineer.
+4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `admin`. The admin who gets project managers' requests has the role `head`, and a project manager `manager`. Leave it empty for an engineer.
 5. Start it:
    ```
    uv run bot.py
    ```
-   The first start downloads the speech model, about 3 GB. Then it prints a personal link for each person. Open yours and press **Start**.
+   The first start downloads the speech model, about 3 GB, and the picture checker, 88 MB, with the first picture. Then it prints a personal link for each person. Open yours and press **Start**.
 6. If Windows asks whether Python may use the network, allow it. Otherwise phones can't open the dashboard.
 
 ### Keep it running
 
-`powershell -ExecutionPolicy Bypass -File autostart.ps1` makes Windows start the bot when you sign in, with no window, and start it again within a minute if it ever stops. Run it again to restart the bot, or add `-Off` to stop it for good.
+`powershell -ExecutionPolicy Bypass -File autostart.ps1` makes Windows start the bot when you sign in, with no window, and start it again within a minute if it ever stops or hangs. Run it again to restart the bot, or add `-Off` to stop it for good.
 
 The PC must stay on and signed in; locking the screen is fine. After a restart or a power cut, someone has to sign in to Windows once. Messages sent while it was off are picked up when it starts, for up to 24 hours. Problems and join links are written to `bot.log`.
 
@@ -121,7 +160,7 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 **Add people.** They open the bot and press **Start**, and an admin approves them on the Team page. Or an admin adds them there and sends them their one-time link. For many at once, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
 
-**Set someone's role.** On the Team page, choose their role. It works at once, and you can change it back the same way. For a team lead, open each person in their team, tap **Edit** and choose the lead under **Reports to**.
+**Set someone's level.** On the Team page, choose it next to their name. It works at once, and you can change it back the same way.
 
 **Someone lost their phone.** Open that person on the Team page and tap **Disconnect phone**. The old phone and browser stop working at once.
 

@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,12 +34,15 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
+import daily
+import guard
 import store
 import ticket as tk
 import web
 
 log = logging.getLogger("bot")
 Context = ContextTypes.DEFAULT_TYPE
+CHECK_AGAIN = (0, 5, 20)  # seconds before each try, while the writing model isn't answering
 MAX_FILE = 20_000_000  # Telegram lets bots fetch files up to 20 MB
 MAX_SECONDS = 600  # longer notes could overflow the model's 8192-token window and lose text
 NAMES_SHOWN = 24  # Telegram refuses a message with more than 100 buttons
@@ -52,30 +56,30 @@ WORK_STATUS = {"start": "in_progress", "blocked": "blocked", "done": "done"}
 CHANGE, WAITING, WHO, NOT_HEARD = "What should change?", "What are you waiting on?", "Who should do this?", "I didn't hear a "
 PART = "What is the subticket?"
 BLOCKED = "blocked the bot"
+TAPS_A_MINUTE = 40  # more than this from one person is a stuck phone or someone playing
+VOICE_WAITING = 10  # voice notes of one person that may wait to be written
+HANGS = 10  # half-minute checks in a row without an answer before the bot restarts itself
 MODELS = asyncio.Lock()  # the graphics card fits one note at a time; others wait their turn
 WRITING = defaultdict(asyncio.Lock)  # by ticket: corrections are applied one after the other, never to an old version
+LISTENING = defaultdict(int)  # voice notes being heard or waiting for it, by person
 SENDING = asyncio.Lock()  # whoever sends, moves or removes a card holds this, so none is sent twice
 
 
 def help_text(me: sqlite3.Row) -> str:
     if store.full(me):
         return (
-            "Send me a voice note about one task and I'll turn it into a ticket. Say who should do it, how urgent it is "
-            "and when it's due. /dashboard shows everyone's work."
+            "Send me a voice note about one task and I'll turn it into a ticket. Say who should do it, for which program, how "
+            "urgent it is and when it's due. /today shows what to do first, /recap what got done, /dashboard everyone's work, "
+            "and /reminders when I send messages by myself."
         )
     if me["role"] == "manager":
         return (
-            "Send me a voice note about one task and I'll write a ticket for the department head. Say how urgent it is "
-            "and when it's due. /dashboard shows your tickets and how far they are."
-        )
-    if me["role"] == "lead":
-        return (
-            "I'll message you when you get a ticket. Tap Assign to give it to someone in your team, or Split to make "
-            "subtickets. /dashboard shows your team's tickets."
+            "Send me a voice note about one task and I'll write a ticket and send it to the head of the department. Say for which "
+            "program, how urgent it is and when it's due. /recap shows how your tickets are doing, and /dashboard has all of them."
         )
     return (
         "I'll message you when you get a ticket. Tap Start, Blocked or Done under it, or reply to it by voice or text "
-        "to tell the person who raised it something. /dashboard shows your tickets."
+        "to tell the person who raised it something. /today shows what to do first, and /dashboard all your tickets."
     )
 
 
@@ -122,7 +126,7 @@ def who(db: sqlite3.Connection, viewer: sqlite3.Row, person_id: int) -> str:
 def editing(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
     """Their change to a sent ticket is waiting to be saved. Changes from before this was noted are the requester's."""
     by = row["revision"] and json.loads(row["revision"]).get("by", row["requester_id"])
-    return by == viewer["id"] and store.may_edit(db, viewer, row)
+    return by == viewer["id"] and store.may_edit(viewer, row)
 
 
 def moved_on(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
@@ -141,6 +145,8 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
     line = lines[0]
     by, kind, text = line["person_id"], line["kind"], line["text"]
     name, mine = who(db, viewer, by), by == viewer["id"]
+    about = daily.program_and_priority(tk.Ticket.model_validate_json(row["ticket"]))
+    new = f"🔔 New from {name}" + (f": {about}" if about else "")
     blocked = "You're blocked" if mine else f"{name} is blocked"
     if kind == "comment":
         if row["status"] == "blocked" and by == row["owner_id"] and text == row["blocked_reason"]:
@@ -150,12 +156,14 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
         return f"📎 {name} added a file: {text}"
     if kind == "edited":
         return f"✏️ {name} changed it: {text}"
+    if kind == "still":
+        return f"🔧 {'You are' if mine else f'{name} is'} still on it"
     if kind == "subtickets":
         return "✅ Every subticket is done" if text == store.ALL_DONE else f"➕ {name} {text}"
     if kind == "assigned":
         to = text.removeprefix("assigned it to ")
         if row["owner_id"] == viewer["id"]:
-            return "📌 You took this" if mine else f"🔔 New from {name}"
+            return "📌 You took this" if mine else new
         return f"➡️ {name} sent it to {to}"
     if kind == "status":
         label, _, reason = text.removeprefix("moved it to ").partition(": ")
@@ -166,13 +174,14 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
             return f"▶️ {name} {'reopened' if before.endswith(store.LABELS['done']) else 'started'} this"
         said = {store.LABELS["done"]: f"✅ {name} finished this", store.LABELS["cancelled"]: f"✖️ {name} cancelled this"}
         return said.get(label, f"{name} moved it to {label}")
-    return "You raised this" if mine else f"🔔 New from {name}"
+    return "You raised this" if mine else new
 
 
 def facts(t: tk.Ticket, *first_and_last: str | None) -> str:
     first, *last = first_and_last
     due = t.due_date and f"due {t.due_date:%a} {t.due_date.day} {t.due_date:%b}"
-    return " · ".join(filter(None, [first, t.priority, due, t.project_code, *last]))
+    level = t.priority and f"{daily.MARKS[t.priority]} {daily.LEVELS[t.priority]}"
+    return " · ".join(filter(None, [first, t.project_code, level, due, *last]))
 
 
 def part_of(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> str | None:
@@ -237,9 +246,11 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
         for line in reversed(thread)
     ]
     extra = []
-    if owner and not owner["telegram_id"] and owner["invite_code"] and store.may_edit(db, viewer, row):
-        extra.append(f"{owner['name']} hasn't joined yet. Forward them this link:\n{invite_link(context, owner)}")
-    elif owner and not mine and store.may_edit(db, viewer, row):
+    if owner and not owner["telegram_id"] and owner["invite_code"] and store.may_edit(viewer, row):
+        # whoever opens the link is that person from then on, so only an admin may see it
+        link = f"Forward them this link:\n{invite_link(context, owner)}" if store.full(viewer) else "They get this as soon as they do."
+        extra.append(f"{owner['name']} hasn't joined yet. {link}")
+    elif owner and not mine and store.may_edit(viewer, row):
         sent = db.execute(
             "SELECT problem FROM outbox WHERE ticket_id = ? AND person_id = ? AND text IS NULL ORDER BY id DESC", (ticket_id, owner["id"])
         ).fetchone()
@@ -253,7 +264,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
         rows.append([(name, f"{name.lower()}:{ticket_id}") for name, status in work if status != row["status"] and not (name == "Done" and waits)])
         if any(someone["id"] != viewer["id"] for someone in store.takers(db, viewer)):
             rows.append([("Assign", f"assign:{ticket_id}")] + [("Split", f"split:{ticket_id}")] * store.may_split(viewer, row))
-    if row["status"] == "new" and store.may_edit(db, viewer, row):
+    if row["status"] == "new" and store.may_edit(viewer, row):
         extra.append(f"{WHO} Tap a name, or reply with one.")
         rows += name_buttons(db, viewer, f"give:{ticket_id}")
     if row["requester_id"] == viewer["id"]:
@@ -294,7 +305,9 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     elif t.owner and not named:
         checks.append(f"⚠️ I can't tell who should do it from “{clip(t.owner, 100)}”. {then}")
     task = t.title != tk.NO_TASK
-    unsaid = [name for name, value in (("task", task), ("priority", t.priority), ("due date", t.due_date)) if not value]
+    main = store.get(db, row["parent_id"])  # a subticket gets the program of its main ticket
+    program = t.project_code or main and tk.Ticket.model_validate_json(main["ticket"]).project_code
+    unsaid = [name for name, value in (("task", task), ("program", program), ("priority", t.priority), ("due date", t.due_date)) if not value]
     if unsaid and is_draft:
         checks.append(f"Missing: {', '.join(unsaid)}. Reply to add {'them' if len(unsaid) > 1 else 'it'}, or send it as it is.")
     if owner and (is_draft or moved and not refused):
@@ -494,7 +507,8 @@ async def hand_over(context: Context, me: sqlite3.Row, ticket_id: int, owner: sq
     if owner["id"] == me["id"]:
         return "Saved. It's yours.", False
     if not owner["telegram_id"]:
-        return f"{name} hasn't joined yet. Forward them the link in the message.", True
+        link = "Forward them the link in the message." if store.full(me) else "They get it as soon as they do."
+        return f"{name} hasn't joined yet. {link}", True
     # a tap is answered within seconds or not at all, so only this one message goes first; the caller delivers the rest
     if SENDING.locked():
         return f"Sending to {name}", False
@@ -522,6 +536,7 @@ async def background(app: Application) -> None:
         await asyncio.sleep(CHECK_SECONDS)
         try:
             await deliver(app)
+            await daily_round(app)
             store.back_up(app.bot_data["db"])
             if store.PEOPLE_FILE.exists() and (changed := store.PEOPLE_FILE.stat().st_mtime) != seen:
                 store.import_people(app.bot_data["db"])
@@ -533,16 +548,119 @@ async def background(app: Application) -> None:
             log.exception("Background round failed")
 
 
+# --- the day's messages -----------------------------------------------------
+
+
+async def send_daily(context: Context, person: sqlite3.Row, kind: str, by_itself: bool = True) -> bool:
+    """Send one of the day's messages and take the one before it away. False if there is nothing to say."""
+    db, now = context.bot_data["db"], datetime.now(tk.IST)
+    day, made = now.date() if by_itself else None, daily.write(db, person, kind, now)
+    if not made:
+        if by_itself:
+            daily.note(db, person["id"], kind, None, [], day)
+        return False
+    (text, buttons), ids = made
+    async with SENDING:
+        sent = await context.bot.send_message(person["telegram_id"], text, parse_mode="HTML", reply_markup=keyboard(*buttons, [("Open dashboard", "open:0")]))
+        before = [daily.last(db, person["id"], one) for one in (("recap",) if kind == "recap" else ("morning", "evening"))]
+        daily.note(db, person["id"], kind, sent.message_id, ids, day)
+        for old in before:
+            if old and old["message_id"]:
+                gone = (person["telegram_id"], old["message_id"], "My newer message is below.")
+                try:
+                    await remove(context, *gone)
+                except TelegramError:
+                    context.bot_data.setdefault("leftovers", []).append(gone)
+    return True
+
+
+async def daily_round(context: Context) -> None:
+    """Whatever is due by now and not sent yet. After a restart it carries on where it stopped."""
+    db, now = context.bot_data["db"], datetime.now(tk.IST)
+    for kind in daily.due(db, now):
+        for person in store.people(db):
+            sent = daily.last(db, person["id"], kind)
+            if sent and sent["day"] == now.date().isoformat():
+                continue
+            if not person["telegram_id"]:  # someone who joins at noon doesn't get this morning's message
+                daily.note(db, person["id"], kind, None, [], now.date())
+                continue
+            try:
+                await send_daily(context, person, kind)
+            except (Forbidden, BadRequest) as error:
+                log.warning("No %s message for person %s: %s", kind, person["id"], error)
+                daily.note(db, person["id"], kind, None, [], now.date())
+            except TelegramError as error:
+                log.warning("Telegram isn't answering, will retry: %s", error)
+                return
+
+
+async def on_command(update: Update, context: Context) -> None:
+    """/today, /recap and /reminders"""
+    db, message = context.bot_data["db"], update.effective_message
+    me = store.by_telegram(db, update.effective_user.id)
+    command, _, words = message.text.partition(" ")
+    command = command[1:].split("@")[0].lower()
+    if command == "today":
+        if not await send_daily(context, me, "morning", by_itself=False):
+            await say(context, me["telegram_id"], "Nothing is waiting for you right now.")
+    elif command == "recap":
+        if not store.may_raise(me):
+            await say(context, me["telegram_id"], "The recap is for admins and project managers. /today shows your own tickets.")
+        elif not await send_daily(context, me, "recap", by_itself=False):
+            await say(context, me["telegram_id"], "There are no tickets yet.")
+    elif not store.full(me):
+        await say(context, me["telegram_id"], "Only an admin can change when I send messages.")
+    else:
+        today = datetime.now(tk.IST).date()
+        clear = not words.strip() or daily.change(db, words, today)
+        await say(context, me["telegram_id"], daily.schedule(db, today) if clear else f"I didn't understand “{clip(words, 100, '…')}”, so nothing changed.\n\n{daily.USAGE}")
+    await quietly(context.bot.delete_message(me["telegram_id"], message.message_id))
+
+
+async def on_day(update: Update, context: Context) -> None:
+    """A tap under the morning or evening message."""
+    query, db = update.callback_query, context.bot_data["db"]
+    _, action, ticket_id = query.data.split(":")
+    me, row = store.by_telegram(db, query.from_user.id), store.get(db, int(ticket_id))
+    if not row or not store.may_see(db, me, row):
+        await quietly(query.answer("You can't open that ticket."))
+    elif row["status"] not in store.OPEN:  # a button from this morning
+        await quietly(query.answer(f"That ticket is already {store.LABELS[row['status']].lower()}."))
+    elif action != "still":
+        await on_work(query, context, me, row, WORK_STATUS[action])
+    elif row["owner_id"] != me["id"]:
+        await quietly(query.answer("That ticket has someone else now."))
+    else:
+        if not daily.told_today(db, row, datetime.now(tk.IST).date()):
+            store.log(db, row["id"], me["id"], "still", "is still on it")
+        await quietly(query.answer("Thanks, noted."))
+        await deliver(context)
+    message_id = query.message.message_id
+    for kind in ("morning", "evening"):
+        held = daily.last(db, me["id"], kind)
+        if held and held["message_id"] == message_id:
+            text, buttons = daily.again(db, me, kind, json.loads(held["tickets"]), datetime.now(tk.IST))
+            shown = {"parse_mode": "HTML", "reply_markup": keyboard(*buttons, [("Open dashboard", "open:0")])}
+            await quietly(context.bot.edit_message_text(text, chat_id=me["telegram_id"], message_id=message_id, **shown))
+
+
 # --- who may use the bot ----------------------------------------------------
 
 
 async def only_registered(update: Update, context: Context) -> None:
     db, user = context.bot_data["db"], update.effective_user
-    if user and store.by_telegram(db, user.id):
+    known = user and store.by_telegram(db, user.id)
+    if user and guard.too_many(user.id, TAPS_A_MINUTE if known else 6):
+        if guard.too_many(("told", user.id), 1):  # said once a minute, or the answers would be a flood too
+            raise ApplicationHandlerStop
+        await quietly(say(context, user.id, "That's a lot at once. Please wait a minute; I didn't take the last one."))
+        raise ApplicationHandlerStop
+    if known:
         return
     if user and update.effective_message:
         words = update.effective_message.text or ""
-        if person := store.join(db, words.removeprefix("/start "), user.id):
+        if person := store.join(db, words.removeprefix("/start "), user.id, user.full_name[:80], user.username):
             store.send_open_tickets(db, person["id"])
             await say(context, user.id, f"Hello {person['name']}, you're connected. {help_text(person)}")
         elif words.startswith("/start"):
@@ -638,14 +756,14 @@ def answering(db: sqlite3.Connection, me: sqlite3.Row, message: Message) -> tupl
             purpose = "edit" if row["requester_id"] == me["id"] else ""
         elif NOT_HEARD in question and (message.text or message.voice or message.audio):
             # asked by the earlier bot, whose reply box stays open after Send, so a voice note about the next task lands here
-            purpose = "edit" if message.text and store.may_edit(db, me, row) else ""
+            purpose = "edit" if message.text and store.may_edit(me, row) else ""
         elif PART in question:
             purpose = "split" if store.may_split(me, row) else ""
-        elif CHANGE in question and store.may_edit(db, me, row) or (
+        elif CHANGE in question and store.may_edit(me, row) or (
             (card or row["draft_message_id"] == reply.message_id) and editing(db, me, row) and not moved_on(db, me, row)
         ):
             purpose = "edit"
-        elif (WHO in question or card) and row["status"] == "new" and store.may_edit(db, me, row):
+        elif (WHO in question or card) and row["status"] == "new" and store.may_edit(me, row):
             purpose = "owner"
         elif WAITING in question and row["status"] == "blocked" and row["owner_id"] == me["id"]:
             purpose = "reason"
@@ -682,8 +800,7 @@ async def on_voice(update: Update, context: Context) -> None:
     # a voice note that replies to nothing is always a new ticket, from those who may raise one
     row, purpose = answering(db, me, message) if message.reply_to_message or not store.may_raise(me) else (None, "")
     if not row and not store.may_raise(me):
-        how = "To add a subticket, tap Split under the main ticket." if me["role"] == "lead" else "Your lead or manager raises the tickets."
-        await say(context, chat, f"{how} To say something about a ticket, reply to its message.")
+        await say(context, chat, "Admins and project managers raise the tickets. To say something about a ticket, reply to its message.")
         return
     if not row and not store.takers(db, me):
         await say(context, chat, store.NO_HEAD)
@@ -691,6 +808,18 @@ async def on_voice(update: Update, context: Context) -> None:
     if voice.duration > MAX_SECONDS:
         await say(context, chat, "That's over 10 minutes. Please send it as shorter voice notes.")
         return
+    if LISTENING[me["id"]] >= VOICE_WAITING:
+        await say(context, chat, f"I'm still writing your last {VOICE_WAITING} voice notes. Please send this one again in a minute.")
+        return
+    LISTENING[me["id"]] += 1
+    try:
+        await listen(context, me, message, voice, row, purpose)
+    finally:
+        LISTENING[me["id"]] -= 1
+
+
+async def listen(context: Context, me: sqlite3.Row, message: Message, voice, row: sqlite3.Row | None, purpose: str) -> None:
+    db, chat = context.bot_data["db"], me["telegram_id"]
     warming = asyncio.create_task(asyncio.to_thread(tk.warm_up))
     await react(context, chat, message, "👀")
     await quietly(context.bot.send_chat_action(chat, ChatAction.TYPING))
@@ -701,6 +830,8 @@ async def on_voice(update: Update, context: Context) -> None:
     if not heard:
         await say(context, chat, "I couldn't hear any words in that. Please try again.")
         return
+    if not await for_work(context, me, heard, not row or purpose == "split"):
+        return
     if not row or purpose == "split":
         row, purpose = await begin(context, me, heard, message.message_id, row and row["id"], respelled), ""
     elif purpose in ("edit", "owner"):  # deleted later; what someone said to a colleague stays
@@ -710,6 +841,23 @@ async def on_voice(update: Update, context: Context) -> None:
             async with SENDING:
                 await quietly(ring(context, me, row["id"], shown=(esc(text), None)))
     await on_words(context, me, row, purpose, heard, message, respelled)
+
+
+async def for_work(context: Context, me: sqlite3.Row, words: str, new_ticket: bool = False) -> bool:
+    """False, after telling them why, if this doesn't belong on the board. Nothing of it is kept."""
+    for pause in CHECK_AGAIN:
+        if pause:
+            await asyncio.sleep(pause)
+        if (kind := await asyncio.to_thread(guard.judge, words)) != "unchecked":
+            break
+    if kind == "unchecked":
+        await say(context, me["telegram_id"], guard.UNCHECKED)
+        return False
+    if kind == "offensive" or kind == "personal" and new_ticket:
+        log.warning("Refused %s content from person %s", kind, me["id"])
+        await say(context, me["telegram_id"], guard.OFFENSIVE if kind == "offensive" else guard.PERSONAL)
+        return False
+    return True
 
 
 async def begin(
@@ -738,8 +886,13 @@ async def on_file(update: Update, context: Context) -> None:
     if (sent.file_size or 0) > MAX_FILE:
         await say(context, chat, "Telegram only lets me fetch files up to 20 MB. Please add this one on the dashboard.")
         return
-    contents = await fetch(sent)
-    store.add_file(db, row["id"], getattr(sent, "file_name", None) or f"photo-{store.now()[:10]}.jpg", contents.getvalue(), me["id"])
+    if message.caption and not await for_work(context, me, message.caption):
+        return
+    contents, name = (await fetch(sent)).getvalue(), getattr(sent, "file_name", None) or f"photo-{store.now()[:10]}.jpg"
+    if problem := await asyncio.to_thread(guard.file_problem, name, contents):
+        await say(context, chat, problem)
+        return
+    store.add_file(db, row["id"], name, contents, me["id"])
     if message.caption:
         store.comment(db, row["id"], message.caption, me["id"])
     await react(context, chat, message, "👍")
@@ -755,7 +908,9 @@ async def on_text(update: Update, context: Context) -> None:
     me = store.by_telegram(db, update.effective_user.id)
     row, purpose = answering(db, me, message)
     if row:
-        words = tk.tidy(message.text, store.words(db))[0]
+        words = message.text.strip()  # as they typed it: only what was heard needs its names put right
+        if not await for_work(context, me, words, purpose == "split"):
+            return
         if purpose == "split":
             row, purpose = await begin(context, me, words, 0, row["id"]), ""
         await on_words(context, me, row, purpose, words, message)
@@ -775,7 +930,7 @@ async def on_words(
         if store.get(db, row["id"])["status"] != "new":  # cancelled or given away while this was being heard
             await say(context, chat, f"Ticket #{row['id']} has already been dealt with, so I didn't change who has it.")
             return
-        if not (owner := store.match(store.takers(db, me), words)):
+        if not (owner := store.match(store.takers(db, me), tk.tidy(words, store.words(db))[0])):
             await ask(context, me, row["id"], f"{WHO} I don't know which person that is. Reply with the full name.", "Full name")
             return
         await hand_over(context, me, row["id"], owner)
@@ -969,7 +1124,7 @@ async def on_button(update: Update, context: Context) -> None:
         await send_link(context, me, row["id"])
     elif action in WORK_STATUS:
         await on_work(query, context, me, row, WORK_STATUS[action])
-    elif row["status"] in ("draft", "cancelled") or not (store.may_cancel(me, row) if action in ("withdraw", "drop") else store.may_edit(db, me, row)):
+    elif row["status"] in ("draft", "cancelled") or not store.may_edit(me, row):
         await quietly(query.answer("That ticket has already been dealt with."))
     elif action in ("assign", "give") and (row["status"] not in store.OPEN or row["owner_id"] not in (None, me["id"])):
         await quietly(query.answer("That ticket has already been given to someone."))
@@ -1114,6 +1269,9 @@ async def on_work(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, st
 
 
 async def on_error(update: object, context: Context) -> None:
+    if isinstance(context.error, store.NotAllowed) and isinstance(update, Update) and update.effective_user:
+        await quietly(say(context, update.effective_user.id, str(context.error)))
+        return
     log.error("Update failed", exc_info=context.error)
     if isinstance(update, Update) and update.effective_user:
         await quietly(say(context, update.effective_user.id, "Something went wrong with that. Your message is still in the chat, so please try again."))
@@ -1122,10 +1280,36 @@ async def on_error(update: object, context: Context) -> None:
 # --- start-up ---------------------------------------------------------------
 
 
+COMMANDS = [("today", "What to do first"), ("dashboard", "All your tickets"), ("recap", "What got done today"), ("help", "How to use the bot")]
+
+
+async def pulse(app: Application) -> None:
+    while True:
+        app.bot_data["pulse"] = time.monotonic()
+        await asyncio.sleep(5)
+
+
+def watch(app: Application) -> None:
+    """A crash is noticed by Windows, a hang isn't. So if the bot or the dashboard stops answering, end the program;
+    autostart.ps1 starts it again within a minute."""
+    silent = 0
+    while silent < HANGS:
+        time.sleep(30)
+        try:
+            httpx.get(f"http://127.0.0.1:{web.PORT}/static/icon.svg", timeout=10).raise_for_status()
+            alive = time.monotonic() - app.bot_data.get("pulse", time.monotonic()) < 60  # no pulse yet: still starting
+        except httpx.HTTPError:
+            alive = False
+        silent = 0 if alive else silent + 1
+    log.critical("No answer for %s minutes, so I'm restarting.", HANGS // 2)
+    os._exit(1)
+
+
 async def after_connect(app: Application) -> None:
-    await quietly(app.bot.set_my_commands([("dashboard", "See your tickets"), ("help", "How to use the bot")]))
+    await quietly(app.bot.set_my_commands(COMMANDS))
     web.app.state.bot = app.bot.username  # for the invite links on the Team page
     app.bot_data["background"] = asyncio.create_task(background(app))
+    app.bot_data["heart"] = asyncio.create_task(pulse(app))
     # looked up before any new message is taken, so nothing being written right now is in the list
     app.bot_data["recovery"] = asyncio.create_task(recover(app, unshown_drafts(app.bot_data["db"])))
     for person in store.people(app.bot_data["db"]):
@@ -1186,6 +1370,7 @@ def main() -> None:
     app.add_handler(TypeHandler(Update, only_registered), group=-1)
     app.add_handler(CommandHandler(["start", "help"], start, private))
     app.add_handler(CommandHandler("dashboard", dashboard, private))
+    app.add_handler(CommandHandler(["today", "recap", "reminders"], on_command, private))
     app.add_handler(MessageHandler(private & (filters.VOICE | filters.AUDIO), on_voice))
     app.add_handler(MessageHandler(private & (filters.PHOTO | filters.Document.ALL), on_file))
     app.add_handler(MessageHandler(private & (filters.VIDEO | filters.VIDEO_NOTE), on_video))
@@ -1193,7 +1378,10 @@ def main() -> None:
     app.add_handler(
         CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|who|start|blocked|done|assign|split|change|withdraw|drop|keep|open):\d+$|^(give|pick):\d+:\d+$")
     )
+    app.add_handler(CallbackQueryHandler(on_day, pattern=r"^day:(start|done|blocked|still):\d+$"))
     app.add_error_handler(on_error)
+    if "--log" in sys.argv:  # started by Windows, which also starts it again
+        threading.Thread(target=watch, args=(app,), daemon=True).start()
     app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY], bootstrap_retries=-1)
 
 
