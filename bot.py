@@ -293,10 +293,10 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
         checks.append(f"⚠️ You can't give tickets to {named['name']}. {then}")
     elif t.owner and not named:
         checks.append(f"⚠️ I can't tell who should do it from “{clip(t.owner, 100)}”. {then}")
-    task = t.title != "No task heard"  # the title the prompt in ticket.py asks for
+    task = t.title != tk.NO_TASK
     unsaid = [name for name, value in (("task", task), ("priority", t.priority), ("due date", t.due_date)) if not value]
     if unsaid and is_draft:
-        checks.append(f"Not heard: {', '.join(unsaid)}. Reply to add {'them' if len(unsaid) > 1 else 'it'}, or send it as it is.")
+        checks.append(f"Missing: {', '.join(unsaid)}. Reply to add {'them' if len(unsaid) > 1 else 'it'}, or send it as it is.")
     if owner and (is_draft or moved and not refused):
         checks.append(workload(db, owner))
 

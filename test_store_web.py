@@ -495,7 +495,7 @@ def office(db):
     return db
 
 
-FIELDS = {"title": "Write the DMA driver", "details": "For the K7.", "owner": None, "project": "K7", "priority": "P1", "due": None}
+FIELDS = {"title": "Write the DMA driver", "details": "For the K7.", "owner": None, "project": "K7", "priority": "P0", "due": None}
 
 
 def raise_it(db, by, owner=None, expect=200, **more):

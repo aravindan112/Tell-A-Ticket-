@@ -32,7 +32,7 @@ Tap **Send** and Meera gets it privately, with **Start**, **Blocked** and **Done
 ## What it does
 
 - **Hears technical speech.** It knows about 170 electronics terms and your team's names, and learns new ones from a text file. Names are matched by sound, so "Laxmi" finds Lakshmi.
-- **Never guesses.** If you didn't say a priority or a due date, it asks. If a name fits two people, it asks which one.
+- **Never adds anything.** Every value and every word in the ticket has to be in what you said; only small grammar words may be added. If the AI model changes or invents something, ordinary code puts your own words back. If you didn't say a priority (P0 to P3) or a clear due date, it stays empty and the bot asks. If a name fits two people, it asks which one.
 - **Checks itself.** Ordinary code, not the AI model, works out dates and priorities and compares the ticket with what you said. A number, name or "not" that got lost is flagged with ⚠️ before you send.
 - **Keeps the chat short.** Each ticket is one message in your chat, however much happens to it. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
 - **Keeps everyone informed.** Status changes, comments, photos and files travel between Telegram and the dashboard within seconds. A comment reaches the person who raised the ticket, its owner, and anyone else who joined the conversation. The dashboard has a bell with what you haven't seen yet.

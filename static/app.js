@@ -3,7 +3,7 @@
 
 const LABELS = { new: "No owner", assigned: "To do", in_progress: "In progress", blocked: "Blocked", done: "Done", cancelled: "Cancelled" };
 const TONES = { new: "var(--soft)", assigned: "var(--blue)", in_progress: "var(--power)", blocked: "var(--copper)", done: "var(--power)", cancelled: "var(--soft)" };
-const PRIORITY = { P1: "High", P2: "Medium", P3: "Low" };
+const PRIORITY = { P0: "Critical", P1: "High", P2: "Medium", P3: "Low" };
 const ROLES = { "": "Engineer", lead: "Team lead", manager: "Project manager", head: "Department head", admin: "Admin" };
 const OPEN = ["new", "assigned", "in_progress", "blocked"];
 const DONE_SHOWN = 20;
@@ -159,7 +159,7 @@ function face(id, className = "") {
 
 function urgency(priority) {
   if (!priority) return null;
-  return h("span.row.small", { style: { gap: "5px" }, "data-tip": `${PRIORITY[priority]} priority` }, h("span.bars", { class: priority }, h("i"), h("i"), h("i")), priority);
+  return h("span.row.small", { style: { gap: "5px" }, "data-tip": `${PRIORITY[priority]} priority` }, h("span.bars", { class: priority }, h("i"), h("i"), h("i")), priority === "P0" ? h("b.hot", priority) : priority);
 }
 
 const statusChip = (status) => h("span.chip", { class: status }, status === "blocked" ? icon("stop") : status === "done" ? icon("check") : null, LABELS[status]);

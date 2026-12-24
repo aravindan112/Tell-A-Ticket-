@@ -9,7 +9,7 @@ A team lead sends the Telegram bot an English voice note and gets back a profess
 ## In scope
 
 - One-to-one chat with the bot, registered people only.
-- Voice note → transcript → ticket (title, program, owner if named, priority P1–P3, due date, details, time raised).
+- Voice note → transcript → ticket (title, program, owner if named, priority P0–P3, due date, details, time raised).
 - Confirm, Edit and Cancel. Edit is a typed or spoken correction.
 - If priority or due date was not spoken, the bot asks. It never guesses.
 - The confirmed ticket and its transcript are saved on the PC.

@@ -4,7 +4,7 @@ from datetime import date, datetime
 import pytest
 
 import ticket as tk
-from ticket import IST, Ticket, Words, calendar_days, calendar_lines, changes, drop_guesses, edit_gaps, find_gaps, load_words, settle, spoken_date, spoken_priority, tidy
+from ticket import IST, Ticket, Words, calendar_days, calendar_lines, changes, edit_gaps, find_gaps, load_words, only_said, settle, spoken_date, spoken_priorities, tidy
 
 tk.VOCAB_FILES = tk.VOCAB_FILES[1:]  # not the private one, so the tests pass on any PC
 
@@ -24,7 +24,7 @@ def make(**changes) -> Ticket:
         priority="P1",
         due_date=date(2026, 12, 24),
         details="J3 pin 14 on the K7 board is not giving any output at 3.3 V. "
-        "Find the cause, then update the self-cal ATE script.",
+        "Check it, then update the self-cal ATE script.",
     )
     return Ticket(**(fields | changes))
 
@@ -51,19 +51,38 @@ def test_lost_detail_is_flagged(changes, lost):
 
 def test_invented_number_is_flagged():
     ticket = make(details=make().details + " Expected current is 250 mA.")
-    assert find_gaps(HEARD, ticket, VOCAB) == ([], ["250", "“Expected current is 250 mA.”"])
+    assert find_gaps(HEARD, ticket, VOCAB) == ([], ["250", "expected", "current"])
 
 
-def test_short_invented_sentence_is_flagged():
-    ticket = make(details=make().details + " Keep the time of day in the log.")
-    assert find_gaps(HEARD, ticket, VOCAB) == ([], ["“Keep the time of day in the log.”"])
+def test_every_word_that_was_not_said_is_flagged():
+    ticket = make(details=make().details + " Keep the time in the log.")
+    assert find_gaps(HEARD, ticket, VOCAB) == ([], ["keep", "time", "log"])
+
+
+@pytest.mark.parametrize(
+    "heard, details, lost, added",
+    [
+        ("Set it to 250 milliseconds", "Set it to 250 µs.", ["250 milliseconds"], ["250 µs"]),
+        ("The offset is minus 62 dBm", "The offset is 62 dBm.", ["minus 62"], []),
+        ("The offset is 62 dBm", "The offset is -62 dBm.", [], ["-62"]),
+        ("The board boots", "The board does not boot.", [], ["not"]),
+        ("Keep it below 5 volts", "Keep it above 5 V.", ["“Keep it below 5 volts”"], ["above"]),
+        ("Disable the watchdog", "Enable the watchdog.", ["“Disable the watchdog”"], ["enable"]),
+        ("The priority encoder fails, write a test for it", "The priority encoder fails.", ["“write a test for it”"], []),
+        ("Label the cables", "Label the cables to ensure accurate identification.", [], ["ensure", "accurate", "identification"]),
+        ("Label the cables. The cooling fan rattles badly when cold", "Label the cables.", ["“The cooling fan rattles badly when cold”"], []),
+    ],
+)
+def test_a_changed_meaning_is_flagged(heard, details, lost, added):
+    ticket = make(title="", project_code=None, owner=None, priority=None, due_date=None, details=details)
+    assert find_gaps(heard, ticket, NOTHING) == (lost, added)
 
 
 def test_invented_work_is_flagged():
     details = "Update the self-cal firmware as discussed. Check the FIR module, then test the RF path and record every result."
     ticket = make(title="Update firmware", project_code=None, owner=None, priority=None, due_date=None, details=details)
     _, invented = find_gaps("create a ticket for me", ticket, VOCAB)
-    assert invented[:3] == ["self-cal", "FIR", "RF"] and [line[:8] for line in invented[3:]] == ["“Update ", "“Check t"]
+    assert invented[:3] == ["self-cal", "FIR", "RF"] and "firmware" in invented and "ticket" not in invented
 
 
 @pytest.mark.parametrize(
@@ -76,7 +95,8 @@ def test_invented_work_is_flagged():
         ("Check J 3 and K 7", "Check J3 and K7."),
         ("It takes 10ms at 5 volts", "It takes 10 ms at 5V."),
         ("The board doesn't boot", "The board does not boot."),
-        ("There is no clock", "The clock is not present."),
+        ("There is no clock", "The clock is not there."),
+        ("Set up the bench and verify 2 boards at 18 gigahertz", "Verifying 2 boards at 18 GHz needs the bench setup."),
         ("The rail is 3.3 volts, no hurry", "The rail is 3V3."),
         ("It drops by one volt", "It drops by 1 V."),
         ("Do a one-hour soak", "Do a one-hour soak."),
@@ -84,17 +104,17 @@ def test_invented_work_is_flagged():
     ],
 )
 def test_same_fact_written_differently_is_not_flagged(heard, details):
-    ticket = make(title="Task", project_code=None, owner=None, due_date=None, details=details)
+    ticket = make(title="", project_code=None, owner=None, due_date=None, details=details)
     assert find_gaps(heard, ticket, NOTHING) == ([], [])
 
 
 def test_each_lost_not_is_flagged():
-    ticket = make(title="Task", project_code=None, owner=None, due_date=None, details="Change pin 4. Do not power the board.")
+    ticket = make(title="", project_code=None, owner=None, due_date=None, details="Change pin 4. Do not power the board.")
     assert find_gaps("Do not change pin 4. Do not power the board.", ticket, NOTHING) == (["not"], [])
 
 
 def unsaid(source: str) -> list[str]:
-    ticket = drop_guesses(source, make())
+    ticket = only_said(source, make(), date(2026, 12, 22))
     return [name for name in ("project_code", "owner", "priority", "due_date") if getattr(ticket, name) is None]
 
 
@@ -103,7 +123,7 @@ def test_fields_nobody_said_are_left_blank():
 
 
 def test_fields_that_were_said_are_kept():
-    assert drop_guesses(HEARD, make()) == make()
+    assert only_said(HEARD, make(), date(2026, 12, 22)) == make()
 
 
 @pytest.mark.parametrize(
@@ -114,8 +134,13 @@ def test_fields_that_were_said_are_kept():
         ("Meera, fix K7. P1, by the end of the week.", []),
         ("Meera, K7 may fail due to heat on the high voltage rail.", ["priority", "due_date"]),
         ("Meera, fix K9 by Friday, low priority.", ["project_code"]),
+        ("Meera, fix K7 by the weekend, priority 5.", ["priority", "due_date"]),
+        ("Meera, fix K7 on Monday or Friday, P2 or P3.", ["priority", "due_date"]),
+        ("Meera, the audit is on Thursday. Fix K7 two days before that. High.", ["due_date"]),
+        ("Meera, fix K7. Medium.", ["due_date"]),
+        ("Meera, fix K7 on Monday or Thursday, P2 or P1.", []),
         ("Meera, fix connector P1 on K7 at month end.", ["priority"]),
-        ("Meera, fix K7, high priority, and extend it by a week.", []),
+        ("Meera, fix K7, high priority, and extend it by a week.", ["due_date"]),
     ],
 )
 def test_only_spoken_fields_survive(spoken, blank):
@@ -180,7 +205,7 @@ def test_every_spelling_change_is_shown_to_the_lead(words):
 @pytest.mark.parametrize(
     "said, day",
     [
-        ("by tomorrow", 24), ("day after tomorrow", 25), ("by Friday", 25), ("by Wednesday", 30), ("next Friday", date(2027, 1, 1)),
+        ("in a month", date(2027, 1, 23)), ("in two months", date(2027, 2, 23)), ("by tomorrow", 24), ("day after tomorrow", 25), ("by Friday", 25), ("by Wednesday", 30), ("next Friday", date(2027, 1, 1)),
         ("in two weeks", date(2027, 1, 6)), ("end of the month", 31), ("on the 28th", 28), ("by 5 January", date(2027, 1, 5)),
         ("at month end", 31), ("Prepare the month end report by Friday", 25), ("by the 28th", 28), ("by the 28th please", 28), ("push it to the 28th", 28), ("test on the 2nd ADC", None), ("on May 2", date(2027, 5, 2)),
         ("start Monday, finish Friday", None), ("check pin 24", None), ("the 3rd stage", None), ("on the 2nd channel", None), ("it may 2 times fail", None),
@@ -193,7 +218,10 @@ def test_code_works_out_the_date(said, day):
 @pytest.mark.parametrize(
     "said, priority",
     [
-        ("Finish by Friday, high priority.", "P1"), ("Priority one.", "P1"), ("Urgent.", "P1"), ("Top priority, today.", "P1"), ("Change the priority to low", "P3"),
+        ("Priority is P0 and the due date is Monday.", "P0"), ("P0.", "P0"), ("P 0", "P0"), ("P-0", "P0"), ("P zero", "P0"), ("Priority zero", "P0"), ("priority level 0", "P0"),
+        ("Priority is PO.", "P0"), ("Raise a PO for the fans", None), ("Drive P0.14 high", None), ("Swap pins P0 and P1", None), ("Critical priority", "P0"), ("Urgent, P0.", "P0"),
+        ("It is P1, not P0", "P1"), ("Change it from P1 to P0", None), ("Priority 5", None), ("P4", None), ("The highest priority", "P0"), ("As soon as possible", "P1"), ("Fix the fan. Medium.", "P2"), ("Fix the fan, low", "P3"), ("The voltage is high.", None),
+        ("Finish by Friday, high priority.", "P1"), ("Priority one.", "P1"), ("Urgent.", "P1"), ("Top priority, today.", "P0"), ("Change the priority to low", "P3"),
         ("It is medium priority.", "P2"), ("P 2", "P2"), ("This is not urgent.", "P3"), ("Move it from high priority to low priority", None),
         ("It is not high priority", None), ("Fix the critical path before the critical design review", None), ("The high priority interrupt is lost", None),
         ("Write the priority encoder", None), ("The voltage is too low", None), ("Fix connector P1 and the P2 header", None), ("P1, fix connector P2", "P1"), ("The P1 and P2 connectors are swapped", None),
@@ -201,7 +229,8 @@ def test_code_works_out_the_date(said, day):
     ],
 )  # fmt: skip
 def test_code_reads_the_priority(said, priority):
-    assert spoken_priority(said) == priority
+    levels = spoken_priorities(said)
+    assert (levels.pop() if len(levels) == 1 else None) == priority
 
 
 @pytest.mark.parametrize(
@@ -212,6 +241,7 @@ def test_code_reads_the_priority(said, priority):
         ("Log it for the audit, high priority.", "Log it for the audit."),
         ("Call the vendor before 4 PM tomorrow. Urgent.", "Call the vendor before 4 PM on Thursday 24 December."),
         ("Start on the K7 today.", "Start on the K7 on Wednesday 23 December."),
+        ("Send the list by tomorrow evening.", "Send the list by Thursday 24 December evening."),
         ("Prepare slides for the review on Thursday.", "Prepare slides for the review on Thursday."),
         ("Use today's build and the high priority interrupt.", "Use today's build and the high priority interrupt."),
         ("Finish the DRC clean-up by Friday.", "Finish the DRC clean-up by Friday."),  # not the due date, so it is news
@@ -245,8 +275,21 @@ def test_edit_that_loses_something_else_is_flagged():
 
 
 def test_edit_keeps_fields_it_did_not_mention():
-    after = drop_guesses("Correction: also attach photos", make(owner=None, priority="P3", due_date=None), "Lead", make())
+    after = only_said("Correction: also attach photos", make(owner=None, priority="P3", due_date=None), date(2026, 12, 22), "Lead", make())
     assert after == make()
+
+
+@pytest.mark.parametrize(
+    "correction, model_says, day",
+    [
+        ("Extend it by a week", 30, 31), ("Give it two more days", 26, 26), ("Make it a day earlier", 25, 23), ("Move it to Monday", 29, 28), ("Move it to the weekend", 26, 24),
+        ("Remove the due date", None, None), ("Attach photos", None, 24),
+    ],
+)  # fmt: skip
+def test_an_edit_moves_the_date_only_as_said(correction, model_says, day):
+    in_december = lambda day: day and date(2026, 12, day)
+    after = only_said(f"Correction: {correction}", make(due_date=in_december(model_says)), date(2026, 12, 22), "Lead", make())
+    assert after.due_date == in_december(day)
 
 
 @pytest.mark.parametrize("correction, asked", [("Remove the part about the ATE script", 2), ("Take the ATE script out", 2), ("Okay, thank you", 1)])
@@ -270,7 +313,73 @@ def test_a_day_mentioned_in_an_edit_does_not_move_the_deadline(monkeypatch):
     assert tk.write_ticket(HEARD, VOCAB, date(2026, 12, 22), "Lead", make(), "The vendor visits on Monday").due_date == make().due_date
 
 
+def write(monkeypatch, model: Ticket, source: str, *edit) -> Ticket:
+    monkeypatch.setattr(tk, "_written", lambda messages: model.model_copy())
+    return tk.write_ticket(source, VOCAB, date(2026, 12, 23), "Lead", *edit)
+
+
+@pytest.mark.parametrize("title, right", [("Check J3 pin 41", "The J3 pin 14 is at 3.3 volts, not 5 volts"), ("Check J3 pin 14 at 3.3 volts", "Check J3 pin 14 at 3.3 volts")])
+def test_the_speakers_words_replace_text_the_model_changed(monkeypatch, title, right):
+    said = "Hi Meera, um, the J3 pin 14 is at 3.3 volts, not 5 volts. Check it today. Priority is P0 and the due date is Friday. Thanks."
+    wrong = make(title=title, details="J3 pin 14 is at 5 V. Inspect the solder joints.", project_code=None, priority="P1", due_date=date(2026, 12, 25))
+    ticket = write(monkeypatch, wrong, said)
+    assert (ticket.title, ticket.priority, ticket.due_date) == (right, "P0", date(2026, 12, 25))
+    assert ticket.details == "The J3 pin 14 is at 3.3 volts, not 5 volts. Check it on Wednesday 23 December."
+
+
+def test_a_slip_of_the_tongue_is_kept_as_it_was_said(monkeypatch):
+    said = "Okay so Meera, the receiver, no sorry, the transmitter gets hot."
+    ticket = write(monkeypatch, make(title="Receiver gets hot", details="The receiver gets hot.", project_code=None, priority=None, due_date=None), said)
+    assert ticket.details == "The receiver, no sorry, the transmitter gets hot."
+
+
+def test_um_goes_without_a_trace(words):
+    assert tk.as_said("Meera, uh, tighten the screws and, um, apply paste. Uh, thanks.", make(), date(2026, 12, 23)) == "Tighten the screws and apply paste."
+
+
+@pytest.mark.parametrize("correction, changed", [("Prepone it by two days", {"due_date": date(2026, 12, 22)}), ("It is not P1, it is P0", {"priority": "P0"})])
+def test_a_plain_change_of_a_field_brings_no_warning(correction, changed):
+    assert edit_gaps(make(), correction, make(**changed), VOCAB) == ([], [])
+
+
+@pytest.mark.parametrize("said, title", [("Meera, ask the vendor about the lead time.", "Ask the vendor about the lead time"), ("Assign a ticket to Meera.", tk.NO_TASK)])
+def test_no_task_only_when_there_is_none(monkeypatch, said, title):
+    assert write(monkeypatch, make(title=tk.NO_TASK, details=said, project_code=None, priority=None, due_date=None), said).title == title
+
+
+def test_a_value_that_fits_no_field_stays_in_the_text(monkeypatch):
+    ticket = write(monkeypatch, make(title="Fix the fan", details="Fix the fan.", project_code=None, priority="P3", due_date=None), "Meera, fix the fan, priority 5.")
+    assert (ticket.priority, ticket.details) == (None, "Fix the fan, priority 5.")
+
+
+@pytest.mark.parametrize(
+    "correction, changed",
+    [
+        ("Make it P0", {"priority": "P0"}), ("P0", {"priority": "P0"}), ("Change the priority to P0 please", {"priority": "P0"}), ("Critical priority, and give it to Meera", {"priority": "P0"}),
+        ("Extend it by a week", {"due_date": date(2026, 12, 31)}), ("Push it by two more days, low priority", {"due_date": date(2026, 12, 26), "priority": "P3"}), ("Okay, thank you", {}),
+    ],
+)  # fmt: skip
+def test_changing_a_field_never_touches_the_text(monkeypatch, correction, changed):
+    model = make(title="Check J3", details="Check J3 at once.", due_date=changed.get("due_date", make().due_date))
+    assert write(monkeypatch, model, HEARD, make(), correction) == make(**changed)
+
+
+def test_an_unclear_new_date_is_written_down_not_guessed(monkeypatch):
+    after = write(monkeypatch, make(due_date=date(2026, 12, 26)), HEARD, make(), "Move it to the weekend and make it low priority")
+    assert after == make(priority="P3", details=make().details + " Move it to the weekend and make it low priority.")
+
+
+def test_an_edit_that_adds_something_unsaid_keeps_the_old_text(monkeypatch):
+    model = make(details=make().details + " Attach photos to ensure traceability.")
+    assert write(monkeypatch, model, HEARD, make(), "Attach photos").details == make().details + " Attach photos."
+
+
+def test_an_edit_may_replace_a_number(monkeypatch):
+    model = make(title=make().title.replace("14", "40"), details=make().details.replace("14", "40"))
+    assert write(monkeypatch, model, HEARD, make(), "Make it pin 40") == model
+
+
 def test_task_for_the_speaker():
-    ticket = make(owner="Lead")
-    assert drop_guesses("Remind me to fix K7 by Thursday, P1", ticket, "Lead").owner == "Lead"
-    assert drop_guesses("Fix K7 by Thursday, P1", ticket, "Lead").owner is None
+    ticket, today = make(owner="Lead"), date(2026, 12, 22)
+    assert only_said("Remind me to fix K7 by Thursday, P1", ticket, today, "Lead").owner == "Lead"
+    assert only_said("Fix K7 by Thursday, P1", ticket, today, "Lead").owner is None

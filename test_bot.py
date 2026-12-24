@@ -311,10 +311,10 @@ def test_unspoken_priority_is_asked_and_reply_corrects_the_ticket(chat):
     chat.ticket.priority = None
     chat.voice()
     card = chat.last(LEAD)
-    assert "Not heard: priority. Reply to add it, or send it as it is." in card.text and len(chat.sent) == 1
+    assert "Missing: priority. Reply to add it, or send it as it is." in card.text and len(chat.sent) == 1
     chat.ticket.priority = "P2"
     reply = chat.text("P2", card)
-    assert chat.asked[-1][2] == "P2" and "· P2 ·" in card.text and "Not heard" not in card.text
+    assert chat.asked[-1][2] == "P2" and "· P2 ·" in card.text and "Missing" not in card.text
     assert reply.message_id not in chat.bot.chats[LEAD] and chat.bot.visible(LEAD) == [card]
 
 
@@ -465,7 +465,7 @@ def test_next_voice_note_is_a_new_ticket_even_in_an_old_question(chat):
 def test_note_without_a_task_is_asked_about(chat):
     chat.ticket.title = "No task heard"
     chat.voice()
-    assert "Not heard: task. Reply to add it" in chat.last(LEAD).text
+    assert "Missing: task. Reply to add it" in chat.last(LEAD).text
 
 
 def test_cancel_keeps_the_voice_note_and_removes_the_draft(chat):

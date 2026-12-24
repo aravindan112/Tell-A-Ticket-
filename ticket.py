@@ -26,7 +26,7 @@ class Ticket(BaseModel):
     details: str
     owner: str | None
     project_code: str | None
-    priority: Literal["P1", "P2", "P3"] | None
+    priority: Literal["P0", "P1", "P2", "P3"] | None
     due_date: date | None
 
 
@@ -239,24 +239,26 @@ PROMPT = """You turn a team lead's spoken instructions into one professional eng
 Rules:
 - Keep every fact: every board, pin, connector, part, number, unit, name, condition, reason, warning and step.
 - Never add a fact, cause, number, step or requirement that was not said. Do not guess. Do not say what a document, test or design should contain unless the lead said it.
+- Use the lead's own words. You may fix the grammar, make full sentences, and drop filler words, greetings and repeats. Do not swap a word for another one, do not explain, and do not add a purpose or a result.
 - Never spell out an abbreviation: write ICD, not what it stands for.
 - Copy names, codes and numbers exactly as written in the transcript.
-- title: one short line saying what to do.
-- details: clear, complete, professional sentences. Drop only filler words and greetings. Do not repeat the owner, priority or due date here.
+- title: a headline of at most 10 words saying what to do, made of the lead's own words.
+- details: everything the lead said about the work, in clear and complete sentences. Do not repeat the owner, priority or due date here.
 - owner: the person the lead gives the task to, or null if nobody is named. If several people must do it, write all their names joined with "and".
 - The lead is {speaker}. Only if they give the task to themselves ("a ticket for me", "I will do it"), owner is {speaker}. "Send me the report" does not make them the owner.
 - project_code: the program or board the work is for, or null. Our programs: {projects}. A tool, part, interface or document name is not a program.
-- priority: P1 for urgent, high or critical; P2 for medium or normal; P3 for low; null if not said.
+- priority: P0 for critical, highest or top; P1 for urgent or high; P2 for medium or normal; P3 for low or not urgent; null if not said.
 - due_date: take it from the calendar below, or null if not said.
 - A message starting with "Correction:" comes from the lead and overrides what was said before it. Return the whole ticket again: change what the correction asks for and keep every other field and sentence word for word. If it says to remove or drop something, leave that part out.
 - Most notes leave some fields out. If the lead did not say it, the value is null.
-- If the note does not say what work to do, title is "No task heard" and details is exactly what the lead said. Asking for a ticket, or naming who it is for, is not work: "assign a ticket to Ravi" has no task.
+- If the note does not say what work to do, title is "{no_task}" and details is exactly what the lead said. Asking for a ticket, or naming who it is for, is not work: "assign a ticket to Ravi" has no task.
 - If the lead said little, write little. Do not add checks, advice or follow-up steps of your own.
 
 Correct spelling of names and terms in this note: {vocab}
 
 Calendar:
 {calendar}"""
+NO_TASK = "No task heard"
 
 
 def calendar_days(source: str) -> int:
@@ -303,7 +305,7 @@ def write_ticket(source: str, words: Words, today: date, speaker: str, before: T
         {
             "role": "system",
             "content": PROMPT.format(
-                about=os.getenv("ABOUT") or "a company that designs FPGA, VLSI and RTL hardware", speaker=speaker,
+                about=os.getenv("ABOUT") or "a company that designs FPGA, VLSI and RTL hardware", speaker=speaker, no_task=NO_TASK,
                 vocab=", ".join(vocab) or "none", projects=", ".join(words.projects) or "not listed",
                 calendar="\n".join(calendar_lines(today, calendar_days(said))),
             ),  # fmt: skip
@@ -324,13 +326,8 @@ def write_ticket(source: str, words: Words, today: date, speaker: str, before: T
         ticket.owner = tidy(ticket.owner, words)[0]
     if ticket.project_code and ticket.project_code in set(words.terms) - set(words.projects):
         ticket.project_code = None
-    # the model knows whether a day is a deadline; code knows which date it is
-    if ticket.due_date and (not before or ticket.due_date != before.due_date) and (due := spoken_date(correction if before else source, today)):
-        ticket.due_date = due
-    if priority := spoken_priority(correction if before else source):
-        ticket.priority = priority
-    ticket = drop_guesses(f"Correction: {correction}" if before else source, ticket, speaker, before)
-    return ticket.model_copy(update={"details": settle(ticket, today)})
+    ticket = only_said(f"Correction: {correction}" if before else source, ticket, today, speaker, before)
+    return in_their_words(source, ticket, words, today, before, correction)
 
 
 # --- priority and dates -----------------------------------------------------
@@ -338,29 +335,42 @@ def write_ticket(source: str, words: Words, today: date, speaker: str, before: T
 # "critical path", "critical design review" and "high priority interrupt" are engineering words, not a deadline
 CRITICAL = r"critical(?! (?:path|net|warning|design|dimension|section|component|item)s?\b)"
 _PRIORITY_THING = r"(?![ -](?:interrupt|queue|encoder|arbiter|packet|thread|request|channel|traffic|level|inversion)s?\b)"
-_LEVELS = {"P1": "high|highest|top|critical|urgent", "P2": "medium|normal|moderate", "P3": "low|lowest"}
+_LEVELS = {"P0": "critical|highest|top", "P1": "high|urgent", "P2": "medium|normal|moderate", "P3": "low|lowest"}
+_NUMBERS = {"P0": "0|O|zero|naught|nought", "P1": "1|one", "P2": "2|two", "P3": "3|three"}  # "priority is P0" can be heard as "PO"
 PRIORITIES = {
     level: rf"(?<!not )(?<!not a )\b(?:{said})[ -]priority\b{_PRIORITY_THING}"
-    rf"|(?<!interrupt )(?<!arbiter )(?<!queue )(?<!DMA )\bpriority(?: is| to| as| should be|:)? (?:{said}|{number}|{spelled})\b|\bP ?{number}\b"
-    for (level, said), number, spelled in zip(_LEVELS.items(), "123", ("one", "two", "three"))
+    rf"|(?<!interrupt )(?<!arbiter )(?<!queue )(?<!DMA )\bpriority(?: level| number)?(?: is| to| as| should be|:)? (?:{said}|(?:P[ -]?)?(?:{number}))\b"
+    rf"|(?<!not )\bP[ -]?(?:{number.replace('|O', '')})\b(?!\.\d)"  # a "PO" alone is a purchase order, and P0.14 is a pin
+    rf"|(?:^|(?<=[.!?,] ))(?:{said})(?=[.!]?$|[.!] )"  # just "Medium."
+    for (level, said), number in zip(_LEVELS.items(), _NUMBERS.values())
 }
-PRIORITIES["P1"] += r"|(?<!not )(?<!not very )(?<!not that )(?<!not so )(?<!n't )(?<!non-)(?<!non )(?<!no longer )\burgent(?:ly)?\b|\basap\b"
 NO_HURRY = r"\bnot (?:very |that |so )?urgent\b|\bnon[- ]urgent\b|\bno (?:hurry|rush)\b"
-PRIORITIES["P3"] += f"|{NO_HURRY}"
+HURRY = {  # these count only when no level was said: "urgent, P0" is P0
+    "P1": r"(?<!not )(?<!not very )(?<!not that )(?<!not so )(?<!n't )(?<!non-)(?<!non )(?<!no longer )\burgent(?:ly)?\b|\basap\b|\bas soon as possible\b",
+    "P3": NO_HURRY,
+}
+MAYBE = {"P0": rf"(?<!not ){CRITICAL}", "P1": r"\bimmediately\b"}  # only if the model takes them for a priority too
 
-
-_PS = r"\bP ?[123](?:(?:,| and| or| to) P ?[123])*"
+_PS = r"\bP ?[0-3](?:(?:,| and| or| to) P ?[0-3])*"
 CONNECTORS = rf"\b(?:connector|header|port|pin)s? {_PS}\b|{_PS}[ -](?:connector|header|port|pin)s?\b"  # P1 is also a connector
 
 
-def spoken_priority(said: str) -> str | None:
-    """The priority that was said. None if nothing clear or two different ones were said; then the model decides."""
+def _levels(said: str, patterns: dict[str, str]) -> set[str]:
     said = re.sub(CONNECTORS, "", said, flags=re.I)
-    found = [level for level, pattern in PRIORITIES.items() if re.search(pattern, said, re.I)]
-    return found[0] if len(found) == 1 else None
+    return {level for level, pattern in patterns.items() if re.search(pattern, said, re.I | re.M)}
+
+
+def _spoken_as(level: str) -> str:
+    """Every way to say this priority, to take it out of a sentence. "Urgent, P0" is all P0."""
+    return "|".join([PRIORITIES[level], *HURRY.values(), MAYBE.get(level, "(?!)")])
+
+
+def spoken_priorities(said: str) -> set[str]:
+    return _levels(said, PRIORITIES) or _levels(said, HURRY)
 
 
 COUNT = {word: n for n, word in enumerate("zero one two three four five six seven eight nine ten".split())} | {"a": 1}
+_count = lambda said: COUNT[said.lower()] if said.lower() in COUNT else int(said)
 MONTH_NUMBER = {name.lower(): n for names in (month_name, month_abbr) for n, name in enumerate(names) if name}
 _MONTH = "|".join(sorted(MONTH_NUMBER, key=len, reverse=True)).replace("may", "(?-i:May)")  # "may 2 boards" is not a date
 _DAY = "|".join(day.lower() for day in WEEKDAYS)
@@ -368,7 +378,7 @@ _COUNT = "|".join(COUNT) + r"|\d+"
 DATE_PHRASES = re.compile(
     rf"(?P<after_tomorrow>day after tomorrow)|(?P<tomorrow>tomorrow)|(?P<today>\btoday|\btonight|\beod\b|end of the day)"
     rf"|\b(?P<next>next )?(?P<weekday>{_DAY})\b(?: (?P<week_after>next week))?"
-    rf"|\b(?:in|within) (?P<count>{_COUNT}) (?P<unit>days?|weeks?)\b"
+    rf"|\b(?:in|within) (?P<count>{_COUNT}) (?P<unit>days?|weeks?|months?)\b"
     rf"|(?P<end_week>end of (?:the|this) week)|(?P<next_week>next week)|(?P<end_month>end of (?:the|this) month|\bmonth[- ]end\b(?![ -](?:report|review|build|release|audit|meeting|summary)s?\b))"
     rf"|\b(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?: of)? (?P<month>{_MONTH})\b"
     rf"|\b(?P<month2>{_MONTH})\.? (?P<day2>\d{{1,2}})(?:st|nd|rd|th)?\b"
@@ -389,8 +399,14 @@ def _coming(today: date, day: int, month: int | None) -> date | None:
     return None
 
 
-def spoken_date(said: str, today: date) -> date | None:
-    """The due date, worked out in code. None if no date or several different ones were said; then the model decides."""
+def _months_later(day: date, months: int) -> date:
+    """The same day of a later month, or its last day: a month after 31 January is 28 February."""
+    first = (day.replace(day=1) + timedelta(31 * months)).replace(day=1)
+    return min(first + timedelta(day.day - 1), (first + timedelta(31)).replace(day=1) - timedelta(1))
+
+
+def spoken_dates(said: str, today: date) -> set[date]:
+    """Every date that was said, worked out in code: the model can count days wrong."""
     monday = today + timedelta(7 - today.weekday())
     dates = set()
     for m in DATE_PHRASES.finditer(said):
@@ -405,8 +421,8 @@ def spoken_date(said: str, today: date) -> date | None:
             # said on a Wednesday, "Wednesday" means the next one; "next Friday" means the Friday of next week
             dates.add(monday + timedelta(day) if m["next"] or m["week_after"] else today + timedelta((day - today.weekday() - 1) % 7 + 1))
         elif m["count"]:
-            count = COUNT.get(m["count"].lower()) or int(m["count"])
-            dates.add(today + timedelta(count * (7 if m["unit"].lower().startswith("week") else 1)))
+            count, unit = _count(m["count"]), m["unit"].lower()
+            dates.add(_months_later(today, count) if unit.startswith("month") else today + timedelta(count * (7 if unit.startswith("week") else 1)))
         elif m["end_week"]:
             dates.add(today + timedelta(max(4 - today.weekday(), 0)))
         elif m["next_week"]:
@@ -416,14 +432,31 @@ def spoken_date(said: str, today: date) -> date | None:
         else:
             month = m["month"] or m["month2"]
             dates.add(_coming(today, int(m["day"] or m["day2"] or m["day3"]), MONTH_NUMBER[month.lower()] if month else None))
+    return dates - {None}
+
+
+def spoken_date(said: str, today: date) -> date | None:
+    """The date that was said, or None if there was none or more than one."""
+    dates = spoken_dates(said, today)
     return dates.pop() if len(dates) == 1 else None
 
 
+def _moved(said: str, due: date) -> set[date]:
+    """"Extend it by a week", "two more days", "a day earlier": counted from the date the ticket has."""
+    back = -1 if re.search(r"\b(?:earlier|sooner|forward|prepone\w*|advance)\b", said, re.I) else 1
+    pattern = rf"\b(by |another )?(?:({_COUNT}) )?(more |extra )?(day|week)s?( more| extra| earlier| later| sooner)?\b"
+    steps = [(_count(count or "a"), unit) for by, count, more, unit, later in re.findall(pattern, said, re.I) if by or more or later]
+    return {due + timedelta(back * count * (7 if unit.lower() == "week" else 1)) for count, unit in steps}
+
+
+OTHER_DAY = r"\b(?:days?|weeks?) (?:before|after|prior)\b(?! tomorrow)"  # "two days before the audit"
+EXTEND = rf"\b(?:extend|push|postpone|delay|prepone|bring|more|extra|another|earlier|later|sooner|forward|back|days?|weeks?|{_COUNT})\b"
+_moves = lambda said, before, after: before.due_date and after.due_date != before.due_date and _moved(said, before.due_date)
 DAY_IN_TEXT = re.compile(rf"(?P<by>,? \b(?:by|before|until) )?(?P<when>{DATE_PHRASES.pattern})(?!['’\w])", re.I)
 OUR_DATE = rf"\b(?:{_DAY}) \d{{1,2}} (?:{_MONTH})\b"  # what settle() writes
 _ANY_LEVEL = "|".join(_LEVELS.values())
 _LEVEL_IN_TEXT = re.compile(rf",?(?: and| with| at| as)?(?: an?)? (?:{_ANY_LEVEL})[ -]priority(?=[.!]|$)", re.I)
-_ONLY_LEVEL = re.compile(rf"(?:(?:it|this) is (?:an? )?)?(?:(?:{_ANY_LEVEL})(?:[ -]priority)?|priority (?:is )?(?:{_ANY_LEVEL}|[1-3]|one|two|three)|P[1-3])[.!]?", re.I)
+_ONLY_LEVEL = re.compile(rf"(?:(?:it|this) is (?:an? )?)?(?:(?:{_ANY_LEVEL})(?:[ -]priority)?|priority (?:is )?(?:{_ANY_LEVEL}|P?[0-3]|zero|one|two|three)|P[0-3])[.!]?", re.I)
 _NO_WORK_LEFT = re.compile(r"(?:please )?(?:finish|complete|do|close|submit|deliver|due)(?: (?:it|this|that))?[.!]?", re.I)
 
 
@@ -433,7 +466,8 @@ def settle(ticket: Ticket, today: date) -> str:
 
     def day(m: re.Match) -> str:
         when, by = spoken_date(f"by {m['when']}", today), m["by"] or ""  # "the 30th" is a date only after a word like "by"
-        if by.lower().split()[-1:] == ["by"] and when and when == ticket.due_date:  # "not before Monday" is an instruction, not the deadline
+        time = re.match(r" (?:morning|noon|afternoon|evening|night|at|before|\d)", m.string[m.end() :])  # has no field, so it stays, with its day
+        if by.lower().split()[-1:] == ["by"] and when and when == ticket.due_date and not time:  # "not before Monday" is an instruction, not the deadline
             return ""
         if when and (m["today"] or m["tomorrow"] or m["after_tomorrow"] or m["next"]):
             return f"{by or 'on '}{when:%A} {when.day} {when:%B}"
@@ -477,7 +511,7 @@ def _plain(text: str) -> str:
     text = re.sub(rf"\b({'|'.join(rest)})\b", lambda m: str(UNITS.index(m[1].lower())), text, flags=re.I)
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
     text = re.sub(r"(^|\s)\.(?=\d)", r"\g<1>0.", text)
-    text = re.sub(r"\bpriority (?=[123]\b)", "P", text, flags=re.I)
+
     return re.sub(r"\b([B-HJ-Z]) (?=\d)", r"\1", text)
 
 
@@ -494,49 +528,75 @@ def _numbers(text: str) -> dict[str, str]:
     return found
 
 
+_PREFIX = {"pico": "p", "nano": "n", "micro": "u", "milli": "m", "centi": "c", "kilo": "k", "mega": "M", "giga": "G"}
+_UNIT = {"second": "s", "volt": "V", "ampere": "A", "amp": "A", "watt": "W", "ohm": "Ω", "hertz": "Hz", "farad": "F", "henry": "H", "meter": "m", "metre": "m",
+    "gram": "g", "byte": "B", "bit": "b", "percent": "%", "decibel": "dB", "minute": "min", "hour": "h"}  # fmt: skip
+MEASURE = re.compile(
+    rf"(?<![\w.])(?P<number>\d+(?:\.\d+)?)[ -]?(?:(?i:(?P<prefix>{'|'.join(_PREFIX)})?[ -]?(?P<unit>{'|'.join(_UNIT)})(?:e?s)?)"
+    r"|(?P<symbol>[pnuµμmckKMG]?(?:Hz|V|A|W|Ω|F|H|s|m|g|B|b)|dB[mci]?|min|h|%))(?!\w)"
+)
+MINUS = re.compile(r"(?:\b(?:minus|negative) |(?<![^\s(])[-−–])(\d+(?:\.\d+)?)", re.I)
+
+
+def _values(text: str) -> dict[str, tuple[str, str]]:
+    """Numbers with a unit or a minus sign, as {comparable form: (the number alone, form to show)}: 250 ms is not 250 µs."""
+    found, text = {}, _plain(text)
+    for m in MEASURE.finditer(text):
+        unit = _PREFIX.get((m["prefix"] or "").lower(), "") + _UNIT[m["unit"].lower()] if m["unit"] else re.sub("[µμ]", "u", m["symbol"]).replace("K", "k")
+        found[f"{float(m['number'])}{unit}"] = m["number"], m[0]
+    return found | {f"-{float(m[1])}": (m[1], m[0]) for m in MINUS.finditer(text)}
+
+
 def _has(text: str, word: str, any_case: bool = False) -> bool:
     """Terms in capitals must match exactly: "can" does not mention CAN."""
     pattern = r"[\s-]?".join(map(re.escape, re.split(r"[\s-]", word)))
     return bool(re.search(rf"(?<!\w){pattern}(?!\w)", text, re.I if any_case or not word.isupper() else 0))
 
 
-MONTHS = "|".join(name for name in [*month_name[1:], *month_abbr[1:]] if name != "May")
-SAID_PRIORITY = (
-    rf"\bP ?[123]\b|\b(?:priority|urgent\w*|{CRITICAL}|asap|immediately|no hurry|no rush)\b|^Correction:.*\b(?:high|medium|normal|low)\b"
-)
-SAID_DATE = (
-    rf"\b(?:{'|'.join(WEEKDAYS)}|{MONTHS}|(?-i:May)|today|tonight|tomorrow|weekend|eod|deadline|due(?! to\b))\b"
-    r"|\b\d+(?:st|nd|rd|th)\b|\b\d+/\d+\b"
-    r"|\b(?:this|next|in|within|end of|by|another|one more|extend\w*)(?: \w+){0,3} (?:hours?|days?|weeks?|months?)\b|\bend of (?:the|this|next) \w+\b"
-    r"|\b(?:month[- ]end|day after|eow)\b"
-)
-
-
 SELF = r"\b(?:me|myself|mine|I|I'll)\b"
 
 
-def drop_guesses(said: str, ticket: Ticket, speaker: str = "", before: Ticket | None = None) -> Ticket:
-    """Undo every field nobody spoke about: blank in a new ticket, unchanged in an edited one."""
+def only_said(said: str, ticket: Ticket, today: date, speaker: str = "", before: Ticket | None = None) -> Ticket:
+    """The model may only choose among values that were said. Any other is undone: blank in a new ticket, unchanged in an edited one."""
     keep = before or Ticket(title="", details="", owner=None, project_code=None, priority=None, due_date=None)
-    code, undo = ticket.project_code or "", []
+    code, undo, right = ticket.project_code or "", [], {}
     numbers = _numbers(code).keys()
     if not (numbers <= _numbers(said).keys() if numbers else _has(said, code, any_case=True)):
         undo.append("project_code")
     named = any(_has(said, name, any_case=True) for name in (ticket.owner or "").split())
     if not named and not (ticket.owner == speaker and re.search(SELF, said)):
         undo.append("owner")
-    if not re.search(SAID_PRIORITY, re.sub(CONNECTORS, "", said, flags=re.I), re.I | re.M):
+    levels = spoken_priorities(said)
+    answer = {level: rf"^Correction:.*\b(?:{words})\b" for level, words in _LEVELS.items()}  # "high" is enough when asked for it
+    if len(levels) == 1:
+        right["priority"] = levels.pop()
+    elif ticket.priority not in (levels or _levels(said, MAYBE) | _levels(said, answer)) and (ticket.priority or not re.search(r"\bpriority\b", said, re.I)):
         undo.append("priority")
-    if not re.search(SAID_DATE, said, re.I):
+    # the model knows whether a day is the deadline; code knows which date it is
+    if ticket.due_date and ticket.due_date != keep.due_date:
+        dates = spoken_dates(said, today) or (_moved(said, before.due_date) if before and before.due_date else set())
+        if re.search(OTHER_DAY, said, re.I):
+            undo.append("due_date")
+        elif len(dates) == 1:
+            right["due_date"] = dates.pop()
+        elif ticket.due_date not in dates:
+            undo.append("due_date")
+    elif not ticket.due_date and not re.search(r"\b(?:due|deadline|date)\b", said, re.I):
         undo.append("due_date")
-    return ticket.model_copy(update={name: getattr(keep, name) for name in undo})
+    return ticket.model_copy(update=right | {name: getattr(keep, name) for name in undo})
 
 
 def edit_gaps(before: Ticket, correction: str, after: Ticket, words: Words) -> tuple[list[str], list[str]]:
     """The same check for an edit: nothing else may vanish or appear, and the correction must be in."""
     old = f"{before.title}\n{before.details}"
+    if _moves(correction, before, after):
+        correction = re.sub(EXTEND, "", correction, flags=re.I)
     vanished, _ = find_gaps(old, after.model_copy(update={"due_date": None}), words)
-    not_added, _ = find_gaps(correction, after, words)
+    not_added, _ = find_gaps(correction, after if after.due_date != before.due_date else after.model_copy(update={"due_date": None}), words)
+    if re.search(REMOVE, correction, re.I):
+        vanished = [word for word in vanished if word[0] != "“"]
+    # "make the title shorter" isn't something to write down, nor is the old priority in "it's not P1, it's P0"
+    not_added = [word for word in not_added if word[0] != "“" and word != before.priority]
     _, invented = find_gaps(f"{old}\n{correction}", after, words)
     said, was = _numbers(correction), _numbers(old)
     # "pin 40, not 14": the 14 is meant to go, and so is the "not"
@@ -558,40 +618,129 @@ def changes(before: Ticket, after: Ticket) -> list[str]:
     return lines
 
 
-def _made_up(source: str, details: str) -> list[str]:
-    """Sentences, quoted, in which most of the meaningful words were never said."""
-    stems = lambda text: [word[:4] for word in re.findall(r"[a-z]{4,}", text.lower())]
-    said, made_up = set(stems(source)), []
-    for sentence in re.split(r"(?<=[.!?])\s+", details):
-        words = stems(sentence)
-        if len(words) >= 2 and sum(word not in said for word in words) > 0.75 * len(words):
-            made_up.append(f"“{sentence}”")
-    return made_up
+GRAMMAR = frozenset(  # may be added to make full sentences; every other word must have been said
+    "the and for but with this that these those there then than from into onto are was were been being has have had having does did doing done must should"
+    " shall will would can could need needs needed when while where which who whose what how its they them their you your our ours use uses used using"
+    " also because since not nor please".split()
+)
+_sentences = lambda text: [sentence for sentence in re.split(r"(?<=[.!?])\s+|\n+", text) if sentence]
+
+
+@cache
+def _forms(word: str) -> frozenset[str]:
+    """What the word may be built from, so "checked" = "check" and "verifies" = "verify"."""
+    forms = {word}
+    for ending in ("s", "es", "ed", "d", "ing", "er", "ers", "or", "ion", "ation", "ment", "ly", "ure"):
+        if word.endswith(ending) and len(base := word.removesuffix(ending)) >= 3:
+            forms |= {base, base + "e", base[:-1] if base[-1] == base[-2] else base}
+    return frozenset(forms | {word.removesuffix(ending) + "y" for ending in ("ies", "ied", "ication") if word.endswith(ending)})
+
+
+def _content(text: str) -> list[str]:
+    """The words that carry meaning, without numbers and their units."""
+    text = re.sub(r"n't\b|'\w+", " ", MEASURE.sub(" ", _plain(text)))
+    return [word for word in re.findall(r"[a-z]{3,}", text.lower()) if word not in GRAMMAR]
+
+
+def _unsaid(words: list[str], said: str) -> list[str]:
+    known, joined = {form for word in re.findall(r"[a-z]{3,}", said.lower()) for form in _forms(word)}, _letters(said)
+    return [word for word in dict.fromkeys(words) if not _forms(word) & known and not (len(word) > 4 and word in joined)]  # set-up = setup
+
+
+FIELD_WORDS = (  # what people say around a priority, a date or a name
+    r"\b(?:and|so|the|an?|it|its|it's|this|that|is|are|be|to|by|on|for|of|with|as|at|in|make|set|change|move|mark|give|assign|put|keep|due|dates?|deadline|priority|level"
+    r"|owner|should|must|will|needs?|do|done|finish(?:ed)?|completed?|please|instead|now|okay|ok|hi|hello|hey|good (?:morning|afternoon|evening)|thanks?|you|know|um+|uh+)\b"
+)
+# the model may leave these out, but only the model: "the receiver, no sorry, the transmitter" needs its "no sorry"
+FILLER = r"\b(?:one|see|basically|actually|like|just|mean|well|right|sorry|yeah|yes|no|also|then|i|we|guess|think|thing|alright|want)\b"
+_clauses = lambda sentence: re.split(r"(?<=,)\s+", sentence)
+
+
+def _only_fields(said: str, ticket: Ticket, today: date) -> bool:
+    """True if nothing is left of it but the ticket's own owner, priority and due date."""
+    for name in (ticket.owner or "").split():
+        said = re.sub(rf"\b{re.escape(name)}\b", "", said, flags=re.I)
+    if ticket.priority:
+        said = re.sub(f"{_spoken_as(ticket.priority)}|{_LEVELS[ticket.priority]}", "", said, flags=re.I)
+    said = DATE_PHRASES.sub(lambda m: "" if ticket.due_date in spoken_dates(f"by {m[0]}", today) else m[0], said)
+    return not re.search(r"\w", re.sub(FIELD_WORDS, "", said, flags=re.I))
+
+
+def as_said(source: str, ticket: Ticket, today: date) -> str:
+    """The speaker's own words, without greetings, "um" and what has its own field."""
+    kept = []
+    um = r"\b(?:um+|uh+|erm+|hmm+)\b,? ?"
+    source = re.sub(rf"\b(and|or|but|so|the|a|an|to|of|is),? {um}", r"\1 ", source, flags=re.I)
+    for sentence in _sentences(re.sub(um, "", source, flags=re.I)):
+        parts = [part for part in _clauses(sentence) if not _only_fields(part, ticket, today)]
+        if text := " ".join(parts).rstrip(", "):
+            kept.append(_capital(text) if text[-1] in ".!?" else f"{_capital(text)}.")
+    return " ".join(kept) or source
+
+
+def _capital(text: str) -> str:
+    return text[0].upper() + text[1:] if re.match(r"[a-z]+\b", text) else text  # but nRESET stays nRESET
+
+
+def in_their_words(source: str, ticket: Ticket, words: Words, today: date, before: Ticket | None = None, correction: str = "") -> Ticket:
+    """The last word on the text: if the model lost or added anything, the ticket says what the speaker said instead."""
+    if before:
+        if _only_fields(re.sub(EXTEND, "", correction, flags=re.I) if _moves(correction, before, ticket) else correction, ticket, today):
+            return ticket.model_copy(update={"title": before.title, "details": before.details})
+    if not before:
+        ticket = ticket.model_copy(update={"details": as_said(ticket.details, ticket, today), "title": _capital(ticket.title)})
+    ticket = ticket.model_copy(update={"details": settle(ticket, today)})
+    said = f"{before.title}\n{before.details}\n{correction}" if before else source
+    # checked without the title: the details must be complete on their own
+    missing, invented = edit_gaps(before, correction, ticket, words) if before else find_gaps(source, ticket.model_copy(update={"title": ""}), words)
+    if before:
+        # "make it pin 40" is meant to push out one number, and "remove..." anything
+        new = _numbers(correction).keys() - _numbers(f"{before.title}\n{before.details}").keys()
+        missing = [] if re.search(REMOVE, correction, re.I) else missing[len(new) :]
+    if missing or invented:
+        own = as_said(correction if before else source, ticket, today)
+        own = settle(ticket.model_copy(update={"details": own, "priority": None if before else ticket.priority}), today)
+        ticket = ticket.model_copy(update={"details": f"{before.details} {own}" if before else own})
+    title = Ticket(title=ticket.title, details="", owner=None, project_code=None, priority=None, due_date=None)
+    no_task = ticket.title == NO_TASK and len(set(_content(re.sub(FIELD_WORDS, "", source, flags=re.I)))) < 5  # it says so of real work too
+    if not no_task and find_gaps(said, title, words)[1]:
+        first = before.title if before else _sentences(ticket.details)[0].rstrip(".")
+        ticket = ticket.model_copy(update={"title": first if len(first) <= 90 else first[:90].rsplit(" ", 1)[0] + "…"})
+    return ticket
 
 
 def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], list[str]]:
     """Return (heard but not in the ticket, in the ticket but never heard)."""
     written = f"{ticket.title}\n{ticket.details}"
-    whole = f"{written}\n{ticket.project_code or ''} {ticket.owner or ''} {ticket.priority or ''}"
+    whole = f"{written}\n{ticket.project_code or ''} {ticket.owner or ''}"
     heard = source
+    if ticket.priority:
+        heard = re.sub(f"({CONNECTORS})|{_spoken_as(ticket.priority)}", lambda m: m[1] or "", heard, flags=re.I)
     if due := ticket.due_date:
         whole += f"\n{due:%A %B}"
         # the day number counts as covered only where it was spoken as a date, not as "pin 24"
         month = f"{due:%b}[a-z]*"
         heard = re.sub(rf"\b{due.day}(?:st|nd|rd|th)\b|\b{due.day} (?={month})|(?<={due:%b} ){due.day}\b", "", heard)
         heard = re.sub(rf"\b({due:%B}) {due.day}\b", r"\1", heard)
-        heard = re.sub(r"\bin (?:\w+) (?:days?|weeks?)\b", "", heard)
+        heard = re.sub(r"\bin (?:\w+) (?:days?|weeks?|months?)\b", "", heard)
 
     numbers_heard, numbers_written = _numbers(heard), _numbers(whole)
     missing = [shown for key, shown in numbers_heard.items() if key not in numbers_written]
+    values_heard, values_written = _values(source), _values(written)
+    missing += [shown for key, (number, shown) in values_heard.items() if key not in values_written and _numbers(number).keys() <= numbers_written.keys()]
+    sentences = _sentences(heard)
+    # the same unit may be written as "gigahertz" or "GHz", so it is not looked for as a word
+    heard, written, whole = (MEASURE.sub(" ", _plain(text)) for text in (heard, written, whole))
 
     # terms with digits are compared as numbers above
     terms = [term for term in [*words.names, *words.terms] if not re.search(r"\d", term)]
     expected = terms + re.findall(r"\b[A-Z]{2,}\b", heard)  # acronyms
     expected += re.findall(r"(?<=[a-z,] )[A-Z][a-z]+\b", heard)  # names in mid-sentence
     expected += WEEKDAYS
-    if not due and not re.search(OUR_DATE, written, re.I):
-        expected += ["today", "tomorrow", "tonight"]
+    if not due:
+        expected += ["weekend", "week", "weeks", "month", "months", "days", "hours"]
+        if not re.search(OUR_DATE, written, re.I):
+            expected += ["today", "tomorrow", "tonight"]
 
     for word in dict.fromkeys(expected):
         if word != "OK" and _has(heard, word) and not _has(whole, word):
@@ -599,10 +748,22 @@ def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], lis
     count = lambda pattern, text: len(re.findall(pattern, text.replace("’", "'"), re.I))
     if count(NOT, re.sub(rf"{NO_HURRY}|(?<![\w,] )\bno,", "", heard, flags=re.I)) > count(NOT_IN_TICKET, written):
         missing.append("not")
+    in_ticket = f"{whole}\n{ticket.title}"
+    for part in (part for sentence in sentences for part in _clauses(sentence)):
+        plain = MEASURE.sub(" ", _plain(DATE_PHRASES.sub("", part)))  # dates and numbers are checked above
+        meant = _content(re.sub(f"{FIELD_WORDS}|{FILLER}", "", plain, flags=re.I))
+        if meant and not any(_has(part, lost) for lost in missing) and len(_unsaid(meant, in_ticket)) >= len(meant) / 2:
+            missing.append(f"“{part.strip(' ,.')}”")
 
+    text = re.sub(rf"(?:\bon )?{OUR_DATE}", "", f"{ticket.title}\n{ticket.details}", flags=re.I)
     all_heard = _numbers(source)
-    invented = [shown for key, shown in _numbers(re.sub(OUR_DATE, "", written, flags=re.I)).items() if key not in all_heard]
-    for word in dict.fromkeys(terms + re.findall(r"\b[A-Z]{2,}\b", written)):
-        if _has(written, word) and not _has(source, word):
+    invented = [shown for key, shown in _numbers(text).items() if key not in all_heard]
+    invented += [shown for key, (number, shown) in values_written.items() if key not in values_heard and _numbers(number).keys() <= all_heard.keys()]
+    if max(count(NOT, ticket.title), count(NOT, ticket.details)) > count(NOT_IN_TICKET, source):
+        invented.append("not")
+    text = MEASURE.sub(" ", _plain(text))
+    for word in dict.fromkeys(terms + re.findall(r"\b[A-Z]{2,}\b", text)):
+        if _has(text, word) and not _has(source, word):
             invented.append(word)
-    return missing, invented + _made_up(source, ticket.details)
+    known = " ".join(invented).lower()
+    return missing, invented + [word for word in _unsaid(_content(text), source) if word not in known]

@@ -333,7 +333,7 @@ class Fields(BaseModel):
     details: str = Field(max_length=8000)
     owner: int | None
     project: str = Field(max_length=40)
-    priority: Literal["P1", "P2", "P3"] | None
+    priority: Literal["P0", "P1", "P2", "P3"] | None
     due: date | None
 
 
