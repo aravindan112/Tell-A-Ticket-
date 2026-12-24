@@ -74,8 +74,8 @@ def help_text(me: sqlite3.Row) -> str:
         )
     if me["role"] == "manager":
         return (
-            "Send me a voice note about one task and I'll write a ticket and send it to the head of the department. Say for which "
-            "program, how urgent it is and when it's due. /recap shows how your tickets are doing, and /dashboard has all of them."
+            "Send me a voice note about one task and I'll write a ticket and send it to an admin. Say for which "
+            "program, how urgent it is and when it's due. /recap shows how your tickets are doing, and /dashboard has everyone's."
         )
     return (
         "I'll message you when you get a ticket. Tap Start, Blocked or Done under it, or reply to it by voice or text "
@@ -801,9 +801,6 @@ async def on_voice(update: Update, context: Context) -> None:
     row, purpose = answering(db, me, message) if message.reply_to_message or not store.may_raise(me) else (None, "")
     if not row and not store.may_raise(me):
         await say(context, chat, "Admins and project managers raise the tickets. To say something about a ticket, reply to its message.")
-        return
-    if not row and not store.takers(db, me):
-        await say(context, chat, store.NO_HEAD)
         return
     if voice.duration > MAX_SECONDS:
         await say(context, chat, "That's over 10 minutes. Please send it as shorter voice notes.")

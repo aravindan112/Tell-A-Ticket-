@@ -1,5 +1,7 @@
 """People, roles, name matching and what the dashboard lets each person see and do."""
 
+import csv
+import io
 import sqlite3
 from datetime import date
 
@@ -181,6 +183,58 @@ def test_refused_strangers_do_not_use_up_the_waiting_list(db):
         store.refuse(db, stranger)
     store.ask_to_join(db, 999, "New colleague", None)
     assert [row["name"] for row in browser(db, "Asha").get("/api/team").json()["asking"]] == ["New colleague"]
+
+
+def test_a_crowd_that_joins_is_one_message_to_each_admin(db, monkeypatch):
+    for stranger in range(1000, 1060):
+        store.ask_to_join(db, stranger, f"Colleague {stranger}", None)
+    messages = "SELECT text FROM outbox WHERE text LIKE '%wants to use the bot%'"
+    assert len(db.execute(messages).fetchall()) == 1 and len(browser(db, "Asha").get("/api/team").json()["asking"]) == 60
+    later = store.datetime.now(store.IST) + store.timedelta(hours=2)
+    monkeypatch.setattr(store, "datetime", type("Later", (store.datetime,), {"now": classmethod(lambda cls, tz=None: later)}))
+    store.ask_to_join(db, 2000, "Late one", None)  # nobody has dealt with the others, so say it again
+    assert len(db.execute(messages).fetchall()) == 2
+
+
+def test_the_normal_link_and_who_someone_probably_is(db, monkeypatch):
+    monkeypatch.setitem(web.app.state._state, "bot", "some_bot")
+    store.add_person(db, "Esha Rao", "manager")
+    store.ask_to_join(db, 999, "Esha", None)
+    store.ask_to_join(db, 998, "Ben", None)  # there is a Ben, but he has joined already
+    team = browser(db, "Asha").get("/api/team").json()
+    assert team["invite"] == "https://t.me/some_bot"
+    assert {row["name"]: row["like"] for row in team["asking"]} == {"Esha": who(db, "Esha Rao")["id"], "Ben": None}
+
+
+def test_a_refused_approval_leaves_nobody_behind(db):
+    count = lambda: db.execute("SELECT count(*) FROM people").fetchone()[0]
+    before = count()
+    assert browser(db, "Asha").post("/api/asking/12345", json={"name": "Nobody Asked"}).status_code == 409 and count() == before
+
+
+def test_an_action_is_saved_whole_or_not_at_all(db, monkeypatch):
+    ticket_id, real = add(db), store.tell
+    fields = {"title": "Half saved", "details": "", "owner": who(db, "Ben")["id"], "project": "", "priority": None, "due": None}
+    before = [tuple(row) for table in ("tickets", "history", "outbox") for row in db.execute(f"SELECT * FROM {table}")]
+    asha = TestClient(web.app, headers=BOARD, raise_server_exceptions=False)
+    asha.get(link(db, "Asha"))
+    monkeypatch.setattr(store, "tell", lambda *args, **kwargs: 1 / 0)  # as if the PC went off right there
+    assert asha.post("/api/ticket", json=fields).status_code == asha.post(f"/api/ticket/{ticket_id}/status", json={"status": "in_progress"}).status_code == 500
+    assert [tuple(row) for table in ("tickets", "history", "outbox") for row in db.execute(f"SELECT * FROM {table}")] == before
+    monkeypatch.setattr(store, "tell", real)
+    assert asha.post("/api/ticket", json=fields).status_code == 200
+
+
+def test_one_action_is_one_save(db):
+    asha, watching = browser(db, "Asha"), store.open_db()
+    version = lambda: watching.execute("PRAGMA data_version").fetchone()[0]
+    before = version()
+    with store.open_db() as other:
+        other.execute("UPDATE people SET team = 'RTL' WHERE name = 'Ben'")
+    one = version() - before
+    before = version()
+    asha.post("/api/ticket", json={"title": "New", "details": "", "owner": who(db, "Ben")["id"], "project": "", "priority": None, "due": None})
+    assert one and version() - before == one
 
 
 def test_blank_name_is_refused(db):
@@ -538,13 +592,51 @@ def test_a_managers_ticket_goes_to_the_head_and_to_nobody_else(office):
     raise_it(office, "Mohan", parent=ticket_id, expect=403)
 
 
-def test_only_admins_see_what_is_not_theirs(office):
+def test_admins_and_managers_read_everything_and_engineers_only_their_own(office):
     main = raise_it(office, "Mohan")
     other = raise_it(office, "Hema", "Ben")
-    assert set(board(office, "Asha")) == set(board(office, "Lata")) == set(board(office, "Hema")) == {main, other}
-    assert set(board(office, "Mohan")) == {main} and set(board(office, "Ben")) == {other} and board(office, "Chitra") == {}
+    for name in ("Asha", "Lata", "Hema", "Mohan"):
+        assert set(board(office, name)) == {main, other}, name
+    assert set(board(office, "Ben")) == {other} and board(office, "Chitra") == {}
     raise_it(office, "Ben", expect=403)
     assert give(office, "Ben", other, "Chitra") == 403 and move(office, "Ben", other, "cancelled").status_code == 403
+
+
+def test_a_manager_only_reads_what_others_raised(office):
+    main, other = raise_it(office, "Mohan"), raise_it(office, "Hema", "Ben")
+    mohan, ben = browser(office, "Mohan"), browser(office, "Ben")
+    ben.post(f"/api/ticket/{other}/file?name=plan.txt", content=b"plan")
+    page = mohan.get(f"/api/ticket/{other}").json()
+    assert not page["may_edit"] and not page["may_write"] and not page["may_split"]
+    file = next(line["file"] for line in page["history"] if line["file"])
+    assert mohan.get(f"/api/file/{file}").status_code == 200
+    before = len(office.execute("SELECT 1 FROM history").fetchall())
+    assert mohan.post(f"/api/ticket/{other}/comment", json={"text": "Hurry up"}).status_code == 403
+    assert mohan.post(f"/api/ticket/{other}/file?name=a.txt", content=b"a").status_code == 403
+    assert give(office, "Mohan", other, "Hema") == 403
+    for status in ("assigned", "in_progress", "blocked", "done", "cancelled"):
+        assert move(office, "Mohan", other, status).status_code == 403, status
+    raise_it(office, "Mohan", parent=other, expect=403)
+    assert len(office.execute("SELECT 1 FROM history").fetchall()) == before
+    assert not office.execute("SELECT 1 FROM outbox WHERE ticket_id = ? AND person_id = ?", (other, who(office, "Mohan")["id"])).fetchall()  # and hears nothing of it
+    assert mohan.get(f"/api/ticket/{main}").json()["may_write"] and mohan.post(f"/api/ticket/{main}/comment", json={"text": "It's for the review"}).status_code == 200
+
+
+def test_one_admin_gets_the_requests(office):
+    asha, hema, lata = browser(office, "Asha"), who(office, "Hema")["id"], who(office, "Lata")["id"]
+    team = asha.get("/api/team").json()
+    assert team["requests_to"] == hema and {p["role"] for p in team["people"]} == {"admin", "manager", ""}
+    assert "head" not in {p["role"] for p in asha.get("/api/board").json()["people"]} and browser(office, "Hema").get("/api/board").json()["me"]["role"] == "admin"
+    asha.put(f"/api/person/{hema}", json={"name": "Hema R", "role": "admin"})  # a new name doesn't take the requests away
+    assert asha.get("/api/team").json()["requests_to"] == hema
+    assert asha.put("/api/requests-to", json={"person": lata}).status_code == 200
+    assert store.get(office, raise_it(office, "Mohan"))["owner_id"] == lata and who(office, "Hema R")["role"] == "admin"
+    assert asha.put("/api/requests-to", json={"person": who(office, "Ben")["id"]}).status_code == 409
+    assert browser(office, "Mohan").put("/api/requests-to", json={"person": hema}).status_code == 403
+    asha.put("/api/requests-to", json={"person": None})
+    raise_it(office, "Mohan", expect=409)
+    assert store.get(office, raise_it(office, "Mohan", "Asha"))["owner_id"] == who(office, "Asha")["id"]
+    raise_it(office, "Mohan", "Ben", expect=409)  # still only an admin
 
 
 def test_a_role_that_no_longer_exists_gives_no_rights(office):
@@ -555,7 +647,7 @@ def test_a_role_that_no_longer_exists_gives_no_rights(office):
     raise_it(office, "Chitra", expect=403)
 
 
-def test_without_a_department_head_a_manager_is_told_and_nothing_is_saved(office):
+def test_when_the_admin_with_the_requests_steps_down_a_manager_must_choose_and_nothing_is_saved(office):
     store.change_person(office, who(office, "Hema")["id"], "Hema", "", "", "")
     raise_it(office, "Mohan", expect=409)
     assert office.execute("SELECT count(*) FROM tickets").fetchone()[0] == 0
@@ -654,14 +746,15 @@ def test_an_engineer_sees_a_subticket_as_an_ordinary_ticket(office):
     raise_it(office, "Ben", parent=first, expect=403)
 
 
-def test_an_admin_sees_every_part_and_the_manager_only_how_far_it_is(office):
+def test_admins_and_the_manager_see_every_part(office):
     main, first, second = split(office, "Ben", "Chitra")
     other = raise_it(office, "Hema", "Chandra", parent=main)  # the head may add someone from another team
     assert set(board(office, "Lata")) == {main, first, second, other} and board(office, "Lata")[other]["parent"] == main
     page = browser(office, "Lata").get(f"/api/ticket/{main}").json()
     assert [part["id"] for part in page["subtickets"]] == [first, second, other] and page["may_split"]
     page = browser(office, "Mohan").get(f"/api/ticket/{main}").json()
-    assert set(board(office, "Mohan")) == {main} and page["subtickets"] == [] and page["parts"]["total"] == 3
+    assert [part["id"] for part in page["subtickets"]] == [first, second, other] and not page["may_split"] and page["parts"]["total"] == 3
+    assert not browser(office, "Mohan").get(f"/api/ticket/{first}").json()["may_write"]
 
 
 def test_a_subticket_has_no_subtickets_and_takes_the_program_of_the_main_one(office):
@@ -717,15 +810,14 @@ def test_only_the_owner_and_admins_say_how_far_a_ticket_is(office):
     assert [move("Ben", "in_progress"), move("Ben", "done"), move("Ben", "in_progress"), move("Ben", "cancelled"), move("Mohan", "cancelled"), move("Ben", "assigned")] == [200, 200, 200, 403, 200, 403]
 
 
-def test_nobody_but_admins_learns_what_the_other_subtickets_are(office):
+def test_an_engineer_does_not_learn_what_the_other_subtickets_are(office):
     main = raise_it(office, "Mohan")
     store.assign(office, main, who(office, "Ben"), who(office, "Hema")["id"])
     part = raise_it(office, "Hema", "Chitra", title="Private part", parent=main)
     store.set_status(office, part, "blocked", who(office, "Chitra")["id"], "secret reason")
-    for name in ("Mohan", "Ben"):  # who raised the main ticket, and who has it
-        page = browser(office, name)
-        shown = page.get("/api/board").text + page.get(f"/api/ticket/{main}").text + page.get("/export.csv").text
-        assert "Private part" not in shown and "secret reason" not in shown and page.get(f"/api/ticket/{part}").status_code == 404, name
+    page = browser(office, "Ben")  # who has the main ticket
+    shown = page.get("/api/board").text + page.get(f"/api/ticket/{main}").text + page.get("/export.csv").text
+    assert "Private part" not in shown and "secret reason" not in shown and page.get(f"/api/ticket/{part}").status_code == 404
     assert not office.execute("SELECT 1 FROM outbox WHERE ticket_id = ? AND person_id IN (?, ?)", (part, who(office, "Mohan")["id"], who(office, "Ben")["id"])).fetchall()
 
 
@@ -755,3 +847,39 @@ def test_the_page_gets_the_order_the_morning_message_has(office):
     raise_it(office, "Hema", "Ben", parent=main)
     first = lambda name: browser(office, name).get("/api/board").json()["first"]
     assert first("Ben")[:2] == [late, critical] and first("Hema") == []
+
+
+# --- finished work, and who is told about a change ---------------------------
+
+
+def test_the_export_of_finished_work_says_how_long_it_took(db):
+    done, open_ = add(db, title="Old one"), add(db, title="Still open")
+    store.set_status(db, done, "done", who(db, "Ben")["id"])
+    db.execute("UPDATE tickets SET created_at = '2026-12-01T23:50:00+05:30', done_at = '2026-12-04T00:10:00+05:30' WHERE id = ?", (done,))
+    db.commit()
+    rows = list(csv.DictReader(io.StringIO(browser(db, "Asha").get("/export.csv?finished=1").text.lstrip("\ufeff"))))
+    assert [(row["Title"], row["Days taken"]) for row in rows] == [("Old one", "3")]
+    assert "Still open" in browser(db, "Asha").get("/export.csv").text and open_
+    assert "Old one" not in browser(db, "Chitra").get("/export.csv?finished=1").text
+
+
+def test_a_page_reloads_only_for_what_it_shows(office):
+    version = lambda name: web._version(office, who(office, name))
+    def changed(act):
+        names = ("Hema", "Mohan", "Ben", "Chitra")
+        before = {name: version(name) for name in names}
+        result = act()
+        return result, {name for name in names if version(name) != before[name]}
+    main, saw = changed(lambda: raise_it(office, "Mohan"))
+    assert saw == {"Hema", "Mohan"}
+    store.assign(office, main, who(office, "Ben"), who(office, "Hema")["id"])
+    part, saw = changed(lambda: raise_it(office, "Hema", "Chitra", parent=main))
+    assert saw == {"Hema", "Mohan", "Ben", "Chitra"}  # Ben sees how many parts his ticket has
+    chitra = who(office, "Chitra")["id"]
+    store.set_status(office, part, "in_progress", chitra)
+    store.set_status(office, part, "blocked", chitra)
+    assert "Ben" in changed(lambda: store.set_status(office, part, "in_progress", chitra))[1]  # nobody is told, but one less is blocked
+    alone = raise_it(office, "Hema", "Chitra")
+    assert "Ben" not in changed(lambda: store.set_status(office, alone, "in_progress", who(office, "Chitra")["id"]))[1]
+    assert "Chitra" in changed(lambda: store.assign(office, alone, who(office, "Lata"), who(office, "Hema")["id"]))[1]  # it leaves her page
+    assert changed(lambda: store.change_person(office, who(office, "Ben")["id"], "Ben", "", "RTL", ""))[1] == {"Hema", "Mohan", "Ben", "Chitra"}

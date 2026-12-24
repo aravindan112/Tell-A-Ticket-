@@ -1317,10 +1317,14 @@ def test_a_manager_cannot_take_the_ticket_to_someone_else_by_voice(with_lead):
     assert owner(with_lead) == "Lata" and with_lead.now().priority == "P2"
 
 
-def test_a_manager_is_told_when_there_is_no_head(office):
-    office.db.execute("UPDATE people SET role = '' WHERE name = 'Hema'")
+def test_a_manager_chooses_an_admin_when_nobody_is_set_to_get_requests(office):
+    store.give_requests_to(office.db, None)
     office.voice(who=MOHAN)
-    assert office.row() is None and "Nobody gets project managers' tickets yet" in office.see(MOHAN)[-1]
+    office.tap("Confirm", office.last(MOHAN), MOHAN)
+    card = office.last(MOHAN)
+    assert {"Hema", "Lata", "Lead"} <= {name.split(" (")[0] for name in card.buttons} and not {"Meera", "Anand"} & {name.split(" (")[0] for name in card.buttons}
+    office.tap(next(name for name in card.buttons if name.startswith("Lata")), card, MOHAN)
+    assert owner(office) == "Lata"
 
 
 def test_an_admin_passes_a_ticket_on_and_still_has_it_in_sight(with_lead):

@@ -2,7 +2,9 @@
 
 import asyncio
 import csv
+import gzip
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -170,7 +172,7 @@ def _visible(db, viewer) -> list:
     # a cancelled ticket stays, so it can be reopened; a draft that was dropped before sending never was one
     was_sent = "(assigned_at IS NOT NULL OR EXISTS (SELECT 1 FROM history WHERE ticket_id = tickets.id AND kind = 'raised'))"
     shown = f"status != 'draft' AND ticket != '' AND (status != 'cancelled' OR {was_sent})"
-    return db.execute(f"SELECT * FROM tickets WHERE {shown} AND {store.SEES}", store.sees(viewer)).fetchall()
+    return db.execute(f"SELECT * FROM tickets WHERE {shown} AND {store.SEES}", store.sees(viewer, reading=True)).fetchall()
 
 
 def _cards(db, rows: list, seen: set[int]) -> list[dict]:
@@ -190,13 +192,15 @@ def _card(row) -> dict:
     }  # fmt: skip
 
 
-def _version(db, person_id: int) -> str:
-    """Changes whenever anything on this person's page would."""
-    last = db.execute("SELECT max(id) FROM history").fetchone()[0]
+def _version(db, viewer) -> str:
+    """Changes whenever anything on this person's page would, and not for the rest, or every ticket would redraw everybody's page."""
+    mine = f"SELECT id FROM tickets WHERE {store.SEES}"
+    theirs = f"ticket_id IN ({mine} UNION SELECT id FROM tickets WHERE parent_id IN ({mine}))"  # a main ticket shows how far its subtickets are
+    last = db.execute(f"SELECT max(id) FROM history WHERE {theirs}", store.sees(viewer, reading=True)).fetchone()[0]
     team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, telegram_id FROM people")]
     asking = db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0]
-    unsent = db.execute("SELECT count(*) FROM outbox WHERE sent_at IS NULL").fetchone()[0]
-    news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (person_id,)).fetchone())
+    unsent = db.execute(f"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND {theirs}", store.sees(viewer, reading=True)).fetchone()[0]
+    news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (viewer["id"],)).fetchone())
     return f"{last}-{hash(tuple(team))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
 
 
@@ -207,8 +211,10 @@ async def board(request: Request, version: str = "", db=Depends(database), viewe
     for _ in range(int(WAIT_SECONDS / 0.25)):
         if (changed := db.execute("PRAGMA data_version").fetchone()[0]) != seen:  # costs next to nothing
             seen = changed
-            if (latest := _version(db, viewer["id"])) != version:
-                return await asyncio.to_thread(_everything, db, signed_in(request, db), latest)
+            if (latest := _version(db, viewer)) != version:
+                # packed: with a thousand tickets this is over half a megabyte, too much for a phone at each change
+                packed = await asyncio.to_thread(lambda: gzip.compress(json.dumps(_everything(db, signed_in(request, db), latest), default=str).encode(), 1))
+                return Response(packed, media_type="application/json", headers={"Content-Encoding": "gzip"})
         await asyncio.sleep(0.25)
     return Response(status_code=204)
 
@@ -216,33 +222,33 @@ async def board(request: Request, version: str = "", db=Depends(database), viewe
 def _everything(db, viewer, version: str) -> dict:
     rows = _visible(db, viewer)
     tickets = _cards(db, rows, {row["id"] for row in rows})
-    is_admin, gives = store.full(viewer), {p["id"] for p in store.takers(db, viewer)}
+    is_admin, reads_all, gives = store.full(viewer), store.may_raise(viewer), {p["id"] for p in store.takers(db, viewer)}
     on_them = {viewer["id"]} | {ticket[who] for ticket in tickets for who in ("owner", "requester")}
     seen = {ticket["id"] for ticket in tickets}  # whoever wrote on one of these needs a name too
     on_them |= {row["person_id"] for row in db.execute("SELECT DISTINCT ticket_id, person_id FROM history") if row["ticket_id"] in seen}
     team = [
-        {"id": p["id"], "name": p["name"], "team": p["team"], "role": p["role"], "active": bool(p["active"]), "joined": p["telegram_id"] is not None}
+        {"id": p["id"], "name": p["name"], "team": p["team"], "role": store.level(p), "active": bool(p["active"]), "joined": p["telegram_id"] is not None}
         for p in db.execute("SELECT * FROM people ORDER BY name")
-        if p["id"] in on_them | gives
+        if reads_all or p["id"] in on_them
     ]
     return {
         "version": version,
-        "me": {"id": viewer["id"], "name": viewer["name"], "role": viewer["role"], "admin": is_admin, "raises": store.may_raise(viewer), "gives": sorted(gives)},
-        "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, tickets), "news": _news(db, viewer, tickets),
-        "projects": sorted({ticket["project"] for ticket in tickets if ticket["project"]} | (set(store.words(db).projects) if store.may_raise(viewer) else set())),
+        "me": {"id": viewer["id"], "name": viewer["name"], "role": store.level(viewer), "admin": is_admin, "raises": reads_all, "gives": sorted(gives)},
+        "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, viewer, tickets), "news": _news(db, viewer, tickets),
+        "projects": sorted({ticket["project"] for ticket in tickets if ticket["project"]} | (set(store.words(db).projects) if reads_all else set())),
         "busy": store.BUSY, "overloaded": store.OVERLOADED,
         "asking": db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0] if is_admin else 0,
     }  # fmt: skip
 
 
-def _recent(db, tickets: list[dict]) -> list[dict]:
-    seen = {ticket["id"] for ticket in tickets}
-    recent = []
+def _recent(db, viewer, tickets: list[dict]) -> list[dict]:
+    """The last things that happened, and the last on tickets they raised, for a project manager's own page."""
+    seen = {ticket["id"]: ticket["requester"] == viewer["id"] for ticket in tickets}
+    recent, own = [], 0
     for row in db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 500"):
-        if row["ticket_id"] in seen:
+        if row["ticket_id"] in seen and (len(recent) < 15 or seen[row["ticket_id"]] and own < 15):
+            own += seen[row["ticket_id"]]
             recent.append({"ticket": row["ticket_id"], "who": row["person_id"], "at": row["at"], "kind": row["kind"], "text": row["text"]})
-        if len(recent) == 15:
-            break
     return recent
 
 
@@ -285,9 +291,14 @@ def _happened(row, who: str, me: str) -> str:
 
 def _find(db, viewer, ticket_id: int):
     row = store.get(db, ticket_id)
-    if not row or row["status"] == "draft" or not row["ticket"] or not store.may_see(db, viewer, row):
+    if not row or row["status"] == "draft" or not row["ticket"] or not store.may_read(db, viewer, row):
         raise HTTPException(404, "Ticket not found.")  # the same answer either way, so nobody learns it exists
     return row
+
+
+def _part_in(db, viewer, ticket_id: int) -> None:
+    if not store.may_see(db, viewer, _find(db, viewer, ticket_id)):
+        raise HTTPException(403, "You can read this ticket, but only the people on it and admins can write here.")
 
 
 @app.get("/api/ticket/{ticket_id}")
@@ -310,7 +321,7 @@ def ticket(ticket_id: int, db=Depends(database), viewer=Depends(signed_in)):
     return {
         **card, "tells": tells, "said": row["source"], "history": [dict(line) for line in history], "undelivered": undelivered or None,
         "subtickets": [other for other in others if other["parent"] == ticket_id],
-        "may_edit": store.may_edit(viewer, row), "may_split": store.may_split(viewer, row),
+        "may_edit": store.may_edit(viewer, row), "may_write": store.may_see(db, viewer, row), "may_split": store.may_split(viewer, row),
     }  # fmt: skip
 
 
@@ -388,13 +399,14 @@ def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
         raise store.NotAllowed(f"You can't give tickets to {owner['name']}.")
     owner = owner or store.owner_for(db, viewer, None)
     if not owner and viewer["role"] == "manager":
-        raise store.NotAllowed("Choose which admin it goes to." if store.takers(db, viewer) else store.NO_HEAD)
+        raise store.NotAllowed("Choose which admin it goes to.")
     _for_work(ticket.title, ticket.details, ticket.project_code, new_ticket=True)
-    ticket_id = store.add_draft(db, viewer["id"], f"{ticket.title}. {ticket.details}", 0, fields.parent)
-    store.update(db, ticket_id, ticket=ticket.model_dump_json())
-    store.confirm(db, ticket_id)
-    if owner:
-        store.assign(db, ticket_id, owner, viewer["id"])
+    with db:
+        ticket_id = store.add_draft(db, viewer["id"], f"{ticket.title}. {ticket.details}", 0, fields.parent)
+        store.update(db, ticket_id, ticket=ticket.model_dump_json())
+        store.confirm(db, ticket_id)
+        if owner:
+            store.assign(db, ticket_id, owner, viewer["id"])
     return {"id": ticket_id}
 
 
@@ -426,7 +438,7 @@ def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signe
 
 @app.post("/api/ticket/{ticket_id}/comment")
 def comment(ticket_id: int, words: Comment, db=Depends(database), viewer=Depends(signed_in)):
-    _find(db, viewer, ticket_id)
+    _part_in(db, viewer, ticket_id)
     _for_work(words.text)
     store.comment(db, ticket_id, words.text.strip(), viewer["id"])
     return {"ok": True}
@@ -434,7 +446,7 @@ def comment(ticket_id: int, words: Comment, db=Depends(database), viewer=Depends
 
 @app.post("/api/ticket/{ticket_id}/file")
 async def add_file(ticket_id: int, request: Request, name: str = "file", db=Depends(database), viewer=Depends(signed_in)):
-    _find(db, viewer, ticket_id)
+    _part_in(db, viewer, ticket_id)
     contents = bytearray()
     async for part in request.stream():
         contents += part
@@ -461,6 +473,10 @@ class Person(BaseModel):
     also_called: str = Field("", max_length=300)
 
 
+class RequestsTo(BaseModel):
+    person: int | None  # None: project managers choose an admin for each ticket
+
+
 class Approval(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     person: int | None = None  # someone already on the list, or
@@ -476,9 +492,15 @@ def not_allowed(request: Request, error: store.NotAllowed):
 @app.get("/api/team")
 def team(db=Depends(database), viewer=Depends(admin)):
     link = lambda p: f"https://t.me/{app.state.bot}?start={p['invite_code']}" if app.state.bot and p["invite_code"] else None
+    everyone = store.people(db)
+    free = [p for p in everyone if p["telegram_id"] is None]
+    asking = db.execute("SELECT telegram_id AS id, name, username, at FROM pending WHERE NOT refused ORDER BY at")
     return {
-        "people": [{key: p[key] for key in ("id", "name", "role", "team", "also_called")} | {"joined": p["telegram_id"] is not None, "link": link(p)} for p in store.people(db)],
-        "asking": [dict(row) for row in db.execute("SELECT telegram_id AS id, name, username, at FROM pending WHERE NOT refused ORDER BY at")],
+        "people": [{key: p[key] for key in ("id", "name", "team", "also_called")} | {"role": store.level(p), "joined": p["telegram_id"] is not None, "link": link(p)} for p in everyone],
+        # `like`: who on the list this may be, so nobody ends up on it twice
+        "asking": [dict(row) | {"like": like["id"] if (like := store.match(free, row["name"])) else None} for row in asking],
+        "invite": f"https://t.me/{app.state.bot}" if app.state.bot else None,
+        "requests_to": next((p["id"] for p in everyone if p["role"] == "head"), None),
     }  # fmt: skip
 
 
@@ -500,6 +522,12 @@ def change_person(person_id: int, person: Person, db=Depends(database), viewer=D
     return {"ok": True}
 
 
+@app.put("/api/requests-to")
+def requests_to(chosen: RequestsTo, db=Depends(database), viewer=Depends(admin)):
+    store.give_requests_to(db, chosen.person)
+    return {"ok": True}
+
+
 @app.post("/api/person/{person_id}/{action}")
 def disconnect(person_id: int, action: Literal["relink", "remove"], db=Depends(database), viewer=Depends(admin)):
     if action == "remove" and person_id == viewer["id"]:
@@ -513,8 +541,8 @@ def approve(telegram_id: int, approval: Approval, db=Depends(database), viewer=D
     if not approval.person and len(approval.name) < 2:
         raise HTTPException(422, "Type their name first.")
     _decent(approval.name)
-    person_id = approval.person or store.add_person(db, approval.name, approval.role)
-    store.approve(db, telegram_id, person_id)
+    with db:
+        store.approve(db, telegram_id, approval.person or store.add_person(db, approval.name, approval.role))
     return {"ok": True}
 
 
@@ -525,18 +553,21 @@ def refuse(telegram_id: int, db=Depends(database), viewer=Depends(admin)):
 
 
 @app.get("/export.csv")
-def export(db=Depends(database), viewer=Depends(signed_in)):
+def export(finished: bool = False, db=Depends(database), viewer=Depends(signed_in)):
     names = {p["id"]: p["name"] for p in db.execute("SELECT id, name FROM people")}
     # Excel runs cells that start with these as formulas
     safe = lambda text: f"'{text}" if str(text or "").startswith(("=", "+", "-", "@", "\t", "\r")) else text
     sheet = io.StringIO()
     rows = csv.writer(sheet)
-    rows.writerow(["Ticket", "Title", "Status", "Priority", "Program", "Owner", "Raised by", "Due", "Raised", "Started", "Done", "Blocked on", "Details", "Part of"])
+    rows.writerow(["Ticket", "Title", "Status", "Priority", "Program", "Owner", "Raised by", "Due", "Raised", "Started", "Done", "Blocked on", "Details", "Part of", "Days taken"])
     seen = _visible(db, viewer)
     for t in _cards(db, seen, {row["id"] for row in seen}):
+        if finished and t["status"] != "done":
+            continue
+        days = (date.fromisoformat(t["done"][:10]) - date.fromisoformat(t["created"][:10])).days if t["done"] else None
         line = [t["id"], t["title"], store.LABELS[t["status"]], t["priority"], t["project"], names.get(t["owner"]), names[t["requester"]], t["due"]]
-        rows.writerow([safe(cell) for cell in [*line, t["created"], t["started"], t["done"], t["reason"], t["details"], t["parent"]]])
-    name = f"tickets-{datetime.now(IST):%Y-%m-%d}.csv"
+        rows.writerow([safe(cell) for cell in [*line, t["created"], t["started"], t["done"], t["reason"], t["details"], t["parent"], days]])
+    name = f"{'finished' if finished else 'tickets'}-{datetime.now(IST):%Y-%m-%d}.csv"
     return Response("\ufeff" + sheet.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 

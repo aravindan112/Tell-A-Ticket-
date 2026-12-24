@@ -49,14 +49,18 @@ Tap **Send** and Meera gets it privately, with **Start**, **Blocked** and **Done
 | | Sees | Raises tickets | Gives them to |
 |---|---|---|---|
 | **Admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
-| **Project manager** | The tickets they raised and how far they are | Yes, main tickets | The admin who gets new requests |
+| **Project manager** | Their own requests first; everything else to read only | Yes, main tickets | An admin |
 | **Engineer** | Their own tickets | No | Nobody |
 
 Each level has its own start page: admins see what needs a decision, project managers how far their requests are, and engineers what to do first.
 
-Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. Everyone can comment on and add files to any ticket they see. One admin has the level **Admin, gets new requests**: project managers' tickets go there. If a project manager names someone in a voice note, that name goes along as a suggestion.
+Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. On the Team page, an admin chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
 
 These rules are checked on the server for every request.
+
+### Finished work
+
+A finished ticket stays on the board for 7 days. After that it is on the **Finished** page only, with everything else that was ever finished: by program, who did it, when, and how long it took from raised to finished. You can search it and export it for Excel. A program leaves the start page when all its tickets are done and nothing new has come for 14 days. Nothing is deleted: put a finished ticket back to **To do** and it is on the board again, and so is its program.
 
 ### Subtickets
 
@@ -134,7 +138,7 @@ You need a Windows PC that stays on, with an NVIDIA graphics card. It was built 
    ```
 2. In Telegram, open **@BotFather**, send `/newbot` and follow the questions. It gives you a token. Then send `/setjoingroups`, choose your bot and tap **Disable**.
 3. Copy `.env.example` to `.env` and paste the token after `TELEGRAM_BOT_TOKEN=`. Never share this file.
-4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `admin`. The admin who gets project managers' requests has the role `head`, and a project manager `manager`. Leave it empty for an engineer.
+4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `admin`. A project manager has the role `manager`. Leave it empty for an engineer.
 5. Start it:
    ```
    uv run bot.py
@@ -158,7 +162,7 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 **Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works for 10 minutes; that phone or computer then stays signed in for 30 days. **Sign out** ends your sign-in on all your devices.
 
-**Add people.** They open the bot and press **Start**, and an admin approves them on the Team page. Or an admin adds them there and sends them their one-time link. For many at once, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
+**Add people.** Send everyone the same link, the one at the top of the Team page. They open it and press **Start**, and an admin approves them there and chooses their level. The admins get one message, not one per person. If someone is on the list already, the page suggests who it is. To prepare a whole team, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
 
 **Set someone's level.** On the Team page, choose it next to their name. It works at once, and you can change it back the same way.
 

@@ -1,11 +1,12 @@
 """People, tickets, history and unsent messages in one SQLite file, shared by the bot and the dashboard."""
 
 import csv
+import functools
 import re
 import secrets
 import shutil
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import guard
@@ -71,23 +72,48 @@ ONCE = {  # for databases that lack the column: what was there before counts as 
         AND datetime(created_at) > datetime('now', '-1 day');""",  # an abandoned draft must not catch what they type next
 }
 BUSY, OVERLOADED = 4, 7  # open tickets at which a person is shown as busy, and as overloaded
-PENDING_SHOWN = 50  # more requests than this is someone playing with the bot
+PENDING_SHOWN = 200  # more requests than this is someone playing with the bot
 OPEN = ("new", "assigned", "in_progress", "blocked")
 LABELS = {"new": "No owner", "assigned": "To do", "in_progress": "In progress", "blocked": "Blocked", "done": "Done", "cancelled": "Cancelled"}
 ALL_DONE = "closed the last open subticket"
-ROLES = ("admin", "head", "manager", "")  # head: an admin who also gets the project managers' tickets; empty: engineer
+ROLES = ("admin", "manager", "")  # empty: engineer. The one admin who gets the project managers' tickets is stored as "head"
 FULL = ("admin", "head")  # see and change everything
-NO_HEAD = "Nobody gets project managers' tickets yet. An admin can choose who on the Team page."
 
 
 def now() -> str:
     return datetime.now(IST).isoformat(timespec="seconds")
 
 
+class Database(sqlite3.Connection):
+    """`with db:` inside another one belongs to it, so an action is saved as a whole or not at all. It is also much
+    faster: the disk is slow at each save, and each save wakes every open dashboard."""
+
+    depth = 0
+
+    def __enter__(self):
+        self.depth += 1
+        return super().__enter__()
+
+    def __exit__(self, *error):
+        self.depth -= 1
+        return False if self.depth else super().__exit__(*error)
+
+
+def whole(action):
+    """Everything this function saves is one save."""
+
+    @functools.wraps(action)
+    def saved(db, *args, **kwargs):
+        with db:
+            return action(db, *args, **kwargs)
+
+    return saved
+
+
 def open_db(path: str | Path = DB_FILE) -> sqlite3.Connection:
     # shortcut: SQLite on one PC, move to PostgreSQL when several offices write at once
     # the dashboard opens and uses one connection from different threads, but never from two at once
-    db = sqlite3.connect(path, check_same_thread=False)
+    db = sqlite3.connect(path, check_same_thread=False, factory=Database)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode = WAL")  # the dashboard can read while the bot writes, and saving is faster
     db.executescript(SCHEMA)
@@ -137,7 +163,7 @@ def import_people(db: sqlite3.Connection, file: Path = PEOPLE_FILE) -> None:
     for row in rows:
         name = row.get("name")
         role = row.get("role", "").lower()
-        role = role if role in ROLES else ""
+        role = role if role in (*ROLES, "head") else ""
         if name and name not in known:
             add_person(db, name, role, row.get("team", ""), row.get("also_called", ""))
             known.add(name)
@@ -168,12 +194,13 @@ ANOTHER_ADMIN = f"EXISTS (SELECT 1 FROM people WHERE active AND role IN {FULL} A
 LAST_ADMIN = "This is the only admin who can sign in. Make someone else an admin first."
 
 
+@whole
 def change_person(db: sqlite3.Connection, person_id: int, name: str, role: str, team: str, also_called: str) -> None:
     if db.execute("SELECT 1 FROM people WHERE name = ? AND id != ?", (name, person_id)).fetchone():
         raise NotAllowed(f"Someone else is already called {name}.")
     with db:
         done = db.execute(
-            f"""UPDATE people SET name = :name, role = :role, team = :team, also_called = :also_called
+            f"""UPDATE people SET name = :name, role = CASE WHEN role = 'head' AND :role = 'admin' THEN role ELSE :role END, team = :team, also_called = :also_called
                 WHERE id = :id AND active AND (:role IN {FULL} OR role NOT IN {FULL} OR {ANOTHER_ADMIN})""",
             {"id": person_id, "name": name, "role": role, "team": team, "also_called": also_called},
         ).rowcount
@@ -184,6 +211,14 @@ def change_person(db: sqlite3.Connection, person_id: int, name: str, role: str, 
             ticket = Ticket.model_validate_json(row["ticket"]).model_copy(update={"owner": name})
             db.execute("UPDATE tickets SET ticket = ? WHERE id = ?", (ticket.model_dump_json(), row["id"]))
             _changed(db, row["id"])
+
+
+def give_requests_to(db: sqlite3.Connection, person_id: int | None) -> None:
+    """Project managers' tickets go to this admin. None: they choose an admin for each ticket."""
+    if person_id and not ((someone := person(db, person_id)) and full(someone)):
+        raise NotAllowed("Choose an admin.")
+    with db:
+        db.execute(f"UPDATE people SET role = CASE WHEN id = ? THEN 'head' ELSE 'admin' END WHERE role IN {FULL}", (person_id,))
 
 
 def sign_out(db: sqlite3.Connection, person_id: int) -> None:
@@ -217,17 +252,20 @@ def open_count(db: sqlite3.Connection, person_id: int) -> int:
 
 def ask_to_join(db: sqlite3.Connection, telegram_id: int, name: str, username: str | None) -> None:
     """A stranger sent /start: remember them and tell the admins, once."""
-    if db.execute("SELECT count(*) FROM pending WHERE NOT refused").fetchone()[0] >= PENDING_SHOWN:
+    waiting, latest = db.execute("SELECT count(*), max(at) FROM pending WHERE NOT refused").fetchone()
+    if waiting >= PENDING_SHOWN:
         return
     if guard.bad_words(f"{name} {username or ''}"):
         name, username = "Someone (name hidden)", None
     with db:
         new = db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?, 0)", (telegram_id, name, username, now())).rowcount
-    if new:
+    # when the whole company joins in one morning, the admins get one message and not fifty
+    if new and (not waiting or latest < (datetime.now(IST) - timedelta(hours=1)).isoformat(timespec="seconds")):
         for admin in db.execute(f"SELECT id FROM people WHERE active AND role IN {FULL}").fetchall():
-            tell(db, admin["id"], None, 0, f"{name}{f' (@{username})' if username else ''} wants to use the bot. Approve or decline on the Team page.")
+            tell(db, admin["id"], None, 0, f"{name}{f' (@{username})' if username else ''} wants to use the bot. Approve or decline on the Team page. Anyone else who asks shows up there too.")
 
 
+@whole
 def approve(db: sqlite3.Connection, telegram_id: int, person_id: int) -> None:
     """Let a waiting stranger in as this person."""
     if not db.execute("SELECT 1 FROM pending WHERE telegram_id = ?", (telegram_id,)).fetchone():
@@ -449,6 +487,7 @@ def _decent(*texts: str | None) -> None:
         raise NotAllowed(guard.OFFENSIVE)
 
 
+@whole
 def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
     """Turn a draft into a ticket. False if it already was one, so a double tap sends nothing twice."""
     row = get(db, ticket_id)
@@ -484,6 +523,7 @@ def _main_follows(db: sqlite3.Connection, row: sqlite3.Row, status: str, by: int
         set_status(db, main["id"], "in_progress", by, quiet=True)
 
 
+@whole
 def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) -> None:
     row = get(db, ticket_id)
     if not may_give(db, person(db, by), owner):
@@ -500,6 +540,7 @@ def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) 
     tell(db, owner["id"], ticket_id, by)
 
 
+@whole
 def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, reason: str | None = None, quiet: bool = False) -> bool:
     row = get(db, ticket_id)
     if row["status"] == status:
@@ -539,12 +580,14 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     return True
 
 
+@whole
 def set_reason(db: sqlite3.Connection, ticket_id: int, reason: str, by: int) -> None:
     _decent(reason)
     update(db, ticket_id, blocked_reason=reason)
     comment(db, ticket_id, reason, by)
 
 
+@whole
 def comment(db: sqlite3.Connection, ticket_id: int, words: str, by: int) -> None:
     _decent(words)
     update(db, ticket_id)
@@ -576,6 +619,7 @@ def add_file(db: sqlite3.Connection, ticket_id: int, file_name: str, contents: b
     tell_thread(db, ticket_id, by)
 
 
+@whole
 def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: str = "", owner: sqlite3.Row | None = None) -> list[str]:
     """Save an edited ticket, record what changed and tell the owner. A spoken owner is found by name, and
     ignored if this person may not give them work; their card said so before they saved."""
@@ -608,16 +652,16 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
 # --- who may do what --------------------------------------------------------
 # Three levels:
 #   admin            sees and does everything
-#   project manager  raises main tickets, which go to the admin with the role "head", and sees how far they are
+#   project manager  raises main tickets, which go to an admin, and can read everything else on the dashboard
 #   engineer         sees and works on their own tickets
 
-# which tickets someone sees. Subtickets are only for admins and for whoever does them
+# the tickets someone has a part in: they hear about them and may write on them
 SEES = "(:full OR requester_id = :me OR owner_id = :me)"
 
 
-def sees(viewer: sqlite3.Row) -> dict:
-    """The values SEES needs."""
-    return {"me": viewer["id"], "full": full(viewer)}
+def sees(viewer: sqlite3.Row, reading: bool = False) -> dict:
+    """The values SEES needs. `reading`: everything they can look up on the dashboard, not only what they have a part in."""
+    return {"me": viewer["id"], "full": may_raise(viewer) if reading else full(viewer)}
 
 
 def full(viewer: sqlite3.Row) -> bool:
@@ -626,6 +670,14 @@ def full(viewer: sqlite3.Row) -> bool:
 
 def may_see(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
     return bool(db.execute(f"SELECT 1 FROM tickets WHERE id = :id AND {SEES}", sees(viewer) | {"id": row["id"]}).fetchone())
+
+
+def may_read(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
+    return may_raise(viewer) or may_see(db, viewer, row)
+
+
+def level(someone: sqlite3.Row) -> str:
+    return "admin" if full(someone) else someone["role"]
 
 
 def may_edit(viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
@@ -656,7 +708,8 @@ def takers(db: sqlite3.Connection, viewer: sqlite3.Row) -> list[sqlite3.Row]:
     if full(viewer):
         return people(db)
     if viewer["role"] == "manager":
-        return [someone for someone in people(db) if someone["role"] == "head"]
+        admins = [someone for someone in people(db) if full(someone)]
+        return [someone for someone in admins if someone["role"] == "head"] or admins
     return []
 
 
@@ -665,7 +718,7 @@ def may_give(db: sqlite3.Connection, viewer: sqlite3.Row, someone: sqlite3.Row) 
 
 
 def owner_for(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> sqlite3.Row | None:
-    """Who a new ticket goes to: the person they named, if they may give them work. A project manager's goes to the head anyway."""
+    """Who a new ticket goes to: the person they named, if they may give them work. A project manager's goes to an admin anyway."""
     named, allowed = match(people(db), spoken), takers(db, viewer)
     if named and may_give(db, viewer, named):
         return named
