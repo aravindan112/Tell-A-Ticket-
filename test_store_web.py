@@ -828,17 +828,34 @@ def test_main_ticket_is_done_only_after_every_subticket(office):
     assert move(office, "Lata", main, "done").status_code == 200
 
 
-def test_whoever_split_it_hears_about_a_blocked_part_and_the_last_done_one_but_not_each_step(office):
+def test_whoever_split_it_hears_about_a_blocked_part_and_each_finished_one_but_not_each_step(office):
     main, first, second = split(office, "Ben", "Chitra")
     store.mark_read(office, who(office, "Lata")["id"])
     move(office, "Ben", first, "in_progress")
-    move(office, "Ben", first, "done")
     assert lines(office, "Lata") == []
+    move(office, "Ben", first, "done")
+    assert lines(office, "Lata") == [f"Ben finished subticket #{first}"]
     move(office, "Chitra", second, "blocked")
-    assert lines(office, "Lata") == ["Chitra marked this blocked"]
+    assert lines(office, "Lata") == ["Chitra marked this blocked", f"Ben finished subticket #{first}"]
     move(office, "Chitra", second, "done")
-    assert lines(office, "Lata") == ["Chitra closed the last open subticket", "Chitra marked this blocked"]
+    assert lines(office, "Lata") == ["Every subticket is done. Ready to close", "Chitra marked this blocked"]
     assert lines(office, "Mohan") == []
+
+
+def test_everyone_responsible_hears_once_when_the_parts_are_done(office):
+    """Hema gave the work to Lata, but one part to Ben herself. Mohan, a project manager, only wants the end result."""
+    main = raise_it(office, "Hema", "Lata")
+    first, second = raise_it(office, "Hema", "Ben", parent=main), raise_it(office, "Lata", "Chitra", parent=main)
+    for name in ("Hema", "Lata"):
+        store.mark_read(office, who(office, name)["id"])
+    sent = lambda name: [tuple(row) for row in office.execute("SELECT ticket_id FROM outbox WHERE person_id = ? AND read_at IS NULL ORDER BY id", (who(office, name)["id"],))]
+    move(office, "Chitra", second, "done")
+    assert (sent("Lata"), sent("Hema")) == ([(main,)], []), "Hema didn't give that one out"
+    move(office, "Hema", first, "done")
+    assert (sent("Lata"), sent("Hema")) == ([(main,), (main,)], []), "and nobody hears of what they did themselves"
+    move(office, "Hema", first, "in_progress"), store.mark_read(office, who(office, "Hema")["id"])
+    move(office, "Ben", first, "done")
+    assert sent("Hema") == [(main,)]
 
 
 def test_the_owners_card_about_the_main_ticket_is_rewritten_when_a_part_moves(office):

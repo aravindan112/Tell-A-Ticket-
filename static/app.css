@@ -138,6 +138,9 @@ th,td{padding:9px 10px;border-bottom:1px solid var(--line)}
 .parts{display:flex;align-items:center;flex-wrap:wrap;gap:3px 9px;font-size:.8rem;font-weight:400;color:var(--soft)}.ticket .parts{margin:-2px 0 9px}.a-title .parts{margin-top:3px}
 .row>.parts{flex:none;flex-wrap:nowrap;white-space:nowrap}.blocks{display:flex;gap:2px;flex:1 1 40px;max-width:72px}.row>.parts .blocks{flex:none;width:72px}.blocks i{flex:1;height:5px;border-radius:2px;background:var(--line)}.blocks .done{background:var(--power)}.blocks .blocked{background:var(--copper)}
 .stuck{display:inline-flex;align-items:center;gap:4px;color:var(--copper-ink)}.stuck svg.i{width:13px;height:13px}
+/* a main ticket whose subtickets are all done: only the closing is left */
+.parts.ready{color:var(--power-ink);font-weight:700}:is(.ticket,.box).ready{border-color:var(--power);box-shadow:0 0 0 1px var(--power),0 8px 24px color-mix(in srgb,var(--power) 22%,transparent);background:linear-gradient(150deg,color-mix(in srgb,var(--power) 16%,var(--raised)),var(--raised))}
+.ticket.ready .btn{width:100%;justify-content:center;margin-bottom:9px}.box.ready h2{color:var(--power-ink)}.box.ready .cut{font-weight:650}.closing{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}.closing .item{flex:1 1 300px;width:auto}.note.good{background:var(--power-wash);color:var(--power-ink);font-weight:600}
 .id{white-space:nowrap;flex:none}.item .row{flex-wrap:wrap;gap:4px 8px}.id.up:hover{color:var(--power-ink);text-decoration:underline}.inner{margin:6px -8px 0}
 
 /* list */
@@ -259,6 +262,7 @@ body:has(.hero):not(:has(.switch)) #bell{top:40px;margin-right:14px}
   .tabs{display:flex;gap:7px;overflow-x:auto;margin:0 -14px 12px;padding:2px 14px;scrollbar-width:none}
   .tabs button{display:flex;gap:7px;padding:8px 13px;border-radius:22px;background:var(--wash);color:var(--soft);font-weight:600;font-size:.88rem;white-space:nowrap;transition:background .25s,color .25s}.tabs button[data-on]{background:var(--tone);color:#fff}
   :root[data-theme=dark] .tabs button[data-on]{color:#04110e}
+  .closing .item,.closing .btn{flex:1 0 100%;justify-content:center}.closing .item{justify-content:flex-start}
   .board{grid-auto-columns:calc(100vw - 44px);gap:10px;margin:0 -14px;padding:0 14px 8px;scroll-padding:0 14px;scroll-snap-type:x mandatory;scrollbar-width:none}.lane{min-height:52vh;scroll-snap-align:center}.ticket{padding:14px}.ticket h3{font-size:1rem}
   .sheet table{min-width:0}.sheet thead,.sheet .wide{display:none}.sheet tbody{display:block}.sheet tr{display:flex;flex-wrap:wrap;align-items:center;gap:7px 9px;padding:13px 14px;border-bottom:1px solid var(--line)}.sheet tr:last-child{border:0}
   .sheet td{padding:0;border:0}.sheet td:empty{display:none}.a-id{order:-3;width:34px}.a-title{order:-2;width:calc(100% - 90px);font-weight:600}.a-owner{order:-1;font-size:0}.a-owner .face{font-size:.7rem}

@@ -48,6 +48,7 @@ MAX_SECONDS = 600  # longer notes could overflow the model's 8192-token window a
 NAMES_SHOWN = 24  # Telegram refuses a message with more than 100 buttons
 CHECK_SECONDS = 3
 DRAFT_ACTIONS = ("confirm", "edit", "cancel")
+PART_MARKS = {"done": "✅", "in_progress": "▶️", "blocked": "⛔"}
 CARD_MOST = 3900  # Telegram refuses a message over 4096 characters, and counts some emoji twice
 CUT = "… (the rest is on the dashboard)"
 TIMERS = set()  # asyncio forgets tasks nobody holds
@@ -158,7 +159,7 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
     if kind == "still":
         return f"🔧 {'You are' if mine else f'{name} is'} still on it"
     if kind == "subtickets":
-        return "✅ Every subticket is done" if text == store.ALL_DONE else f"➕ {name} {text}"
+        return "✅ Every subticket is done" if text == store.ALL_DONE else f"{'✅' if text.startswith('finished') else '➕'} {name} {text}"
     if kind == "assigned":
         to = text.removeprefix("assigned it to ")
         if row["owner_id"] == viewer["id"]:
@@ -193,6 +194,19 @@ def progress_line(parts: dict[str, int]) -> str:
     bar = "▰" * parts["done"] + "▱" * (parts["total"] - parts["done"])
     stuck = f" · ⛔ {parts['blocked']} blocked" if parts["blocked"] else ""
     return f"{bar if parts['total'] <= 12 else ''} {parts['done']} of {parts['total']} subtickets done{stuck}".strip()
+
+
+def part_lines(db: sqlite3.Connection, ticket_id: int, most: int = 10) -> str:
+    """Each subticket with its status, for an admin. If there are many, only those still to finish."""
+    rows = db.execute("SELECT * FROM tickets WHERE parent_id = ? AND status NOT IN ('draft', 'cancelled') ORDER BY id", (ticket_id,)).fetchall()
+    if len(rows) > most:
+        rows = [row for row in rows if row["status"] != "done"]
+    lines = [
+        f"{PART_MARKS.get(row['status'], '▫️')} {store.LABELS[row['status']]}: #{row['id']} {clip(store.title(row), 60, '…')}"
+        + (f" ({store.name(db, row['owner_id'])})" if row["owner_id"] else "")
+        for row in rows[:most]
+    ]
+    return "\n".join([*lines, *([f"and {len(rows) - most} more"] if len(rows) > most else [])])
 
 
 def suggested(db: sqlite3.Connection, me: sqlite3.Row, t: tk.Ticket, owner: sqlite3.Row | None) -> str | None:
@@ -238,7 +252,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     about = facts(t, shown_owner, store.LABELS[row["status"]], part_of(db, viewer, row))
     parts = store.progress(db).get(ticket_id)
     if parts:
-        about += f"\n{progress_line(parts)}"
+        about += f"\n{progress_line(parts)}" + (f"\n{part_lines(db, ticket_id)}" if store.full(viewer) else "")
 
     thread = [line for line in lines[1:] if line["kind"] in ("comment", "file")][:3]
     thread = [
@@ -260,7 +274,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     buttons, rows = [], []
     if mine and row["status"] != "in_progress":
         buttons.append(("Start", f"start:{ticket_id}"))
-    elif mine and not (parts and parts["done"] < parts["total"]):
+    elif mine and not parts or parts and parts["done"] == parts["total"] and row["status"] == "in_progress" and (mine or store.full(viewer)):
         buttons.append(("Done", f"done:{ticket_id}"))
     if row["requester_id"] == viewer["id"] or mine and store.full(viewer):  # an admin hands it on with "give it to Meera"
         buttons.append(("Edit", f"change:{ticket_id}"))
@@ -1152,7 +1166,8 @@ async def delete_voice_notes(context: Context, me: sqlite3.Row, ticket_id: int) 
 async def on_work(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, status: str) -> None:
     """The owner tapped Start or Done."""
     db, label = context.bot_data["db"], store.LABELS[status].lower()
-    if row["owner_id"] != me["id"]:
+    closes = status == "done" and row["id"] in store.progress(db) and store.full(me)  # an admin, when every subticket is done
+    if row["owner_id"] != me["id"] and not closes:
         await quietly(query.answer("This ticket isn't assigned to you."))
         return
     if row["status"] == "cancelled":

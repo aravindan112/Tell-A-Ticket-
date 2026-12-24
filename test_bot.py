@@ -1334,9 +1334,48 @@ def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead):
     assert with_lead.row()["status"] == "in_progress" and "0 of 1 done" in with_lead.toast
     with_lead.tap("Done", engineer, MEERA)
     ping = with_lead.last(LATA)
-    assert first_line(ping) == "✅ Every subticket is done" and "▰ 1 of 1 subtickets done" in ping.text
+    assert first_line(ping) == "✅ Every subticket is done" and "▰ 1 of 1 subtickets done\n✅ Done: #2 Lint the RTL (Meera)" in ping.text
     with_lead.tap("Done", ping, LATA)
     assert with_lead.row()["status"] == "done" and first_line(with_lead.last(MOHAN)) == "✅ Lata finished this"
+
+
+def test_each_finished_subticket_says_what_is_left_and_the_head_can_close_it(with_lead):
+    split(with_lead), split(with_lead)
+    store.update(with_lead.db, 1, requester_id=store.by_telegram(with_lead.db, LEAD)["id"])
+    heard = len(with_lead.to(LEAD))
+    with_lead.tap("Start", with_lead.bot.visible(MEERA)[0], MEERA), with_lead.tap("Done", with_lead.bot.visible(MEERA)[0], MEERA)
+    ping = with_lead.last(LATA)
+    assert first_line(ping) == "✅ Meera finished subticket #2" and "Done" not in ping.buttons
+    assert "▰▱ 1 of 2 subtickets done\n✅ Done: #2 Lint the RTL (Meera)\n▫️ To do: #3 Lint the RTL (Meera)" in ping.text
+    assert len(with_lead.to(LEAD)) == heard, "whoever raised it hears at the end"
+    last = store.by_telegram(with_lead.db, MEERA)["id"]
+    store.set_status(with_lead.db, 3, "done", last), with_lead.deliver()
+    card = with_lead.last(LEAD)
+    assert first_line(card) == first_line(with_lead.last(LATA)) == "✅ Every subticket is done"
+    with_lead.tap("x", NS(message=card.message, buttons={"x": "start:1"}))
+    assert "isn't assigned to you" in with_lead.toast
+    with_lead.tap("Done", card)
+    assert with_lead.row()["status"] == "done" and first_line(with_lead.last(LATA)) == "✅ Lead finished this"
+
+
+def test_an_engineer_with_a_main_ticket_is_not_told_who_does_the_rest(with_lead):
+    split(with_lead)
+    db = with_lead.db
+    db.execute("UPDATE people SET telegram_id = 333 WHERE name = 'Anand'")
+    store.assign(db, 1, store.by_telegram(db, ANAND), store.by_telegram(db, LATA)["id"])
+    store.set_status(db, 2, "done", store.by_telegram(db, MEERA)["id"]), with_lead.deliver()
+    card = with_lead.last(ANAND)
+    assert "▰ 1 of 1 subtickets done" in card.text and "Lint" not in card.text and "Meera" not in card.text
+    assert list(card.buttons) == ["Done"]
+
+
+def test_a_long_list_of_subtickets_shows_only_what_is_left(with_lead):
+    for _ in range(12):
+        split(with_lead)
+    for ticket_id in range(2, 6):
+        store.set_status(with_lead.db, ticket_id, "done", store.by_telegram(with_lead.db, MEERA)["id"])
+    said = bot.part_lines(with_lead.db, 1, 6)
+    assert "Done:" not in said and said.count("To do:") == 6 and said.endswith("and 2 more")
 
 
 # --- the day's messages -----------------------------------------------------

@@ -128,11 +128,20 @@ const outer = (tickets) => { const ids = new Set(tickets.map((ticket) => ticket.
 const idOf = (ticket) => h("span.id", ticket.parent && h("span", { "data-tip": `Part of #${ticket.parent}` }, `#${ticket.parent} › `), `#${ticket.id}`);
 
 /** How far a ticket's subtickets are: one small block for each, and the words. */
+/** Every subticket is done, so somebody only has to look at it and close it. */
+const ready = (ticket) => isOpen(ticket) && ticket.parts?.done > 0 && ticket.parts.done === ticket.parts.total;
+
+/** One tap to close it, for those who may. It stands on cards that react to a press themselves. */
+function closing(ticket) {
+  const alone = (event) => event.stopPropagation();
+  return ready(ticket) && mayMove(ticket, "done") && h("button.btn.main", { "data-id": `close-${ticket.id}`, onpointerdown: alone, onkeydown: alone, onclick: (event) => (alone(event), changeStatus(ticket, "done")) }, icon("check"), "Move to Done");
+}
+
 function progress(ticket) {
   if (!ticket.parts) return null;
   const { total, done, blocked } = ticket.parts;
-  return h(".parts", h("span.blocks", { "aria-hidden": "true" }, Array.from({ length: total }, (_, i) => h("i", { class: i < done ? "done" : i < done + blocked ? "blocked" : "" }))),
-    h("span", `${done} of ${total} done`), blocked > 0 && h("span.stuck", icon("stop"), `${blocked} blocked`));
+  return h(".parts", { class: ready(ticket) ? "ready" : "" }, h("span.blocks", { "aria-hidden": "true" }, Array.from({ length: total }, (_, i) => h("i", { class: i < done ? "done" : i < done + blocked ? "blocked" : "" }))),
+    h("span", ready(ticket) ? (total > 1 ? `All ${total} subtickets done` : "Its subticket is done") : `${done} of ${total} done`), blocked > 0 && h("span.stuck", icon("stop"), `${blocked} blocked`));
 }
 
 function dueText(ticket) {
@@ -313,11 +322,13 @@ function tiles({ open, late, blocked, thisWeek }) {
 
 /** Admin: everything, what needs a decision first. */
 function everything() {
-  const sums = totals(), { all, every, late, blocked } = sums, desk = openOnes(data.first);
-  const urgent = [...new Set([...outer(every.filter((ticket) => !ticket.owner)), ...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || ticket.priority === "P0"))])].slice(0, 8);
+  const sums = totals(), { all, every, late, blocked } = sums, finish = every.filter(ready).sort(byUrgency), desk = openOnes(data.first).filter((ticket) => !ready(ticket));
+  const urgent = [...new Set([...outer(every.filter((ticket) => !ticket.owner)), ...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || ticket.priority === "P0"))])].filter((ticket) => !ready(ticket)).slice(0, 8);
   return [hero(inWords(sums)), tiles(sums),
     h(".two",
       h(".stack",
+        finish.length > 0 && h("section.box.rise.ready", { "aria-label": "Ready to close", style: { "--n": 3 } }, h("header", h("h2", "Ready to close"), h("span.small", "every subticket is done")),
+          finish.map((ticket) => h(".closing", ticketLine(ticket), closing(ticket)))),
         desk.length > 0 && box("On my desk", 4, h("span.small.soft", "yours to do or to hand on"), desk.slice(0, 5).map((ticket) => ticketLine(ticket, true))),
         box("Needs attention", 5, null, urgent.length ? urgent.map((ticket) => ticketLine(ticket)) : h("p.soft", "Nothing late, blocked or due today.")),
         weekChart(all)),
@@ -450,13 +461,13 @@ function markTab() {
 
 function card(ticket, n) {
   return h("article.ticket.rise", {
-    "data-id": ticket.id, class: `${ticket.status}${unread(ticket.id) ? " unread" : ""}${yours(ticket) ? " yours" : ""}`, tabindex: 0, role: "button", style: { "--n": Math.min(n, 10) },
+    "data-id": ticket.id, class: `${ticket.status}${ready(ticket) ? " ready" : ""}${unread(ticket.id) ? " unread" : ""}${yours(ticket) ? " yours" : ""}`, tabindex: 0, role: "button", style: { "--n": Math.min(n, 10) },
     onpointerdown: (event) => pickUp(event, ticket), onclick: () => openTicket(ticket.id),
     onkeydown: press(() => openTicket(ticket.id)),
   },
     h(".row", idOf(ticket), h("span.grow"), tag(ticket)),
     h("h3", ticket.title),
-    progress(ticket),
+    progress(ticket), closing(ticket),
     ticket.status === "blocked" && h("p.why", icon("stop"), ticket.reason || "No reason given yet"),
     newMark(ticket.id),
     h(".row", dueChip(ticket) || h("span.small.soft", ticket.status === "done" ? "" : "No due date"), h("span.grow"), yours(ticket), face(ticket.owner)));
@@ -822,6 +833,7 @@ async function openTicket(id) {
     h("h1", ticket.title),
     h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": status === "blocked" ? "var(--copper)" : status === "assigned" ? "var(--blue)" : "var(--power)" },
       onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status]))),
+    ready(ticket) && h("p.note.good", "Every subticket is done.", mayMove(ticket, "done") ? " Have a look, then move it to Done." : ""),
     ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
     ticket.undelivered && h("p.note", ticket.undelivered === "blocked" ? `Telegram refused this message, most likely because ${nameOf(ticket.owner)} has blocked the bot. Please tell them yourself.`
       : person(ticket.owner)?.joined ? "Telegram hasn't delivered this yet. The bot keeps trying." : `${nameOf(ticket.owner)} hasn't joined the bot, so they haven't seen this. ${data.me.admin ? "The link to send them is on the Team page." : ""}`),

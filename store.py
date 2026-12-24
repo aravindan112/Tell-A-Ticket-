@@ -562,18 +562,23 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
         return True
     if by != row["owner_id"]:
         tell(db, row["owner_id"], ticket_id, by)
-    if status != "in_progress" or row["status"] == "done":
+    step = main and status in ("done", "cancelled") and row["status"] in OPEN and main["status"] in OPEN
+    parts = progress(db).get(main["id"]) if step else None
+    over = parts and parts["done"] == parts["total"]
+    if step and (status == "done" or over):
+        # their message about the main ticket, because it lists all subtickets: who does it, who gave this one out, and at the end who wants it
+        log(db, main["id"], by, "subtickets", ALL_DONE if over else f"finished subticket #{ticket_id}")
+        raiser = person(db, main["requester_id"])
+        for person_id in {main["owner_id"], row["requester_id"], raiser["id"] if over and raiser and full(raiser) else None} - {None}:
+            if (someone := person(db, person_id)) and may_see(db, someone, main):
+                tell(db, person_id, main["id"], by)
+    if status != "in_progress" and not (step and status == "done") or row["status"] == "done":
         hear = {row["requester_id"], main and main["owner_id"]}
         if main and "done" in (status, main["status"]):
             hear.discard(main["owner_id"])  # their message about the main ticket says it, and one message is enough
         for person_id in hear - {row["owner_id"], None}:
             if (someone := person(db, person_id)) and may_see(db, someone, row):
                 tell(db, person_id, ticket_id, by)
-    if main and status in ("done", "cancelled") and row["status"] in OPEN and main["status"] in OPEN:
-        parts = progress(db).get(main["id"])
-        if parts and parts["done"] == parts["total"]:
-            log(db, main["id"], by, "subtickets", ALL_DONE)
-            tell(db, main["owner_id"], main["id"], by)
     if status == "cancelled":  # nobody should go on working on a part of it
         for part in db.execute(f"SELECT id FROM tickets WHERE parent_id = ? AND status IN {OPEN}", (ticket_id,)).fetchall():
             set_status(db, part["id"], "cancelled", by)

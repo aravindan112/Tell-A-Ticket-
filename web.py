@@ -409,6 +409,8 @@ def _happened(row, who: str, me: str) -> str:
         for start, words in (("moved it to Done", "finished this"), ("moved it to Cancelled", "cancelled this"), ("moved it to Blocked", "marked this blocked")):
             if text.startswith(start):
                 return f"{who} {words}{text.removeprefix(start)}"
+    if text == store.ALL_DONE:
+        return "Every subticket is done. Ready to close"
     return f"{who} {text}" if text else "There is news on this ticket"
 
 
