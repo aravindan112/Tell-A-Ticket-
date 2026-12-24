@@ -215,3 +215,79 @@ def test_days_off_do_not_count_as_days_without_news(db, add):
     friday = (NOON + timedelta(days=2)).isoformat()
     assert daily.workdays_since(db, friday, monday.date()) == 1 and daily.workdays_since(db, monday.isoformat(), monday.date()) == 0
     assert f"K7-{ticket_id}" in text(daily.write(db, someone(db, ASHA), "recap", NOON))
+
+
+# --- tickets that were written but never sent --------------------------------
+
+
+@pytest.fixture
+def wrote(db, monkeypatch):
+    """Asha's unsent ticket, as it was left at `when`."""
+
+    def wrote(when, shown=True):
+        monkeypatch.setattr(store, "now", lambda: when.isoformat(timespec="seconds"))
+        ticket_id = store.add_draft(db, ASHA, "Check the fan", 0)
+        store.update(db, ticket_id, ticket=Ticket(title="Check the fan", details="", owner=None, project_code=None, priority=None, due_date=None).model_dump_json())
+        if shown:
+            store.set_card(db, ticket_id, ASHA, message_id=ticket_id)
+        return ticket_id
+
+    return wrote
+
+
+def reminders(db, monkeypatch, start, hours):
+    """When the bot reminds Asha, looking at the clock every ten minutes."""
+    times = []
+    for step in range(hours * 6 + 1):
+        now = start + timedelta(minutes=10 * step)
+        monkeypatch.setattr(store, "now", lambda: now.isoformat(timespec="seconds"))
+        for row in daily.unsent(db, now):
+            store.tell(db, ASHA, row["id"], ASHA, own=True)
+            times.append(f"{now:%a %H:%M}")
+    return times
+
+
+@pytest.mark.parametrize(
+    "day, clock, expected",
+    [
+        (23, 10, ["Wed 10:30", "Wed 17:00", "Thu 17:00"]),
+        (23, 16, ["Wed 16:30", "Wed 18:30", "Thu 17:00"]),  # not twice within two hours
+        (24, 18, ["Thu 18:30", "Mon 17:00"]),  # Friday is a holiday here, then the weekend
+        (26, 10, ["Sat 10:30", "Mon 17:00"]),  # whoever works on a Saturday is reminded on it
+    ],
+)
+def test_an_unsent_ticket_comes_back_after_half_an_hour_and_in_the_evening(db, monkeypatch, wrote, day, clock, expected):
+    daily.change(db, "holiday 25 Dec", TODAY)
+    start = NOON.replace(day=day, hour=clock)
+    wrote(start)
+    assert reminders(db, monkeypatch, start, 24 * 7) == expected
+
+
+def test_a_change_starts_the_half_hour_again_and_sending_or_cancelling_ends_it(db, monkeypatch, wrote):
+    ticket_id = wrote(NOON)
+    assert reminders(db, monkeypatch, NOON, 1) == ["Wed 12:30"] and daily.reminded(db, store.get(db, ticket_id))
+    store.update(db, ticket_id, note="{}")  # at 13:00
+    assert not daily.reminded(db, store.get(db, ticket_id))
+    assert reminders(db, monkeypatch, NOON.replace(hour=13), 1) == ["Wed 13:30"]
+    store.confirm(db, ticket_id)
+    store.update(db, wrote(NOON.replace(hour=14)), status="cancelled")
+    assert reminders(db, monkeypatch, NOON.replace(hour=14), 24) == []
+
+
+def test_only_a_ticket_they_saw_and_left_lately_comes_back(db, monkeypatch, wrote):
+    wrote(NOON - timedelta(days=5))
+    wrote(NOON, shown=False)  # the bot was stopped before it could show this one, and does so when it starts
+    assert reminders(db, monkeypatch, NOON, 24) == []
+
+
+def test_a_ticket_that_was_only_held_up_by_the_network_is_not_called_forgotten(db, monkeypatch, wrote):
+    ticket_id = wrote(NOON)
+    store.tell(db, ASHA, ticket_id, ASHA, own=True)
+    assert not daily.reminded(db, store.get(db, ticket_id))
+    assert reminders(db, monkeypatch, NOON, 1) == ["Wed 12:30"]
+
+
+def test_the_evening_reminder_goes_off_with_the_evening_message(db, monkeypatch, wrote):
+    daily.change(db, "evening off", TODAY)
+    wrote(NOON)
+    assert reminders(db, monkeypatch, NOON, 48) == ["Wed 12:30"]

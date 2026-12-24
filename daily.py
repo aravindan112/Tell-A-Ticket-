@@ -15,6 +15,7 @@ WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MOST = 5  # tickets in a message; a longer list isn't read
 ALSO = 10  # and this many more by their title only
 QUIET_DAYS = 2
+FORGOTTEN = timedelta(minutes=30)  # a ticket written but not sent for this long was probably forgotten
 MARKS = {"P0": "🔴", "P1": "🟠", "P2": "🔵", "P3": "⚪"}
 SIGNS = {"assigned": "▫️", "in_progress": "▶️", "blocked": "⛔", "done": "✅"}
 LEVELS = {"P0": "P0 Critical", "P1": "P1 High", "P2": "P2 Medium", "P3": "P3 Low"}
@@ -53,6 +54,31 @@ def due(db: sqlite3.Connection, now: datetime) -> list[str]:
     return [kind for kind, at in times.items() if at <= now < at + STILL_USEFUL]
 
 
+
+def reminded(db: sqlite3.Connection, row: sqlite3.Row) -> datetime | None:
+    """When we last reminded someone that this ticket isn't sent, if they haven't changed it since."""
+    last = db.execute("SELECT max(created_at) FROM outbox WHERE ticket_id = ? AND person_id = ?", (row["id"], row["requester_id"])).fetchone()[0]
+    # what was queued sooner than that is the ticket itself, held up by the network
+    return datetime.fromisoformat(last) if last and datetime.fromisoformat(last) >= datetime.fromisoformat(row["updated_at"]) + FORGOTTEN else None
+
+
+def unsent(db: sqlite3.Connection, now: datetime) -> list[sqlite3.Row]:
+    """Tickets somebody wrote but neither sent nor cancelled, and should hear about now: once the same day, and in the evening
+    until a working day has passed."""
+    evening = "evening" in due(db, now)
+
+    def forgotten(row: sqlite3.Row) -> bool:
+        changed, last = datetime.fromisoformat(row["updated_at"]), reminded(db, row)
+        if now - changed < FORGOTTEN:
+            return False
+        if not last and changed.date() == now.date():
+            return True
+        return evening and workdays_since(db, row["updated_at"], now.date()) <= 1 and (not last or now - last >= STILL_USEFUL)
+
+    rows = db.execute("SELECT tickets.* FROM tickets JOIN cards ON ticket_id = id AND person_id = requester_id WHERE status = 'draft' AND updated_at IS NOT NULL")
+    return [row for row in rows.fetchall() if forgotten(row)]
+
+
 USAGE = """To change them, send for example:
 /reminders morning 9:30
 /reminders evening off
@@ -66,7 +92,7 @@ def schedule(db: sqlite3.Connection, today: date) -> str:
     lines = [f"{says[kind]}: {f'{at:%H:%M}' if (at := time_of(db, kind)) else 'off'}" for kind in KINDS]
     off = [f"{day:%a} {day.day} {day:%b}" for text in sorted(holidays(db)) if (day := date.fromisoformat(text)) >= today]
     days = ", ".join(day.capitalize() for day in workdays(db)) or "none"
-    return "\n".join(["⏰ Messages I send by myself", *lines, f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", "", USAGE])
+    return "\n".join(["⏰ Messages I send by myself", *lines, "A ticket you wrote but didn't send: after 30 minutes, and with the evening message", f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", "", USAGE])
 
 
 def change(db: sqlite3.Connection, words: str, today: date) -> bool:

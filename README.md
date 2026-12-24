@@ -71,13 +71,14 @@ An admin can split a ticket: open it on the dashboard and use **Add** under Subt
 
 ## The day
 
-The bot writes by itself three times on a working day, and only to people it has something to tell.
+The bot writes by itself three times on a working day, and only to people it has something to tell. It also reminds you of a ticket you forgot to send.
 
 | When | Who | What |
 |---|---|---|
 | 09:00 | Everyone with open tickets | The five to do first with their buttons, then the titles of ten more |
 | 17:00 | Engineers with anything open that isn't blocked. Admins only for what is started or due | "How far are these?" with **Still on it**, **Blocked** and **Done** for each. Tap, or answer by voice. Not asked if they already said something that day |
 | 18:00 | Admins and project managers | A recap: finished, blocked, late, started, without an owner, and without news for two days. To know more, ask in the ticket's messages on the dashboard; the engineer gets it in Telegram |
+| 30 minutes later, and at 17:00 | Whoever wrote a ticket and didn't send it | The same ticket again, with its buttons. It stops after the next working day |
 
 The order is: late, due today, P0, blocked, in progress, new, and the rest by priority and due date. A main ticket that waits for its parts is left out. So a new ticket is in the list from the first day, and nobody is reminded of all their tickets at once.
 

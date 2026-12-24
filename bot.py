@@ -421,6 +421,8 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     spelled = clip(spelled, 300)
     said = row["source"] if is_draft else pending["said"]
     news = clip(latest(db, row, viewer, history(db, ticket_id)), 600) if not is_draft and moved_on(db, viewer, row) else ""
+    if is_draft and daily.reminded(db, row):
+        news = "⏰ This isn't on your list yet. Add it or cancel it." if own else "⏰ You haven't sent this ticket yet, so nobody has it. Send it or cancel it."
     room = CARD_MOST - len(news) - len(title) - len(about) - len(checks) - len(spelled)
     details = clip(t.details, room - min(len(said), 500) if not parts else 300) if is_draft or not parts else ""
     listed = parts_text(db, t, parts, room - len(details) - 300) if parts else ""
@@ -686,6 +688,8 @@ async def send_daily(context: Context, person: sqlite3.Row, kind: str, by_itself
 async def daily_round(context: Context) -> None:
     """Whatever is due by now and not sent yet. After a restart it carries on where it stopped."""
     db, now = context.bot_data["db"], datetime.now(tk.IST)
+    for row in daily.unsent(db, now):  # the next delivery puts it at the bottom of their chat
+        store.tell(db, row["requester_id"], row["id"], row["requester_id"], own=True)
     for kind in daily.due(db, now):
         for person in store.people(db):
             sent = daily.last(db, person["id"], kind)

@@ -5,7 +5,7 @@ import json
 import socket
 import time
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from itertools import count
 from types import SimpleNamespace as NS
@@ -1615,6 +1615,35 @@ def test_each_message_comes_once_a_day_even_after_a_restart(day):
     day.round("morning"), day.round("morning"), day.round("morning")
     assert [text.count("K7-1 · P1 High") for text in day.see(MEERA)] == [0, 1] and "Check pin 14" in day.last(MEERA).text
     assert len(day.see(LEAD)) == 1  # nothing for the lead to do
+
+
+def left(chat, ticket_id=2, minutes=40):
+    """As if nobody had touched this ticket for a while."""
+    before = datetime.now(bot.tk.IST) - timedelta(minutes=minutes)
+    chat.db.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (before.isoformat(timespec="seconds"), ticket_id))
+
+
+def test_a_ticket_somebody_forgot_to_send_comes_back_once_with_its_buttons(day):
+    day.voice()
+    old = day.last(LEAD)
+    left(day)
+    for _ in range(3):
+        day.round("evening"), day.deliver()
+    card = day.last(LEAD)
+    assert card is not old and first_line(card) == "⏰ You haven't sent this ticket yet, so nobody has it. Send it or cancel it."
+    assert list(card.buttons) == ["Send to Meera", "Edit", "Cancel"] and len(day.see(LEAD)) == 2  # the receipt of #1, and this
+    assert not any("haven't sent" in text for text in day.see(MEERA)) and store.unread(day.db, store.by_telegram(day.db, LEAD)["id"]) == []
+    day.tap("Send to Meera", card)
+    assert "K7-2" in day.last(MEERA).text and "haven't sent" not in day.last(LEAD).text
+
+
+def test_an_engineer_is_reminded_of_work_they_did_not_put_on_their_list(day):
+    day.heard = "New ticket, Anand asked me to check the fan"
+    day.voice(who=MEERA)
+    left(day)
+    day.round("evening"), day.deliver()
+    [card] = [entry for entry in day.bot.visible(MEERA) if "Add to my list" in entry.buttons]
+    assert first_line(card) == "⏰ This isn't on your list yet. Add it or cancel it."
 
 
 def test_a_start_from_the_morning_message_reaches_everyone_and_changes_the_button(day):
