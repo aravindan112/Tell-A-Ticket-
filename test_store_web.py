@@ -1023,3 +1023,20 @@ def test_a_page_reloads_only_for_what_it_shows(office):
     assert "Ben" not in changed(lambda: store.set_status(office, alone, "in_progress", who(office, "Chitra")["id"]))[1]
     assert "Chitra" in changed(lambda: store.assign(office, alone, who(office, "Lata"), who(office, "Hema")["id"]))[1]  # it leaves her page
     assert changed(lambda: store.change_person(office, who(office, "Ben")["id"], "Ben", "", "RTL", ""))[1] == {"Hema", "Mohan", "Ben", "Chitra"}
+
+
+def test_an_old_link_still_opens_the_dashboard_on_a_device_that_is_signed_in(db, monkeypatch):
+    ben, old = browser(db, "Ben"), link(db, "Asha")
+    monkeypatch.setattr(web, "LINK_SECONDS", -1)
+    answer = ben.get(old)
+    assert (answer.url.path, answer.status_code) == ("/", 200) and ben.get("/api/board").json()["me"]["name"] == "Ben", "never as someone else"
+    stranger = TestClient(web.app, headers=BOARD)
+    assert "expired" in stranger.get(old).text and stranger.get("/api/board").status_code == 401
+
+
+def test_an_open_page_hears_that_the_dashboard_itself_changed(db, monkeypatch):
+    ben = browser(db, "Ben")
+    before = ben.get("/api/board").json()
+    monkeypatch.setattr(web, "BUILD", web.BUILD + 1)
+    after = ben.get(f"/api/board?version={before['version']}")
+    assert after.status_code == 200 and after.json()["build"] != before["build"]

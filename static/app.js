@@ -1160,9 +1160,20 @@ async function follow() {
   }
 }
 
+let built = null; // which build of the dashboard this page is
+
+/** The dashboard itself was changed: load the new one, unless they are in the middle of something. Asked again every minute. */
+function renew() {
+  if (!data || data.build === built || offline || dragging || busy() || document.querySelector("dialog[open]") || (place().view === "team" && data.asking)) return false;
+  location.reload();
+  return true;
+}
+
 function show(latest) {
   const first = !data;
   data = latest;
+  built ??= data.build;
+  if (renew()) return;
   announced ??= new Set(data.news.map((item) => item.id));
   readOpen(); // a reply to the ticket in front of them never counts as unread
   if (place().view === "team") loadTeam();
@@ -1276,5 +1287,5 @@ document.addEventListener("visibilitychange", () => {
   question?.abort("awake");
 });
 addEventListener("online", () => question?.abort("awake"));
-setInterval(() => document.querySelectorAll("time").forEach((one) => (one.textContent = ago(one.dataset.at))), 60000); // asks the server nothing
+setInterval(() => renew() || document.querySelectorAll("time").forEach((one) => (one.textContent = ago(one.dataset.at))), 60000); // asks the server nothing
 follow();

@@ -14,6 +14,7 @@ import secrets
 import socket
 import sqlite3
 import time
+import zlib
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -52,6 +53,8 @@ app.mount("/static", StaticFiles(directory=CODE / "static"), name="static")
 app.state.bot = None  # the bot's Telegram username, set once it has connected
 app.state.in_telegram = False  # true once @BotFather knows the dashboard's address, so a link can open a ticket inside Telegram
 pages = Jinja2Templates(CODE / "templates")
+# other after every change to the page itself, so a dashboard that stays open for days knows it is an old one
+BUILD = zlib.crc32(b"".join(file.read_bytes() for folder in ("static", "templates") for file in sorted((CODE / folder).iterdir())))
 
 
 async def refused(request: Request) -> Response | None:
@@ -197,8 +200,13 @@ def login(request: Request, t: str = "", to: str = "", db=Depends(database)):
     try:
         person = _person(db, "link", t, LINK_SECONDS)
     except HTTPException:
-        return _message(request, f"This link has expired. {SIGN_IN}")
-    return _keep_signed_in(RedirectResponse(to if re.fullmatch(FILE_PAGES, to) else "/", status_code=303), person)
+        try:
+            signed_in(request, db)  # an old link, on a device that doesn't need one
+        except HTTPException:
+            return _message(request, f"This link has expired. {SIGN_IN}")
+        person = None
+    reply = RedirectResponse(to if re.fullmatch(FILE_PAGES, to) else "/", status_code=303)
+    return _keep_signed_in(reply, person) if person else reply
 
 
 class Elsewhere(BaseModel):
@@ -309,7 +317,7 @@ def _version(db, viewer) -> str:
     asking = _asking(db, viewer)
     unsent = db.execute(f"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND {theirs}").fetchone()[0]
     news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (viewer["id"],)).fetchone())
-    return f"{last}-{hash(tuple(team))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
+    return f"{BUILD}-{last}-{hash(tuple(team))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
 
 
 @app.get("/api/board")
@@ -344,6 +352,7 @@ def _everything(db, viewer, version: str) -> dict:
     ]
     return {
         "version": version,
+        "build": BUILD,
         "me": {"id": viewer["id"], "name": viewer["name"], "role": store.level(viewer), "admin": is_admin, "raises": reads_all, "gives": sorted(gives)},
         "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, viewer, tickets), "news": _news(db, viewer, tickets),
         "older": older, "old_days": OLD_DAYS,
