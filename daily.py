@@ -13,8 +13,10 @@ KINDS = {"morning": "09:00", "evening": "17:00", "recap": "18:00"}  # when each 
 STILL_USEFUL = timedelta(hours=2)  # sent this much later at most, if the PC was off at the time
 WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MOST = 5  # tickets in a message; a longer list isn't read
+ALSO = 10  # and this many more by their title only
 QUIET_DAYS = 2
 MARKS = {"P0": "🔴", "P1": "🟠", "P2": "🔵", "P3": "⚪"}
+SIGNS = {"assigned": "▫️", "in_progress": "▶️", "blocked": "⛔", "done": "✅"}
 LEVELS = {"P0": "P0 Critical", "P1": "P1 High", "P2": "P2 Medium", "P3": "P3 Low"}
 
 # --- when -------------------------------------------------------------------
@@ -136,20 +138,22 @@ def in_order(db: sqlite3.Connection, person_id: int, today: date) -> list[int]:
 
 
 def told_today(db: sqlite3.Connection, row: sqlite3.Row, today: date) -> sqlite3.Row | None:
-    """The last thing the owner said about how far it is today. Only starting it says nothing about that."""
+    """The last thing the owner said about how far it is today. Only starting it says nothing about that, unless we just asked."""
+    asked = f"{time_of(db, 'evening') or time.max:%H:%M}"
     return db.execute(
-        """SELECT * FROM history WHERE ticket_id = ? AND person_id = ? AND substr(at, 1, 10) = ?
-           AND (kind IN ('comment', 'still') OR kind = 'status' AND text NOT LIKE 'moved it to In progress%') ORDER BY id DESC""",
-        (row["id"], row["owner_id"], today.isoformat()),
+        """SELECT * FROM history WHERE ticket_id = ? AND person_id = ? AND substr(at, 1, 10) = ? AND (kind IN ('comment', 'still')
+           OR kind = 'status' AND (text NOT LIKE 'moved it to In progress%' OR substr(at, 12, 5) >= ?)) ORDER BY id DESC""",
+        (row["id"], row["owner_id"], today.isoformat(), asked),
     ).fetchone()
 
 
 def to_ask_about(db: sqlite3.Connection, person_id: int, today: date) -> list[int]:
-    """In progress, or due by now and not started, and nothing heard about it today."""
+    """Not finished or blocked, and nothing heard about it today. Admins, who hand work on, are only asked about what is started or due."""
+    all_of_it = not store.full(store.person(db, person_id))
     asked = {
         row["id"]
         for row, ticket in _open(db, person_id)
-        if (row["status"] == "in_progress" or row["status"] == "assigned" and ticket.due_date and ticket.due_date <= today) and not told_today(db, row, today)
+        if (row["status"] == "in_progress" or row["status"] == "assigned" and (all_of_it or ticket.due_date and ticket.due_date <= today)) and not told_today(db, row, today)
     }
     return [ticket_id for ticket_id in in_order(db, person_id, today) if ticket_id in asked]
 
@@ -193,24 +197,26 @@ Message = tuple[str, list[list[tuple[str, str]]]]  # HTML, and rows of buttons
 def morning(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: datetime) -> Message:
     today, first = now.date(), person["name"].split()[0]
     shown = [row for ticket_id in ids if (row := store.get(db, ticket_id)) and row["owner_id"] == person["id"]]
-    others = len([ticket_id for ticket_id in in_order(db, person["id"], today) if ticket_id not in ids])
+    others = [ticket_id for ticket_id in in_order(db, person["id"], today) if ticket_id not in ids]
     hello = f"☀️ <b>Good morning {escape(first)}.</b> Start with:" if now.hour < 12 else f"📋 <b>Your tickets, {escape(first)}.</b> Start with:"
     parts = [hello] if shown else [hello.removesuffix(" Start with:")]
     parts += [_block(db, row, today) for row in shown]
     if others:
-        parts.append(f"+ {others} more on the dashboard")
+        also = [f"#{row['id']} {escape(_short(store.title(row), 60), quote=False)}" for row in (store.get(db, ticket_id) for ticket_id in others[:ALSO])]
+        parts.append("\n".join(["<b>Then</b>", *also, *([f"+ {len(others) - ALSO} more on the dashboard"] if len(others) > ALSO else [])]))
     if store.full(person):
         nobody = db.execute("SELECT id, ticket FROM tickets WHERE status = 'new' ORDER BY id").fetchall()
         if nobody:
             names = [f"#{row['id']} {escape(_short(store.title(row), 60), quote=False)}" for row in nobody[:MOST]]
             parts.append("❓ <b>Nobody has these yet</b>\n" + "\n".join(names) + (f"\n+ {len(nobody) - MOST} more" if len(nobody) > MOST else ""))
-    step = {"assigned": ("▶️ Start", "start"), "blocked": ("▶️ Go on with", "start"), "in_progress": ("✅ Done", "done")}
-    buttons = [(f"{step[row['status']][0]} #{row['id']}", f"day:{step[row['status']][1]}:{row['id']}") for row in shown if row["status"] in step]
-    return "\n\n".join(parts), [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    steps = {"assigned": [("Start", "start")], "blocked": [("Go on with", "start")], "in_progress": [("Blocked", "block"), ("Done", "done")]}
+    rows = [[(f"{text} #{row['id']}", f"day:{action}:{row['id']}") for text, action in steps.get(row["status"], [])] for row in shown]
+    single = [button for row in rows if len(row) == 1 for button in row]
+    return "\n\n".join(parts), [row for row in rows if len(row) > 1] + [single[i : i + 2] for i in range(0, len(single), 2)]
 
 
 def evening(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: datetime) -> Message:
-    today, parts, buttons = now.date(), [], []
+    today, parts, buttons, going = now.date(), [], [], 0
     for ticket_id in ids:
         row = store.get(db, ticket_id)
         if not row or row["owner_id"] != person["id"]:
@@ -218,13 +224,17 @@ def evening(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: da
         said = told_today(db, row, today)
         parts.append(_block(db, row, today) + ("\n👍 Thanks, noted" if said else ""))
         if not said and row["status"] in ("assigned", "in_progress"):
-            buttons.append((f"✅ Done #{ticket_id}", f"day:done:{ticket_id}"))
+            started = row["status"] == "in_progress"
+            going += started
+            middle = (f"Still on #{ticket_id}", f"day:still:{ticket_id}") if started else (f"Started #{ticket_id}", f"day:start:{ticket_id}")
+            buttons.append([middle, (f"Blocked #{ticket_id}", f"day:block:{ticket_id}"), (f"Done #{ticket_id}", f"day:done:{ticket_id}")])
     first = escape(person["name"].split()[0])
-    hello = f"🌇 <b>{first}, how far are these?</b> Tap what is done." if buttons else f"🌙 <b>All updated, thank you {first}.</b>"
-    if len(buttons) == 1:
-        return "\n\n".join([hello, *parts]), [[*buttons, ("🔧 Still on it", "day:still:0")]]
-    still = [[("🔧 Still on the rest", "day:still:0")]] if buttons else []
-    return "\n\n".join([hello, *parts]), [buttons[i : i + 2] for i in range(0, len(buttons), 2)] + still
+    if not buttons:
+        return "\n\n".join([f"🌙 <b>All updated, thank you {first}.</b>", *parts]), []
+    example = buttons[0][0][1].split(":")[2]
+    hint = f"Tap a button, or tell me by voice or text: “{example} is done” or “{example} is blocked, the board is missing”."
+    rest = [[("Still on all the rest", "day:still:0")]] if going > 1 else []
+    return "\n\n".join([f"🌇 <b>{first}, how far are these?</b>", *parts, hint]), buttons + rest
 
 
 def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message | None:
@@ -276,7 +286,7 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
             why = f"due {ticket.due_date.day} {ticket.due_date:%b}"
         about = " · ".join(filter(None, [ticket.project_code, ticket.priority]))
         text = f"{MARKS.get(ticket.priority, '▫️')} {f'{about} · ' if about else ''}#{row['id']} {_short(ticket.title, 60)}"
-        return escape(text + (f" ({who})" if who else "") + (f": {_short(why, 80)}" if why else ""), quote=False)
+        return escape(text + (f" ({who})" if who else "") + (f": {_short(why, 60)}" if why else ""), quote=False)
 
     parts = [f"📊 <b>Recap, {now:%a} {today.day} {now:%b}</b>\n{len(done)} finished · {still_open} open · {len(blocked)} blocked · {len(late)} late"]
     for title, tickets in groups.items():
@@ -286,6 +296,8 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
             parts.append("\n".join([title, *(line(*pair) for pair in tickets[:MOST]), *more]))
     if len(parts) == 1:
         parts.append("A quiet day: nothing is late, blocked or waiting for an owner.")
+    if blocked or late or quiet:
+        parts.append("💬 To know more, ask in the ticket's messages on the /dashboard. The engineer gets it here.")
     return "\n\n".join(parts), []
 
 

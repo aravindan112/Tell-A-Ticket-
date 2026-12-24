@@ -539,3 +539,25 @@ def test_naming_the_old_owner_in_an_edit_only_changes_the_owner(monkeypatch):
 def test_a_new_number_the_model_forgot_is_written_down(monkeypatch):
     after = write(monkeypatch, make(), HEARD, make(), "Make it pin 40")
     assert "40" in after.title + after.details
+
+
+HINTS = ["Meera", "Rohith", "FPGA", "UART", "FIFO", "RTL"]
+
+
+@pytest.mark.parametrize(
+    "heard, sure, silent, loudness, seconds, text, problem",
+    [
+        ("Ticket 15 is done.", -0.2, 0.0, 0.1, 2, "Ticket 15 is done.", ""),
+        ("Ticket 15 is on. The vote.", -0.8, 0.0, 0.1, 2, "Ticket 15 is on. The vote.", "wasn't clear"),
+        ("Done.", -0.6, 0.0, 0.1, 1, "Done.", ""),  # a single word is never as certain
+        ("Thank you.", -0.3, 0.1, 0.1, 1, "Thank you.", ""),  # really said
+        ("Thank you.", -0.3, 0.9, 0.1, 3, "", "only hear noise"),
+        ("Thank you for watching!", -0.2, 0.0, 0.1, 3, "", "only hear noise"),
+        ("Meera, Rohith, FPGA, UART, FIFO.", -0.2, 0.0, 0.1, 3, "", "only hear noise"),  # it repeats what it was told to listen for
+        ("Thanks for watching.", -0.2, 0.9, 0.0, 3, "", "no sound"),
+        ("", 0.0, 1.0, 0.1, 0.3, "", "too short"),
+    ],
+)
+def test_what_nobody_said_is_not_taken_for_words(heard, sure, silent, loudness, seconds, text, problem):
+    kept, trouble = tk._trouble(heard, sure, silent, loudness, seconds, HINTS)
+    assert kept == text and (problem in trouble if problem else not trouble)

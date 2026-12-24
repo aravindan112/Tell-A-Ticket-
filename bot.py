@@ -36,6 +36,7 @@ from telegram.request import HTTPXRequest
 
 import daily
 import guard
+import moves
 import store
 import ticket as tk
 import web
@@ -48,13 +49,15 @@ MAX_SECONDS = 600  # longer notes could overflow the model's 8192-token window a
 NAMES_SHOWN = 24  # Telegram refuses a message with more than 100 buttons
 CHECK_SECONDS = 3
 DRAFT_ACTIONS = ("confirm", "edit", "cancel")
-PART_MARKS = {"done": "✅", "in_progress": "▶️", "blocked": "⛔"}
 CARD_MOST = 3900  # Telegram refuses a message over 4096 characters, and counts some emoji twice
 CUT = "… (the rest is on the dashboard)"
 TIMERS = set()  # asyncio forgets tasks nobody holds
-WORK_STATUS = {"start": "in_progress", "done": "done"}  # the rest is on the dashboard, to keep the chat simple
+WORK_STATUS = {"todo": "assigned", "start": "in_progress", "block": "blocked", "done": "done"}
+COLOURS = {"start": "primary", "block": "danger", "done": "success", "confirm": "success"}  # older Telegram apps show them all alike
+NOW = "● "  # before the status a ticket has
+SAY_FOR_EXAMPLE = "“ticket 15 is done” or “move 15 to in progress”"
 # questions the bot asks; a reply to one of them says what the answer is for
-CHANGE, WHO = "What should change?", "Who should do this?"
+CHANGE, WHO, WHY = "What should change?", "Who should do this?", "What are you waiting for?"
 BLOCKED = "blocked the bot"
 TAPS_A_MINUTE = 40  # more than this from one person is a stuck phone or someone playing
 VOICE_WAITING = 10  # voice notes of one person that may wait to be written
@@ -70,7 +73,7 @@ def help_text(me: sqlite3.Row) -> str:
         return (
             "Send me a voice note about one task and I'll turn it into a ticket. Say who should do it, for which program, how "
             "urgent it is and when it's due. To divide a ticket, tap Edit under it and say who does what, or say \"make subtickets\" "
-            "in the first note. /today shows what to do first, /recap what got done, and /reminders when I send messages by "
+            f"in the first note. To move one, tap its new status or say {SAY_FOR_EXAMPLE}. /today shows what to do first, /recap what got done, and /reminders when I send messages by "
             "myself. Everything else, such as cancelling a ticket, is on the /dashboard."
         )
     if me["role"] == "manager":
@@ -79,13 +82,18 @@ def help_text(me: sqlite3.Row) -> str:
             "program, how urgent it is and when it's due. /recap shows how your tickets are doing, and /dashboard has everyone's."
         )
     return (
-        "I'll message you when you get a ticket. Tap Start when you begin and Done when it's finished, or reply to it by voice "
-        "or text to tell the person who raised it something. /today shows what to do first. Everything else is on your /dashboard."
+        "I'll message you when you get a ticket. Tap how far it is, To do, In progress, Blocked or Done, or tell me by voice or text: "
+        f"{SAY_FOR_EXAMPLE}. To tell the person who raised it something, reply to its message. In the morning I send you what to do, and in "
+        "the evening I ask how far you are. /today shows your tickets now. Everything else is on your /dashboard."
     )
 
 
 def keyboard(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton(text, callback_data=data) for text, data in row] for row in rows])
+    def colour(text: str, data: str) -> str | None:
+        action = data.removeprefix("day:").removeprefix("pick:").split(":")[0]
+        return None if text.startswith(NOW) else COLOURS.get(action)
+
+    return InlineKeyboardMarkup([[InlineKeyboardButton(text, callback_data=data, style=colour(text, data)) for text, data in row] for row in rows])
 
 
 async def say(context: Context, telegram_id: int, text: str, **last) -> Message:
@@ -210,7 +218,7 @@ def part_lines(db: sqlite3.Connection, ticket_id: int, most: int = 10) -> str:
     if len(rows) > most:
         rows = [row for row in rows if row["status"] != "done"]
     lines = [
-        f"{PART_MARKS.get(row['status'], '▫️')} {store.LABELS[row['status']]}: #{row['id']} {clip(store.title(row), 60, '…')}"
+        f"{daily.SIGNS.get(row['status'], '▫️')} {store.LABELS[row['status']]}: #{row['id']} {clip(store.title(row), 60, '…')}"
         + (f" ({store.name(db, row['owner_id'])})" if row["owner_id"] else "")
         for row in rows[:most]
     ]
@@ -252,7 +260,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     head = f"{esc(first)}\n<b>{linked}{esc(title.removeprefix(number))}</b>".lstrip()
     mine = row["owner_id"] == viewer["id"]
     if row["status"] not in store.OPEN:
-        return head, None
+        return head, keyboard([("Not done yet", f"start:{ticket_id}")]) if mine and row["status"] == "done" else None
 
     owner = row["owner_id"] and store.person(db, row["owner_id"])
     other = f"From {store.name(db, row['requester_id'])}" if mine and row["requester_id"] != viewer["id"] else None
@@ -280,9 +288,10 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
             extra.append(f"⚠️ {owner['name']} has blocked the bot. Please tell them yourself.")
 
     buttons, rows = [], []
-    if mine and row["status"] != "in_progress":
-        buttons.append(("Start", f"start:{ticket_id}"))
-    elif mine and not parts or parts and parts["done"] == parts["total"] and row["status"] == "in_progress" and (mine or store.full(viewer)):
+    if mine:
+        steps = [(f"{NOW if status == row['status'] else ''}{store.LABELS[status]}", f"{action}:{ticket_id}") for action, status in WORK_STATUS.items()]
+        rows += [steps[:2], steps[2:3] if parts and parts["done"] < parts["total"] else steps[2:]]  # not done before its subtickets are
+    elif parts and parts["done"] == parts["total"] and store.full(viewer):
         buttons.append(("Done", f"done:{ticket_id}"))
     if row["requester_id"] == viewer["id"] or mine and store.full(viewer):  # an admin hands it on with "give it to Meera"
         buttons.append(("Edit", f"change:{ticket_id}"))
@@ -329,6 +338,19 @@ def parts_text(db: sqlite3.Connection, main: tk.Ticket, parts: list[tk.Part], ro
     return "\n\n".join(shown)
 
 
+def unsaid(t: tk.Ticket, has_owner: bool, task: bool) -> list[str]:
+    """What a new ticket still lacks, and what to say to add it."""
+    lacks = [
+        (task, "what has to be done", "check the clock on the new board"), (has_owner or t.owner, "who should do it", "for Meera"),
+        (t.project_code, "which program it is for", "for Orion"), (t.priority, "how urgent it is", "high priority"), (t.due_date, "when it's due", "by Friday"),
+    ]  # fmt: skip
+    lacks = [(what, example) for there, what, example in lacks if not there]
+    if not lacks:
+        return []
+    listed = "\n".join(f"• {what}" for what, _ in lacks)
+    return [f"❓ You didn't say:\n{listed}\nReply with just that, for example “{', '.join(example for _, example in lacks)}”{', or send it as it is' if task else ''}."]
+
+
 def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) -> tuple[str, InlineKeyboardMarkup]:
     """A new ticket to check before it is sent, or a change to a sent one before it is saved."""
     ticket_id, is_draft = row["id"], row["status"] == "draft"
@@ -361,9 +383,10 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     elif t.owner and not named:
         checks.append(f"⚠️ I can't tell who should do it from “{clip(t.owner, 100)}”. {then}")
     task = t.title != tk.NO_TASK
-    unsaid = [name for name, value in (("task", task), ("program", t.project_code), ("priority", t.priority), ("due date", t.due_date)) if not value]
-    if unsaid and is_draft:
-        checks.append(f"Missing: {', '.join(unsaid)}. Reply to add {'them' if len(unsaid) > 1 else 'it'}, or send it as it is.")
+    if note.get("sound"):
+        checks.append(f"⚠️ {note['sound']} Please check every word, or cancel this and say it again.")
+    if is_draft:
+        checks += unsaid(t, bool(owner or parts), task)
     if owner and (is_draft or moved and not refused):
         checks.append("The main ticket stays with you, as you named nobody for it." if parts and not t.owner else workload(db, owner))
     if parts and t.priority:
@@ -683,10 +706,11 @@ async def on_day(update: Update, context: Context) -> None:
     query, db = update.callback_query, context.bot_data["db"]
     _, action, ticket_id = query.data.split(":")
     me, row = store.by_telegram(db, query.from_user.id), store.get(db, int(ticket_id))
-    if action == "still":  # one button for everything they haven't said something about yet
+    if action == "still":  # number 0: everything started that they haven't said something about yet
         shown = daily.last(db, me["id"], "evening")
         for asked in daily.to_ask_about(db, me["id"], datetime.now(tk.IST).date()):
-            if shown and asked in json.loads(shown["tickets"]):
+            started = store.get(db, asked)["status"] == "in_progress"
+            if shown and asked in json.loads(shown["tickets"]) and started and int(ticket_id) in (0, asked):
                 store.log(db, asked, me["id"], "still", "is still on it")
         await quietly(query.answer("Thanks, noted."))
         await deliver(context)
@@ -696,13 +720,18 @@ async def on_day(update: Update, context: Context) -> None:
         await quietly(query.answer(f"That ticket is already {store.LABELS[row['status']].lower()}."))
     else:
         await on_work(query, context, me, row, WORK_STATUS[action])
-    message_id = query.message.message_id
-    for kind in ("morning", "evening"):
-        held = daily.last(db, me["id"], kind)
-        if held and held["message_id"] == message_id:
-            text, buttons = daily.again(db, me, kind, json.loads(held["tickets"]), datetime.now(tk.IST))
-            shown = {"parse_mode": "HTML", "reply_markup": keyboard(*buttons) if buttons else None}
-            await quietly(context.bot.edit_message_text(text, chat_id=me["telegram_id"], message_id=message_id, **shown))
+    await refresh_day(context, me)
+
+
+async def refresh_day(context: Context, me: sqlite3.Row) -> None:
+    """Make today's morning or evening message say how things are now, whichever way they told us."""
+    db, now = context.bot_data["db"], datetime.now(tk.IST)
+    # the newer one of the two: it took the other's place
+    held = max((one for kind in ("morning", "evening") if (one := daily.last(db, me["id"], kind)) and one["message_id"]), key=lambda one: one["message_id"], default=None)
+    if held and (ids := json.loads(held["tickets"])):
+        text, buttons = daily.again(db, me, held["kind"], ids, now)
+        shown = {"parse_mode": "HTML", "reply_markup": keyboard(*buttons) if buttons else None}
+        await quietly(context.bot.edit_message_text(text, chat_id=me["telegram_id"], message_id=held["message_id"], **shown))
 
 
 # --- who may use the bot ----------------------------------------------------
@@ -781,7 +810,7 @@ def lowest(db: sqlite3.Connection, me: sqlite3.Row) -> tuple[sqlite3.Row | None,
     if row["status"] == "draft" and row["requester_id"] == me["id"] or editing(db, me, row) and not moved_on(db, me, row):
         return row, "edit"
     last = history(db, row["id"])
-    if last and last[0]["kind"] == "comment" and last[0]["person_id"] != me["id"]:
+    if last and last[0]["kind"] == "comment" and last[0]["person_id"] != me["id"] or held["question_id"] and row["status"] == "blocked":
         return row, "comment"
     return None, ""
 
@@ -843,9 +872,6 @@ async def on_voice(update: Update, context: Context) -> None:
     chat, voice = me["telegram_id"], message.voice or message.audio
     # a voice note that replies to nothing is always a new ticket, from those who may raise one
     row, purpose = answering(db, me, message) if message.reply_to_message or not store.may_raise(me) else (None, "")
-    if not row and not store.may_raise(me):
-        await say(context, chat, "Admins and project managers raise the tickets. To say something about a ticket, reply to its message.")
-        return
     if voice.duration > MAX_SECONDS:
         await say(context, chat, "That's over 10 minutes. Please send it as shorter voice notes.")
         return
@@ -866,15 +892,23 @@ async def listen(context: Context, me: sqlite3.Row, message: Message, voice, row
     await quietly(context.bot.send_chat_action(chat, ChatAction.TYPING))
     audio = await fetch(voice)
     async with MODELS:
-        heard, respelled = await asyncio.to_thread(tk.transcribe, audio, store.words(db))
+        heard, respelled, trouble = await asyncio.to_thread(tk.transcribe, audio, store.words(db))
     await warming
     if not heard:
-        await say(context, chat, "I couldn't hear any words in that. Please try again.")
+        await say(context, chat, f"🔇 I couldn't turn that voice note into text, so nothing was changed. {trouble} Hold the phone closer and say it again, or type it.")
+        return
+    if await moved(context, me, row, purpose, heard, message, trouble):
+        return
+    if not row and not store.may_raise(me):
+        await which_ticket(context, me, heard, trouble)
+        return
+    if trouble and row:  # a new ticket is shown before it is sent; this would go straight onto one that is there
+        await say(context, chat, f"🔇 I heard: “{clip(heard, 600, '…')}”\n\n⚠️ {trouble} So I didn't add it to ticket #{row['id']}. Please say it again, or type it.")
         return
     if not await for_work(context, me, heard, not row):
         return
     if not row:
-        row, purpose = await begin(context, me, heard, message.message_id, respelled), ""
+        row, purpose = await begin(context, me, heard, message.message_id, respelled, trouble), ""
     elif purpose in ("edit", "owner"):  # deleted later; what someone said to a colleague stays
         store.add_voice_correction(db, row["id"], message.message_id)
         if purpose == "edit" and store.get(db, row["id"])["status"] != "cancelled":
@@ -901,11 +935,11 @@ async def for_work(context: Context, me: sqlite3.Row, words: str, new_ticket: bo
     return True
 
 
-async def begin(context: Context, me: sqlite3.Row, words: str, voice_message_id: int, spelled: list[str]) -> sqlite3.Row:
+async def begin(context: Context, me: sqlite3.Row, words: str, voice_message_id: int, spelled: list[str], trouble: str = "") -> sqlite3.Row:
     """A new ticket, shown before it is written, so the words survive if the next step fails, and a reply to this tries again."""
     db = context.bot_data["db"]
     row = store.get(db, store.add_draft(db, me["id"], words, voice_message_id))
-    store.update(db, row["id"], note=json.dumps({"spelled": spelled}))
+    store.update(db, row["id"], note=json.dumps({"spelled": spelled, "sound": trouble}))
     async with WRITING[row["id"]], SENDING:  # held, or the card would say writing it had failed
         await quietly(ring(context, me, row["id"]))  # if this is lost, the written ticket still comes
     return row
@@ -944,13 +978,142 @@ async def on_text(update: Update, context: Context) -> None:
     message, db = update.effective_message, context.bot_data["db"]
     me = store.by_telegram(db, update.effective_user.id)
     row, purpose = answering(db, me, message)
+    words = message.text.strip()  # as they typed it: only what was heard needs its names put right
+    if await moved(context, me, row, purpose, words, message):
+        return
     if row:
-        words = message.text.strip()  # as they typed it: only what was heard needs its names put right
         if not await for_work(context, me, words):
             return
         await on_words(context, me, row, purpose, words, message)
+    elif not store.may_raise(me) and store.open_count(db, me["id"]):
+        await which_ticket(context, me)
     else:
         await say(context, me["telegram_id"], f"{help_text(me)} To answer about a ticket, reply to its message.")
+
+
+def _found(db: sqlite3.Connection, me: sqlite3.Row, move: moves.Move) -> list[sqlite3.Row]:
+    """Their open tickets that this can be about."""
+    mine = [store.get(db, ticket_id) for ticket_id in daily.in_order(db, me["id"], datetime.now(tk.IST).date())]
+    if move.about:
+        named = set(re.findall(r"\w+", move.about.lower()))
+        mine = [row for row in mine if named <= set(re.findall(r"\w+", " ".join(map(str, [store.title(row), tk.Ticket.model_validate_json(row["ticket"]).project_code])).lower()))] or mine
+    return mine
+
+
+async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purpose: str, words: str, message: Message, trouble: str = "") -> bool:
+    """True if they said how far their tickets are, and that is done now or has been asked back. Never guesses which ticket."""
+    db, chat = context.bot_data["db"], me["telegram_id"]
+    said, reply = moves.said(words), bool(message.reply_to_message)
+    here = row if row and reply and row["status"] != "draft" else None
+    if not said or purpose == "owner":
+        return False
+    if not here and store.may_raise(me) and any(move.note and move.status != "blocked" for move in said):
+        return False  # "15 is done. Meera, check pin 14": there is more in it, so it is shown as a new ticket
+    if row and row["status"] == "draft" and not all(move.ids for move in said):
+        return False  # they are talking about the draft in front of them
+    plan, unknown = [], []  # which ticket goes where, and what they named that isn't there
+    for move in said:
+        if move.ids:
+            rows = [store.get(db, ticket_id) for ticket_id in move.ids]
+            unknown += [ticket_id for ticket_id, one in zip(move.ids, rows) if not one or one["status"] == "draft" or not store.may_see(db, me, one)]
+            rows = [one for one in rows if one and one["id"] not in unknown]
+        elif here and not move.about:
+            if here["owner_id"] != me["id"] and not (move.order and store.may_move(me, here, move.status)):
+                return False  # "it's done" from someone else is something they tell the owner
+            rows = [here]
+        else:
+            rows = _found(db, me, move)
+            if here and move.about and len(rows) != 1:
+                return False  # a comment that happens to sound like one
+            if len(rows) != 1:
+                if not rows:
+                    return False
+                await which_ticket(context, me, words, trouble, move, rows)
+                return True
+        plan += [(one, move) for one in rows]
+    if unknown:
+        there = f"{'tickets' if len(unknown) > 1 else 'a ticket'} {', '.join(f'#{ticket_id}' for ticket_id in unknown)}"
+        await which_ticket(context, me, words, f"I can't find {there} among yours, so I changed nothing.")
+        return True
+    if trouble:  # what was heard may be wrong, and "done" is told to others at once
+        for one, move in plan:
+            await which_ticket(context, me, words, trouble, move, [one])
+        return True
+    for _, move in plan:
+        if move.note and not await for_work(context, me, move.note):
+            return True
+    refused, done, ask_why = [], [], None
+    for one, move in plan:
+        label = store.LABELS[move.status]
+        if not store.may_move(me, one, move.status):
+            refused.append(f"#{one['id']}: only the person who does it, or an admin, can move it.")
+        elif not one["owner_id"]:
+            refused.append(f"#{one['id']}: choose who should do it first.")
+        else:
+            try:
+                changed = store.set_status(db, one["id"], move.status, me["id"], move.note or None if move.status == "blocked" else None)
+            except store.NotAllowed as error:
+                refused.append(f"#{one['id']}: {error}")
+                continue
+            if not changed and move.status == "in_progress":
+                store.log(db, one["id"], me["id"], "still", "is still on it")
+            if move.note and (move.status != "blocked" or not changed):
+                store.comment(db, one["id"], move.note, me["id"])
+            if move.status == "blocked" and not move.note and one["owner_id"] == me["id"] and not store.get(db, one["id"])["blocked_reason"]:
+                ask_why = one["id"]
+            done.append(f"{daily.SIGNS[move.status]} #{one['id']} {clip(store.title(one), 60, '…')}: {label.lower()}" + (f". {clip(move.note, 200, '…')}" if move.note else ""))
+    await react(context, chat, message, "👍" if done else "🤔")
+    await deliver(context)
+    if refused or len(done) > 1 or done and not here:
+        await say(context, chat, "\n".join([*done, *(f"⚠️ {text}" for text in refused)]))
+    if ask_why:
+        await ask(context, me, ask_why, f"{WHY} Say it or type it.", "The new board from the vendor")
+    await refresh_day(context, me)
+    return True
+
+
+async def which_ticket(
+    context: Context, me: sqlite3.Row, heard: str = "", trouble: str = "", move: moves.Move | None = None, rows: list[sqlite3.Row] | None = None
+) -> None:
+    """Say plainly what wasn't clear, and offer their tickets to tap. `move`: what they said, if only the ticket is unclear."""
+    db = context.bot_data["db"]
+    rows = rows if rows is not None else [store.get(db, ticket_id) for ticket_id in daily.in_order(db, me["id"], datetime.now(tk.IST).date())]
+    parts = [f"I heard: “{clip(heard, 600, '…')}”"] if heard else []
+    if trouble:
+        parts.append(f"⚠️ {trouble}")
+    if move and len(rows) == 1:
+        parts.append("Is this right?")
+    elif move:
+        parts.append(f"Which ticket is {store.LABELS[move.status].lower()}?")
+    elif rows:
+        parts.append(f"❓ I need two things: which ticket, and how far it is. Say for example “{rows[0]['id']} is done” or “{rows[0]['id']} is blocked, the board is missing”. Or tap the ticket:")
+    else:
+        parts.append("You have no open tickets right now. I'll message you when you get one.")
+    if not move and not store.may_raise(me):
+        parts.append("To tell someone something about a ticket, reply to its message. New tickets come from the admins and project managers.")
+    action = next(name for name, status in WORK_STATUS.items() if status == move.status) if move else "show"
+    label = f"{store.LABELS[move.status]}: " if move else ""
+    buttons = [[(f"{label}#{row['id']} {clip(store.title(row), 40, '…')}", f"pick:{action}:{row['id']}")] for row in rows[:NAMES_SHOWN]]
+    if move:
+        buttons.append([("Something else", "pick:none:0")])
+    await say(context, me["telegram_id"], "\n\n".join(parts), reply_markup=keyboard(*buttons) if buttons else None)
+
+
+async def on_pick(update: Update, context: Context) -> None:
+    """A tap on one of the tickets offered by which_ticket. That message has done its work then."""
+    query, db = update.callback_query, context.bot_data["db"]
+    _, action, ticket_id = query.data.split(":")
+    me, row = store.by_telegram(db, query.from_user.id), store.get(db, int(ticket_id))
+    if action == "none":
+        await quietly(query.answer(f"Nothing was changed. Say for example {SAY_FOR_EXAMPLE}."))
+    elif not row or not store.may_see(db, me, row):
+        await quietly(query.answer("You can't open that ticket."))
+    elif action == "show":
+        await quietly(query.answer())
+        await show(context, me, row["id"], fresh=True)
+    else:
+        await on_work(query, context, me, row, WORK_STATUS[action])
+    await quietly(remove(context, me["telegram_id"], query.message.message_id, "Answered."))
 
 
 async def on_words(
@@ -1039,7 +1202,7 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
         missing, invented = tk.find_gaps(about, after, words)
     missing = [word for word in missing if word not in me["name"]]  # "GM here" needn't be in the ticket
     spelled = list(dict.fromkeys(old.get("spelled", []) + spelled))
-    note = {"missing": missing, "invented": invented, "spelled": spelled}
+    note = {"missing": missing, "invented": invented, "spelled": spelled, "sound": old.get("sound", "")}
     if parts:
         unclear = list(dict.fromkeys([*tk.still_open(old.get("unclear", []), parts), *unclear]))
         note |= {"unclear": unclear, "parts": [part.model_dump(mode="json") for part in parts]}
@@ -1259,7 +1422,7 @@ async def delete_voice_notes(context: Context, me: sqlite3.Row, ticket_id: int) 
 
 
 async def on_work(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, status: str) -> None:
-    """The owner tapped Start or Done."""
+    """The owner tapped how far it is."""
     db, label = context.bot_data["db"], store.LABELS[status].lower()
     closes = status == "done" and row["id"] in store.progress(db) and store.full(me)  # an admin, when every subticket is done
     if row["owner_id"] != me["id"] and not closes:
@@ -1282,6 +1445,10 @@ async def on_work(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, st
     await quietly(query.answer(f"Marked {label}."))
     await clear_question(context, me, row["id"])
     await deliver(context)
+    if status == "blocked" and row["owner_id"] == me["id"]:
+        await ask(context, me, row["id"], f"{WHY} Say it or type it.", "The new board from the vendor")
+    if not query.data.startswith("day:"):  # on_day does it itself
+        await refresh_day(context, me)
 
 
 async def on_old_button(update: Update, context: Context) -> None:
@@ -1372,8 +1539,9 @@ def listen_to(app: Application) -> None:
     app.add_handler(MessageHandler(private & (filters.PHOTO | filters.Document.ALL), on_file))
     app.add_handler(MessageHandler(private & (filters.VIDEO | filters.VIDEO_NOTE), on_video))
     app.add_handler(MessageHandler(private & filters.TEXT, on_text))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|start|done|change):\d+$|^give:\d+:\d+$"))
-    app.add_handler(CallbackQueryHandler(on_day, pattern=r"^day:(start|done|still):\d+$"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|todo|start|block|done|change):\d+$|^give:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_day, pattern=r"^day:(start|block|done|still):\d+$"))
+    app.add_handler(CallbackQueryHandler(on_pick, pattern=r"^pick:(todo|start|block|done|show|none):\d+$"))
     app.add_handler(CallbackQueryHandler(on_old_button))
     app.add_error_handler(on_error)
 

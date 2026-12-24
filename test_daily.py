@@ -75,10 +75,12 @@ def test_the_ticket_to_do_first_is_first(db, add):
     assert daily.in_order(db, BEN, TODAY) == [later_late, late, now, critical, stuck, working, new, rest]
 
 
-def test_the_morning_message_names_five_and_counts_the_rest(db, add):
-    ids = [add(f"Task {n}", due=n) for n in range(7)]
+def test_the_morning_message_shows_five_names_the_others_and_counts_the_rest(db, add):
+    ids = [add(f"Task {n:02}", due=n) for n in range(5 + daily.ALSO + 2)]
     message, shown = daily.write(db, someone(db, BEN), "morning", NOON.replace(hour=9))
-    assert shown == ids[:5] and "+ 2 more on the dashboard" in message[0] and "Task 5" not in message[0]
+    first, then = message[0].split("<b>Then</b>")
+    assert shown == ids[:5] and "Task 04" in first and "Task 05" not in first
+    assert "Task 05" in then and "Task 14" in then and "Task 15" not in then and "+ 2 more on the dashboard" in then
     assert message[0].startswith("☀️ <b>Good morning Ben.</b>")
 
 
@@ -106,9 +108,11 @@ def test_a_main_ticket_waits_quietly_for_its_parts(db, add):
 
 def test_the_evening_asks_only_about_what_nothing_was_said_about(db, add):
     working, due = add(status="in_progress", age=2), add(due=0)
-    add(priority="P0"), add(status="blocked", reason="parts")
-    assert daily.to_ask_about(db, BEN, TODAY) == [due, working]
-    store.comment(db, working, "Half of it is in.", BEN)
+    waiting = add(priority="P0")
+    add(status="blocked", reason="parts"), add(owner=ASHA, priority="P0")
+    assert daily.to_ask_about(db, BEN, TODAY) == [due, waiting, working], "an engineer is asked about everything that can move"
+    assert daily.to_ask_about(db, ASHA, TODAY) == [], "an admin only about what is started or due"
+    store.comment(db, working, "Half of it is in.", BEN), store.comment(db, waiting, "Tomorrow.", BEN)
     assert daily.to_ask_about(db, BEN, TODAY) == [due]
     store.set_status(db, due, "in_progress", BEN)  # starting it says nothing about how far it is
     assert daily.to_ask_about(db, BEN, TODAY) == [due]
@@ -133,6 +137,7 @@ def test_the_recap_says_what_happened_and_names_each_ticket_once(db, add):
     assert "1 finished · 5 open · 1 blocked · 1 late" in said and "Done long ago" not in said
     assert all(said.count(title) == 1 for title in ("Done now", "Stuck", "Too late", "Fresh start", "Forgotten", "Unowned"))
     assert "🔴 K7 · P0 · #3 Stuck (Ben): no parts" in said and "Too late (Ben): due 22 Dec" in said
+    assert "ask in the ticket's messages on the /dashboard" in said
 
 
 def test_a_project_manager_hears_only_about_their_own_tickets_and_an_engineer_gets_no_recap(db, add):

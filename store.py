@@ -606,7 +606,10 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
 @whole
 def comment(db: sqlite3.Connection, ticket_id: int, words: str, by: int) -> None:
     _decent(words)
-    update(db, ticket_id)
+    row = get(db, ticket_id)
+    # what the owner writes on a ticket they just marked blocked is why
+    why = row["status"] == "blocked" and not row["blocked_reason"] and by == row["owner_id"]
+    update(db, ticket_id, **({"blocked_reason": words} if why else {}))
     log(db, ticket_id, by, "comment", words)
     tell_thread(db, ticket_id, by)
 

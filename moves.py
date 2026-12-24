@@ -1,0 +1,112 @@
+"""What someone said about how far tickets are: "15 is done, 16 is blocked, the board is missing". Plain rules and no model:
+whatever isn't clearly about the status of a ticket is left alone, so it can still be a comment or a new ticket."""
+
+import re
+from typing import NamedTuple
+
+from ticket import _plain
+
+
+class Move(NamedTuple):
+    status: str  # a key of store.LABELS
+    ids: list[int] = []  # the numbers they said
+    about: str = ""  # or how they named it: "the clock ticket"
+    note: str = ""  # what else they said. For a blocked one, why
+    order: bool = False  # "move it to done", which can't be meant for anyone but the bot
+
+
+DONE = r"done|finished|completed?|closed|resolved|solved"
+GOING = r"(?:in|under)[ -]progress|started|on ?going|under ?way|being worked on|unblocked|no longer (?:blocked|stuck)|not (?:blocked|stuck) any ?more"
+STUCK = r"blocked|stuck|on hold|held up"
+TODO = r"to[ -]?do|not (?:yet )?started(?: yet)?"
+STATUSES = {"done": DONE, "in_progress": rf"{GOING}|progress", "blocked": rf"{STUCK}|hold|block", "assigned": TODO}
+
+_ONE = r"(?:the )?(?:(?:sub[- ]?)?(?:tickets?|tasks?|items?) ?)?(?:numbers? ?)?#? ?\d+"
+_WORK = r"(?:sub[- ]?)?(?:ticket|task|item|one|work|job)"
+SUBJECT = rf"(?P<ids>{_ONE}(?:(?:,| and|, and| &) {_ONE})*)|(?:it|this|that|(?:this|that|the|my) {_WORK})|(?:the|my|that|this) (?P<about>[\w/.-]+(?: [\w/.-]+){{0,6}}) (?:ticket|task|item|one)"
+_IS = r"(?:is|are|was|were|has been|have been|has|have|got|'s|'re|'ve)"
+_ADVERB = r"(?:(?:now|already|just|all|also|completely|fully|currently|finally|still|again) )*"
+_AFTER = r"(?: (?:now|already|today|too|also|as well|again|please|thanks?|thank you|sir|from (?:my|our) (?:side|end)|(?:column|list|state|status|section|stage)))*"
+_WHY = r"(?P<why>[ ,:-].*)?"
+
+CLAUSES = [
+    # "15 is done", "this ticket is blocked because ...", "done"
+    (rf"(?:(?:{SUBJECT}) ?)?(?:{_IS} )?{_ADVERB}(?:(?P<done>{DONE})|(?P<in_progress>{GOING})|(?P<assigned>{TODO})){_AFTER}", False),
+    (rf"(?:(?:{SUBJECT}) ?)?(?:{_IS} )?{_ADVERB}(?:(?P<blocked>{STUCK}){_WHY}|(?P<waits>waiting (?:for|on) .+))", False),
+    # "I have finished 15", "still working on it", "we are stuck with 16, ..."
+    (rf"(?:(?:i|we)(?: ?'(?:m|ve|re)| am| have| are)? )?{_ADVERB}(?:(?P<done>(?:{DONE})(?: with)?)|(?P<in_progress>started(?: working)?(?: on| with)?|(?:working )?on|starting|began)) (?:{SUBJECT}){_AFTER}", False),
+    (rf"(?:i|we)(?: ?'(?:m|ve|re)| am| have| are) {_ADVERB}(?P<done>done|finished){_AFTER}", False),
+    (rf"(?:i|we)(?: ?'(?:m|re)| am| are) {_ADVERB}(?:(?P<blocked>{STUCK})(?: (?:with|on|at|in) (?:{SUBJECT}))?{_WHY}|(?P<waits>waiting (?:for|on) .+))", False),
+    # "move ticket 15 to in progress", "close 15"
+    (rf"(?:(?:please|kindly|can you|could you|you can|just) )*(?:move|mark|set|change|put|update|shift|make|turn|push|keep)(?: the)?(?: stat(?:us|e) of)? (?:{SUBJECT})(?: ?'s)?(?: stat(?:us|e))?(?: back)?(?: to| as| in| into| under| on)?(?: the)? "
+     rf"(?:(?P<done>{DONE})|(?P<in_progress>{GOING}|progress)|(?P<assigned>{TODO})){_AFTER}", True),
+    (rf"(?:(?:please|kindly|can you|could you|you can|just) )*(?:move|mark|set|change|put|update|shift|make|turn|push|keep)(?: the)?(?: stat(?:us|e) of)? (?:{SUBJECT})(?: ?'s)?(?: stat(?:us|e))?(?: to| as| in| into| under| on)?(?: the)? (?P<blocked>{STUCK}|hold){_WHY}", True),
+    (rf"(?:(?:please|kindly|can you|could you|just) )*(?:(?P<done>close|resolve)|(?P<in_progress>start|begin|reopen|unblock)|(?P<blocked>block)) (?:{SUBJECT}){_AFTER}", False),
+]  # fmt: skip
+CLAUSES = [(re.compile(pattern, re.I), order) for pattern, order in CLAUSES]
+_CUT = re.compile(r"\s*(?:[.;!?\n]+(?=\s|$)|,|\b(?:and|but|then|while|also)\b)[\s,.]*(?:(?:and|but|then|also|so)\b[\s,]*)*", re.I)
+_NOTHING = re.compile(r"(?:(?:hi|hello|hey|ok|okay|yes|yeah|so|please|thanks?|thank you|sir|good (?:morning|afternoon|evening)|um+|uh+|update|an update|for today|today)\b[\s,:]*)*", re.I)
+# said along with "done", these mean it may not be
+_DOUBT = re.compile(r"\b(?:but|except|still|not|only|remaining|pending|left|fail(?:s|ed|ing)?|almost|nearly|half|until|once|when|if|after|however|though|no|never|yet|need(?:s|ed)?|wrong)\b|n't\b", re.I)
+
+
+def _clause(text: str) -> Move | None:
+    for pattern, order in CLAUSES:
+        if m := pattern.fullmatch(text):
+            found = m.groupdict()
+            ids = [int(number) for number in re.findall(r"\d+", found.get("ids") or "")]
+            status = next((name for name in STATUSES if found.get(name)), "blocked")
+            why = (found.get("why") or "").strip(" ,:-")
+            why = re.sub(r"^(?:because(?: of)?|as|since|due to|by|on|with|at)\b ", "", why, flags=re.I) or found.get("waits") or ""
+            return Move(status, ids, found.get("about") or "", why, order)
+    return None
+
+
+def said(words: str) -> list[Move]:
+    """Every ticket they gave a status, in order. Empty unless it is clear."""
+    text = re.sub(r"\bno\.? ?(?=\d)", "number ", _plain(re.sub(r"\b(ticket|task|number|no\.?) one\b", r"\1 1", words, flags=re.I)), flags=re.I)
+    pieces, at = [], 0  # each with what stood before it and what comes after it
+    joiner = ""
+    for cut in [*_CUT.finditer(text), None]:
+        piece = text[at : cut.start() if cut else len(text)].strip()
+        if piece:
+            pieces.append((joiner, piece, cut[0] if cut else ""))
+        elif pieces and cut:
+            pieces[-1] = (*pieces[-1][:2], pieces[-1][2] + cut[0])
+        if cut:
+            joiner, at = cut[0], cut.end()
+    moves, early, i = [], [], 0
+    while i < len(pieces):
+        found, taken = None, 1
+        for taken in range(1, min(len(pieces) - i, 5) + 1):  # "15, 16 and 17 are done" was cut in three
+            whole = "".join((piece[0] if n else "") + piece[1] for n, piece in enumerate(pieces[i : i + taken]))
+            if (found := _clause(_NOTHING.sub("", re.sub(r"\s+", " ", whole), count=1))) or not re.fullmatch(rf"(?:.* )?(?:{_ONE})", whole, re.I):
+                break
+        if found:
+            if "?" in pieces[i + taken - 1][2]:  # "15 is done?" asks
+                return []
+            if moves and found.status == moves[-1].status and not found.ids and not found.about:  # "blocked, waiting for the vendor"
+                moves[-1] = moves[-1]._replace(note=", ".join(filter(None, [moves[-1].note, found.note])))
+            else:
+                moves.append(found)
+            i += taken
+            continue
+        joined, piece, _ = pieces[i]
+        i += 1
+        if _NOTHING.fullmatch(piece):
+            continue
+        if moves and re.fullmatch(_ONE, piece, re.I) and moves[-1].ids:  # "I finished 15 and 16"
+            moves[-1].ids.append(int(re.search(r"\d+", piece)[0]))
+        elif moves:
+            last = moves[-1]
+            if last.status == "done" and _DOUBT.search(f"{joined} {piece}"):
+                return []
+            glue = "" if not last.note else " " if joined.strip()[:1] in "" else joined.rstrip() + " "
+            moves[-1] = last._replace(note=last.note + glue + piece)
+        else:
+            early.append(piece)
+    if moves and early:
+        if moves[0].status == "done" and _DOUBT.search(" ".join(early)):
+            return []
+        moves[0] = moves[0]._replace(note=". ".join([*early, *filter(None, [moves[0].note])]))
+    return [move._replace(note=move.note[:1].upper() + move.note[1:]) for move in moves]

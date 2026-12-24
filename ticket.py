@@ -217,17 +217,41 @@ def _batches(hints: list[str]) -> list[list[str]]:
     return batches
 
 
-def transcribe(audio: BinaryIO, words: Words) -> tuple[str, list[str]]:
-    """Listen once per batch of names to find who was mentioned, then again for those names and the hard terms."""
+UNSURE = -0.5  # the average certainty of the words: clear speech is above -0.4, or a little less for one or two words; in noise it is below
+# what the speech model writes when there is nothing to hear; it learned from videos
+_NO_SPEECH = r"(?:(?:thanks?|thank you)(?: (?:so|very) much)? for (?:watching|listening)|(?:please )?(?:like and )?subscribe\b[^.!]*|subtitles? (?:by|provided)\b.*)"
+_MAYBE_SPEECH = r"(?:thank you|thanks|you|bye(?:[ -]bye)?|okay|oh|so|the end)"
+
+
+def _trouble(text: str, sure: float, silent: float, loudness: float, seconds: float, hints: list[str]) -> tuple[str, str]:
+    """The text, or none if nobody said it, and what was wrong with the sound."""
+    only = lambda phrase: re.fullmatch(rf"(?:{phrase}[\s.!,]*)+", text, re.I)
+    listed = [part.strip(" .") for part in text.split(",")]
+    echo = len(listed) > 4 and sum(part in hints for part in listed) > 0.6 * len(listed)  # it wrote down the words it was told to listen for
+    if text and not only(_NO_SPEECH) and not echo and not (only(_MAYBE_SPEECH) and silent > 0.5):
+        return text, "" if sure > (UNSURE if text.count(" ") > 2 else UNSURE - 0.3) else "The sound wasn't clear: a lot of noise, or a faint voice."
+    if loudness < 0.0005:
+        return "", "There was no sound in it."
+    return "", "It was too short to hear a word." if seconds < 1 else "I could only hear noise, no clear words."
+
+
+def transcribe(audio: BinaryIO, words: Words) -> tuple[str, list[str], str]:
+    """Listen once per batch of names to find who was mentioned, then again for those names and the hard terms.
+    Returns the text, the spellings put right, and what was wrong with the sound, if anything."""
     from faster_whisper import decode_audio
 
     sound = decode_audio(audio)
+    sure = silent = 0.0
 
     def listen(hints: list[str]) -> str:
+        nonlocal sure, silent
         # no silence filter: it can cut quiet speech, and losing words is worse than a stray one
         segments, _ = _whisper().transcribe(
             sound, language="en", beam_size=5, hotwords=", ".join(hints), condition_on_previous_text=False
         )
+        segments = list(segments)
+        sure = sum(segment.avg_logprob * len(segment.text) for segment in segments) / max(sum(len(segment.text) for segment in segments), 1)
+        silent = min((segment.no_speech_prob for segment in segments), default=1.0)
         return " ".join(segment.text.strip() for segment in segments)
 
     likely = {}  # name -> how well something in the note matches it
@@ -238,7 +262,10 @@ def transcribe(audio: BinaryIO, words: Words) -> tuple[str, list[str]]:
     first = sorted((name for name in likely if likely[name] > 0.6), key=likely.get, reverse=True)[:NAME_HINTS]
     names = [name for some in first for name in words.names if name.split()[0] == some]
     hints = _batches([*names, *words.listen]) or [[]]
-    return tidy(listen(hints[0]), words)
+    text = listen(hints[0])
+    loudness, seconds = float((sound**2).mean() ** 0.5) if len(sound) else 0.0, len(sound) / 16000
+    text, trouble = _trouble(text, sure, silent, loudness, seconds, hints[0])
+    return *tidy(text, words), trouble
 
 
 # --- text to ticket ---------------------------------------------------------
