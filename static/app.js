@@ -711,14 +711,14 @@ async function loadTeam() {
   if (place().view === "team") update();
 }
 
-const typedFor = (stranger) => (typed[stranger.id] ??= { who: String(stranger.like || ""), name: stranger.name, role: "" });
+const typedFor = (stranger) => (typed[stranger.id] ??= { who: String(stranger.like || ""), name: stranger.name, role: "", picking: false });
 
 const onList = (stranger) => crew.people.find((someone) => String(someone.id) === typedFor(stranger).who);
 
 /** Everyone asking who would see no ticket yet. The others are approved one by one, because anybody can call themselves anything in Telegram. */
 const crowd = () => crew.asking.filter((stranger) => {
   const someone = onList(stranger);
-  return someone ? !someone.role && !someone.work : !typedFor(stranger).role;
+  return someone ? !someone.role && !someone.work : !typedFor(stranger).role && !typedFor(stranger).picking;
 });
 
 async function approveAll() {
@@ -726,6 +726,19 @@ async function approveAll() {
   if (!(await sure(`Let ${all.length > 1 ? `these ${all.length} people` : "this person"} in as ${all.length > 1 ? "engineers" : "an engineer"}? They will only see their own tickets.\n\n${all.map((stranger) => `${stranger.name}${onList(stranger) ? ` (as ${onList(stranger).name})` : ""}`).join(", ")}${left ? `\n\n${left} more would see tickets straight away. Approve those one by one.` : ""}`, "Let them in"))) return;
   const answer = await send("/api/asking", "POST", all.map((stranger) => ({ id: stranger.id, person: Number(typedFor(stranger).who) || null, name: typedFor(stranger).name })));
   if (answer) say(answer.joined === all.length ? `${answer.joined > 1 ? `${answer.joined} people` : all[0].name} can use the bot now` : `${answer.joined} let in. Look at the others one by one.`);
+}
+
+/** Who a stranger is: a new person with a name and a level, or somebody on the list who hasn't joined yet. `free`: those. */
+function whoIsIt(stranger, free) {
+  const now = typedFor(stranger), someone = onList(stranger), known = (one) => (one.role ? `, ${ROLES[one.role].toLowerCase()}` : one.work ? ", has tickets" : "");
+  const turn = (change, next) => () => (Object.assign(now, change), draw(), document.querySelector(`[data-id="${next}-${stranger.id}"]`)?.focus());
+  if (someone) return [h("span.is", "Already on your list: ", h("b", someone.name), known(someone)), h("button.more", { type: "button", onclick: turn({ who: "" }, "name") }, "Not them")];
+  if (now.picking) return [
+    h("select", { name: "who", required: true, "data-id": `who-${stranger.id}`, "aria-label": `Who is ${stranger.name}`, onchange: (event) => turn({ who: event.target.value, picking: false }, "yes")() },
+      h("option", { value: "" }, "Choose their name"), free.map((one) => h("option", { value: one.id }, `${one.name}${known(one)}`))),
+    h("button.more", { type: "button", onclick: turn({ picking: false }, "name") }, "They are new")];
+  return [free.length > 0 && h("button.more", { type: "button", onclick: turn({ picking: true }, "who") }, "Already on your list?"),
+    h("input", { name: "name", "data-id": `name-${stranger.id}`, autocomplete: "off", required: true, minlength: 2, "aria-label": "Name on tickets", "data-tip": "Write it the way you say it in a voice note", value: now.name, maxlength: 80 }), roleSelect(now.role, undefined, "Level")];
 }
 
 function team() {
@@ -737,9 +750,9 @@ function team() {
     crew.asking.length > 0 && h("section.box.rise", { style: { "margin-bottom": "16px" } }, h("header", h("h2", `Asking to join (${crew.asking.length})`), h("span.small.soft", "Only approve people you recognise"),
       crowd().length > 1 && h("button.btn.main", { onclick: approveAll }, "Approve all as engineers")),
       crew.asking.map((stranger) => {
-        const now = typedFor(stranger), known = !!now.who;
+        const now = typedFor(stranger);
         return h("form.asking", {
-          oninput: (event) => { now[event.target.name] = event.target.value; const { name, role } = event.currentTarget.elements; name.hidden = role.hidden = !!now.who; },
+          oninput: (event) => (now[event.target.name] = event.target.value),
           onsubmit: async (event) => {
             event.preventDefault();
             const form = event.target;
@@ -748,9 +761,7 @@ function team() {
             say(`${stranger.name} can use the bot now`);
           } },
           h(".grow", h("b", stranger.name), h(".small.soft", stranger.username && `@${stranger.username}, `, "asked ", since(stranger.at))),
-          h("select", { name: "who", "aria-label": "Who is this" }, h("option", { value: "" }, "New person"), free.map((someone) => h("option", { value: someone.id, selected: String(someone.id) === now.who }, `This is ${someone.name}${someone.role ? ` (${ROLES[someone.role]})` : someone.work ? " (has tickets)" : ""}`))),
-          h("input", { name: "name", autocomplete: "off", "aria-label": "Name on tickets", value: now.name, maxlength: 80, hidden: known }), roleSelect(now.role, undefined, "Role", known),
-          h("button.btn.main", "Approve"), h("button.btn.danger", { type: "button", onclick: () => send(`/api/asking/${stranger.id}`, "DELETE", {}) }, "Decline"));
+          whoIsIt(stranger, free), h("button.btn.main", { "data-id": `yes-${stranger.id}` }, "Approve"), h("button.btn.danger", { type: "button", onclick: () => send(`/api/asking/${stranger.id}`, "DELETE", {}) }, "Decline"));
       })),
     h(".filters", crew.people.length > 12 && h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Find a person", "aria-label": "Find a person", value: place().q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
       admins.length > 1 && h("label.row.goes", "Project managers' tickets go to", h("select", { name: "requests", onchange: async (event) => { if (await send("/api/requests-to", "PUT", { person: Number(event.target.value) || null })) say("Saved"); else event.target.value = crew.requests_to || ""; event.target.blur(); } },
@@ -765,7 +776,7 @@ function team() {
     h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "Admins see and change everything, split tickets and give them to anyone. Project managers raise main tickets and can read all the others. Engineers see only their own tickets. Under “Also called”, list nicknames and the ways a name gets misheard.")];
 }
 
-const roleSelect = (role, onchange, label = "Role", hidden = false) => h("select", { name: "role", "aria-label": label, onchange, hidden }, Object.entries(ROLES).map(([value, text]) => h("option", { value, selected: role === value }, text)));
+const roleSelect = (role, onchange, label = "Role") => h("select", { name: "role", "aria-label": label, onchange }, Object.entries(ROLES).map(([value, text]) => h("option", { value, selected: role === value }, text)));
 
 const savePerson = ({ id, name, role, team, also_called }) => send(id ? `/api/person/${id}` : "/api/person", id ? "PUT" : "POST", { name, role, team, also_called });
 
