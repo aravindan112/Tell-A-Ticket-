@@ -255,14 +255,14 @@ const FAR = 14; // days from today to the rim
 /** Open tickets as echoes on a radar scope: what is due today is in the centre, two weeks or more is at the rim.
     The sweep lights each one up as it passes. The lists say the same in words, so screen readers and the Tab key skip it. */
 function radar(open) {
-  const gone = (performance.now() / 1000) % TURN, out = (days) => 0.2 + 0.8 * Math.sqrt(Math.min(days, FAR) / FAR); // a redraw carries on where the sweep was
+  const out = (days) => 0.2 + 0.8 * Math.sqrt(Math.min(days, FAR) / FAR);
   return h("figure.radar", { "aria-hidden": "true", style: { "--turn": `${TURN}s` } },
     [0, 3, 7].map((days) => h("i.ring", { style: { "--r": out(days) } }, days === 7 && h("span", "1 week"))),
-    h("i.sweep", { style: { "animation-delay": `${-gone}s` } }),
+    h("i.sweep"),
     open.filter((ticket) => ticket.due).sort(byUrgency).slice(0, 60).map((ticket) => {
       const angle = (ticket.id * 137.5) % 360, far = isLate(ticket) ? 0.1 : Math.min(out(-daysSince(ticket.due)), 0.96), turn = (angle * Math.PI) / 180;
       return h("button.blip", { class: ticket.priority === "P0" ? "big" : "", tabindex: -1, onclick: () => openTicket(ticket.id), "data-tip": `${ticket.title}\n${dueText(ticket)}, ${ticket.owner ? nameOf(ticket.owner) : "nobody yet"}`,
-        style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status], left: `${50 + 50 * far * Math.sin(turn)}%`, top: `${50 - 50 * far * Math.cos(turn)}%`, "animation-delay": `${(angle / 360) * TURN - gone - TURN}s` } });
+        style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status], left: `${50 + 50 * far * Math.sin(turn)}%`, top: `${50 - 50 * far * Math.cos(turn)}%`, "animation-delay": `${(angle / 360) * TURN - TURN}s` } });
     }), h("figcaption", "Centre: due today. Rim: two weeks or more."));
 }
 
@@ -1151,7 +1151,7 @@ const setScheme = (name) => (document.documentElement.dataset.scheme = SCHEMES[n
 const keepScheme = (name) => setScheme((localStorage.scheme = name));
 const keepTheme = (name) => setTheme((localStorage.theme = name));
 setScheme(localStorage.scheme);
-const setTheme = (name) => (document.documentElement.dataset.theme = name);
+const setTheme = (name) => (document.querySelector("[name=theme-color]").content = (document.documentElement.dataset.theme = name) === "dark" ? "#000000" : "#ffffff");
 setTheme(localStorage.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
 
 /** What a person is on, so the redrawn page can put them back there. */
@@ -1190,6 +1190,7 @@ function draw({ enter = false, from = null, news = false } = {}) {
   retitle();
   if (scroll && view === "board") main.querySelector(".board").scrollLeft = scroll;
   if (focused && !inBar) document.querySelector(focused)?.focus({ preventScroll: true });
+  main.querySelector(".radar")?.getAnimations({ subtree: true }).forEach((one) => (one.startTime = 0)); // on the page's clock, so a redraw never makes the sweep jump
   hideTip();
   if (view === "board") markTab();
   if (enter) return countUp(main);

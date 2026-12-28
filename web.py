@@ -326,11 +326,18 @@ def _version(db, viewer) -> str:
     return f"{BUILD}-{last}-{hash(tuple(team))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
 
 
+async def _left(request: Request) -> None:
+    """Ends when the page that asked is closed, or has its answer. request.is_disconnected() never notices that behind protect()."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
 @app.get("/api/board")
 async def board(request: Request, version: str = "", db=Depends(database), viewer=Depends(signed_in)):
     """Answers as soon as there is something the page doesn't show yet, so the page never has to keep asking."""
     seen = None
     with _place(viewer["id"], "news"):
+        left = asyncio.create_task(_left(request))
         for _ in range(int(WAIT_SECONDS / 0.25)):
             if (changed := db.execute("PRAGMA data_version").fetchone()[0]) != seen:  # costs next to nothing
                 seen = changed
@@ -338,7 +345,8 @@ async def board(request: Request, version: str = "", db=Depends(database), viewe
                     # packed: with a thousand tickets this is over half a megabyte, too much for a phone at each change
                     packed = await asyncio.to_thread(lambda: gzip.compress(json.dumps(_everything(db, signed_in(request, db), latest), default=str).encode(), 1))
                     return Response(packed, media_type="application/json", headers={"Content-Encoding": "gzip"})
-            await asyncio.sleep(0.25)
+            if (await asyncio.wait([left], timeout=0.25))[0]:  # closed or reloaded: its place is free again
+                break
     return Response(status_code=204)
 
 

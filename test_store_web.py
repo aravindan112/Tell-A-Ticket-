@@ -1167,6 +1167,27 @@ def test_connections_that_ask_for_nothing_are_ended(db, door):
         pass
 
 
+def test_a_closed_page_gives_its_place_back_at_once(db, door, monkeypatch):
+    """Or a few quick reloads would use up every place and the page would say it can't reach the server."""
+    monkeypatch.setattr(web, "WAIT_SECONDS", 25)
+    ben, places = browser(db, "Ben"), (who(db, "Ben")["id"], "news")
+    ask = f"GET /api/board?version={ben.get('/api/board').json()['version']} HTTP/1.1\r\nHost: x\r\nX-Board: 1\r\nCookie: who={ben.cookies['who']}\r\n\r\n"
+    held = [socket.create_connection(door) for _ in range(3)]
+    for one in held:
+        one.sendall(ask.encode())
+    until(lambda: web._busy[places] == 3)
+    for one in held:
+        one.close()
+    until(lambda: web._busy[places] == 0)
+
+
+def until(true, seconds=5.0):
+    end = time.monotonic() + seconds
+    while not true():
+        assert time.monotonic() < end
+        time.sleep(0.02)
+
+
 @pytest.mark.parametrize("limit", ["FROM_ONE_PLACE", "OPEN_AT_ONCE"])
 def test_nobody_can_take_every_connection(db, door, monkeypatch, limit):
     monkeypatch.setattr(web, limit, 6)
