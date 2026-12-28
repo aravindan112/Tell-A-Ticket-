@@ -88,7 +88,7 @@ The order is: late, due today, P0, blocked, in progress, new, and the rest by pr
 | **Project manager** | Their own requests first; everything else to read only | Yes, main tickets | An admin |
 | **Engineer** | Their own tickets | Only for work somebody gave them directly | Themselves |
 
-Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. Only admins see the Team page and can change anyone's level. There, an admin also chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
+Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else, and once others work on subtickets of it, only an admin can cancel it or change its program. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. Only admins see the Team page and can change anyone's level. There, an admin also chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
 
 These rules are checked on the server for every request, and a test tries every page of the server as each level and as a stranger.
 
