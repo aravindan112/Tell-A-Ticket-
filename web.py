@@ -129,12 +129,13 @@ def _signer(purpose: str) -> URLSafeTimedSerializer:
     file = store.HERE / ".secret"
     if not file.exists():
         file.write_text(secrets.token_hex(32), encoding="utf-8")
-    return URLSafeTimedSerializer(file.read_text(encoding="utf-8"), salt=purpose)
+    # what was made over plain http, where the same Wi-Fi can listen, is worth nothing at a safe address
+    return URLSafeTimedSerializer(file.read_text(encoding="utf-8"), salt=f"{purpose} over https" if https() else purpose)
 
 
 def https() -> bool:
     """True when people reach the dashboard through a tunnel that ends on this PC, instead of over the office network."""
-    return os.getenv("DASHBOARD_URL", "").startswith("https:")
+    return os.getenv("DASHBOARD_URL", "").strip().lower().startswith("https:")
 
 
 def base_url() -> str:
@@ -145,8 +146,9 @@ def base_url() -> str:
         return f"http://{probe.getsockname()[0]}:{PORT}"
 
 
-def login_link(person: sqlite3.Row) -> str:
-    return f"{base_url()}/login?t={_signer('link').dumps([person['id'], person['session'], secrets.token_hex(8)])}"
+def login_link(person: sqlite3.Row, since: float | None = None) -> str:
+    """`since`: when the device that asks was let in. What it opens elsewhere stays signed in no longer than itself."""
+    return f"{base_url()}/login?t={_signer('link').dumps([person['id'], person['session'], since, secrets.token_hex(8)])}"
 
 
 def ticket_page(ticket_id: int) -> str | None:
@@ -164,26 +166,30 @@ def database():
         db.close()
 
 
-def _person(db, purpose: str, text: str, seconds: int) -> sqlite3.Row:
-    """Who a link or cookie was made for, checked against the people list every time. Raises 401 if it no longer counts.
+def _person(db, purpose: str, text: str, seconds: int) -> tuple[sqlite3.Row, float]:
+    """Who a link or cookie was made for, checked against the people list every time, and when they were let in. Raises 401 if it no longer counts.
     A link also has a number, and counts only for the first device that opens it."""
     try:
-        person_id, session, *number = _signer(purpose).loads(text, max_age=seconds)
+        (person_id, session, *more), made = _signer(purpose).loads(text, max_age=seconds, return_timestamp=True)
+        since, *number = more or [None]  # none in a cookie from before 28 December 2026
+        since = since or made.timestamp()
     except (BadSignature, TypeError, ValueError):  # the last two: made by an older version
         raise HTTPException(401)
     person = store.person(db, person_id)
     if not person or person["session"] != session or person["telegram_id"] is None:  # signed out, or a lost phone cut off
         raise HTTPException(401)
+    if time.time() - since > COOKIE_SECONDS:
+        raise HTTPException(401)
     if number and _opened.setdefault(number[0], this_time := object()) is not this_time:
         raise HTTPException(401)
-    return person
+    return person, since
 
 
 _opened = {}  # sign-in links, by number. In memory, because they are only good for ten minutes, and a few a day take no room
 
 
 def signed_in(request: Request, db=Depends(database)):
-    viewer = _person(db, "cookie", request.cookies.get("who", ""), COOKIE_SECONDS)
+    viewer, request.state.since = _person(db, "cookie", request.cookies.get("who", ""), COOKIE_SECONDS)
     if request.method != "GET" and guard.too_many(("web", viewer["id"]), CHANGES_A_MINUTE):
         raise HTTPException(429, "That's a lot at once. Please wait a minute.")
     return viewer
@@ -217,9 +223,9 @@ def _message(request: Request, text: str, status: int = 401) -> HTMLResponse:
     return pages.TemplateResponse(request, "message.html", {"text": text, "entering": status == 200}, status_code=status)
 
 
-def _keep_signed_in(reply: Response, person: sqlite3.Row) -> Response:
-    cookie = _signer("cookie").dumps([person["id"], person["session"]])
-    reply.set_cookie("who", cookie, max_age=COOKIE_SECONDS, httponly=True, samesite="lax", secure=https())
+def _keep_signed_in(reply: Response, person: sqlite3.Row, since: float) -> Response:
+    cookie = _signer("cookie").dumps([person["id"], person["session"], since])
+    reply.set_cookie("who", cookie, max_age=int(since + COOKIE_SECONDS - time.time()), httponly=True, samesite="lax", secure=https())
     return reply
 
 
@@ -229,7 +235,7 @@ FILE_PAGES = r"/api/file/\d+|/export\.csv(\?finished=1)?"
 @app.get("/login")
 def login(request: Request, t: str = "", to: str = "", db=Depends(database)):
     try:
-        person = _person(db, "link", t, LINK_SECONDS)
+        person, since = _person(db, "link", t, LINK_SECONDS)
     except HTTPException:
         try:
             signed_in(request, db)  # an old link, on a device that doesn't need one
@@ -237,7 +243,7 @@ def login(request: Request, t: str = "", to: str = "", db=Depends(database)):
             return _message(request, f"This link was already used, or is too old. {SIGN_IN}")
         person = None
     reply = RedirectResponse(to if re.fullmatch(FILE_PAGES, to) else "/", status_code=303)
-    return _keep_signed_in(reply, person) if person else reply
+    return _keep_signed_in(reply, person, since) if person else reply
 
 
 class Elsewhere(BaseModel):
@@ -245,9 +251,9 @@ class Elsewhere(BaseModel):
 
 
 @app.post("/api/elsewhere")
-def elsewhere(page: Elsewhere, viewer=Depends(signed_in)):
+def elsewhere(page: Elsewhere, request: Request, viewer=Depends(signed_in)):
     """The window inside Telegram can't save files, so they open in the phone's browser, signed in as the same person."""
-    return {"link": f"{login_link(viewer)}&to={quote(page.to)}"}
+    return {"link": f"{login_link(viewer, request.state.since)}&to={quote(page.to)}"}
 
 
 _signed_out = {}  # person: when. In memory, because what Telegram signed is only good for ten minutes
@@ -282,7 +288,7 @@ def open_in_telegram(sent: Proof, db=Depends(database)):
         person = account = None
     if not person:
         raise HTTPException(401, "The bot doesn't know you yet. Send it /start first." if account else "This has expired. Close it and tap Dashboard again.")
-    return _keep_signed_in(JSONResponse({"ok": True}), person)
+    return _keep_signed_in(JSONResponse({"ok": True}), person, time.time())
 
 
 @app.post("/logout")

@@ -1444,6 +1444,37 @@ def test_a_sign_in_link_lets_in_one_device(db):
     assert sorted(inside) == [303] + [401] * 7
 
 
+def test_nobody_stays_signed_in_longer_than_30_days(db, monkeypatch):
+    """A copied sign-in could otherwise renew itself for ever, by opening files "in the phone's browser"."""
+    now = time.time()
+    clock = lambda days: monkeypatch.setattr(web.time, "time", lambda: now + days * 24 * 3600)
+    ben = browser(db, "Ben")
+    clock(29)
+    answer = ben.post("/api/elsewhere", json={"to": "/export.csv"})
+    copy = TestClient(web.app, headers=BOARD)
+    assert copy.get(answer.json()["link"].removeprefix(web.base_url())).status_code == 200 and copy.get("/api/board").status_code == 200
+    kept = [one.cookies["who"] for one in (ben, copy)]
+    for days, status in ((29.9, 200), (30.1, 401)):
+        clock(days)
+        for cookie in kept:  # sent by hand, as a browser would drop it by itself
+            assert TestClient(web.app, headers=BOARD, cookies={"who": cookie}).get("/api/board").status_code == status, days
+
+
+def test_a_cookie_from_before_this_version_still_counts(db):
+    ben = who(db, "Ben")
+    old = web._signer("cookie").dumps([ben["id"], ben["session"]])
+    assert TestClient(web.app, headers=BOARD, cookies={"who": old}).get("/api/board").json()["me"]["name"] == "Ben"
+
+
+def test_a_sign_in_over_plain_http_ends_at_the_safe_address(db, monkeypatch):
+    """On the office Wi-Fi somebody could have copied it."""
+    ben, address = browser(db, "Ben").cookies["who"], link(db, "Ben")
+    for safe in ("https://board.test", " Https://board.test"):
+        monkeypatch.setenv("DASHBOARD_URL", safe)
+        client = TestClient(web.app, headers=BOARD, cookies={"who": ben})
+        assert client.get("/api/board").status_code == 401 and "too old" in client.get(address).text
+
+
 def test_strangers_cannot_write_errors_into_the_log(db, door, caplog):
     for name in ("a%3Cb", "a%7Cb", "%22", "x" * 300, "x" * 5000, "%00", "..%5C..%5C.env", "CON"):
         assert TestClient(web.app).get(f"/static/{name}").status_code == 404, name
