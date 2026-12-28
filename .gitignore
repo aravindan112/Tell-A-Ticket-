@@ -1,17 +1,25 @@
 # secrets
-.env
+.env*
+!.env.example
 .secret
+*.key
+*.pem
 
-# people, tickets and attachments
-people.csv
-tickets.db*
+# people, tickets, voice notes and attachments
+*.csv
+!people.example.csv
+*.db
+*.db-*
 backups/
 files/
-vocab.private.txt
-bot.log
+vocab.private*
+*.log
+*.oga
+*.ogg
 
 # tools
 .venv/
 .vscode/
+.claude/
 __pycache__/
 .pytest_cache/

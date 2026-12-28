@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1330 270" font-family="Segoe UI,system-ui,sans-serif" text-anchor="middle">
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#35f0a1"/></marker></defs>
+<rect width="1330" height="270" rx="10" fill="#050506"/>
+<path d="M14 87.0H164L178 101.0V183.0H14Z" fill="#0f1012" stroke="#41454c"/>
+<text x="96.0" y="130.0" font-size="19" font-weight="600" fill="#f3f4f6">Voice note</text>
+<text x="96.0" y="153.0" font-size="15.5" fill="#9ea3ab">or typed text</text>
+<path d="M198 87.0H348L362 101.0V183.0H198Z" fill="#0f1012" stroke="#41454c"/>
+<text x="280.0" y="130.0" font-size="19" font-weight="600" fill="#f3f4f6">Whisper</text>
+<text x="280.0" y="153.0" font-size="15.5" fill="#9ea3ab">speech to text</text>
+<path d="M178 135.0H196" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M382 87.0H532L546 101.0V183.0H382Z" fill="#0f1012" stroke="#41454c"/>
+<text x="464.0" y="130.0" font-size="19" font-weight="600" fill="#f3f4f6">Names and terms</text>
+<text x="464.0" y="153.0" font-size="15.5" fill="#9ea3ab">spelled right</text>
+<path d="M362 135.0H380" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M566 87.0H716L730 101.0V183.0H566Z" fill="#0f1012" stroke="#41454c"/>
+<text x="648.0" y="130.0" font-size="19" font-weight="600" fill="#f3f4f6">Qwen3 8B</text>
+<text x="648.0" y="153.0" font-size="15.5" fill="#9ea3ab">writes the ticket</text>
+<path d="M546 135.0H564" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M750 87.0H900L914 101.0V183.0H750Z" fill="#0f1012" stroke="#41454c"/>
+<text x="832.0" y="120.0" font-size="19" font-weight="600" fill="#f3f4f6">Code checks it</text>
+<text x="832.0" y="143.0" font-size="15.5" fill="#9ea3ab">dates, priority,</text>
+<text x="832.0" y="162.0" font-size="15.5" fill="#9ea3ab">lost or added words</text>
+<path d="M730 135.0H748" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M934 87.0H1084L1098 101.0V183.0H934Z" fill="#35f0a1" stroke="#35f0a1"/>
+<text x="1016.0" y="130.0" font-size="19" font-weight="600" fill="#03150d">You</text>
+<text x="1016.0" y="153.0" font-size="15.5" fill="#03150d">check and send</text>
+<path d="M914 135.0H932" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M1152 22H1302L1316 36V118H1152Z" fill="#0f1012" stroke="#41454c"/>
+<text x="1234.0" y="65" font-size="19" font-weight="600" fill="#f3f4f6">Telegram</text>
+<text x="1234.0" y="88" font-size="15.5" fill="#9ea3ab">the owner's chat</text>
+<path d="M1152 152H1302L1316 166V248H1152Z" fill="#0f1012" stroke="#41454c"/>
+<text x="1234.0" y="185" font-size="19" font-weight="600" fill="#f3f4f6">Dashboard</text>
+<text x="1234.0" y="208" font-size="15.5" fill="#9ea3ab">everyone allowed</text>
+<text x="1234.0" y="227" font-size="15.5" fill="#9ea3ab">to see it</text>
+<path d="M1098 127.0H1125.0V70.0H1150" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M1098 143.0H1125.0V200.0H1150" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M1234.0 121V149" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)" marker-start="url(#a)"/>
+</svg>
