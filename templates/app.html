@@ -5,36 +5,45 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{{ company }}</title>
 <link rel="icon" href="/static/icon.svg">
+<meta name="theme-color" content="#0b1c19">
+<link rel="preload" href="/static/rh-text.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/rh-display.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/app.js" defer></script>
 </head>
 <body>
 <svg hidden>
-  <symbol id="i-overview" viewBox="0 0 20 20"><path d="M3 11V3h6v8zM11 7V3h6v4zM11 17V9h6v8zM3 17v-4h6v4z"/></symbol>
-  <symbol id="i-board" viewBox="0 0 20 20"><path d="M3 3h4v14H3zM8.5 3h4v9h-4zM14 3h3v6h-3z"/></symbol>
-  <symbol id="i-list" viewBox="0 0 20 20"><path d="M7 5h10M7 10h10M7 15h10M3 5h.01M3 10h.01M3 15h.01"/></symbol>
-  <symbol id="i-finished" viewBox="0 0 20 20"><path d="M3.500 7v8.500a1.500 1.500 0 0 0 1.500 1.500h10a1.500 1.500 0 0 0 1.500-1.500V7M2.500 3.500h15V7h-15zM7.500 11.500l2 2 3.500-3.500"/></symbol>
-  <symbol id="i-people" viewBox="0 0 20 20"><path d="M7.5 9.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 17c0-3 2.500-5 5.500-5s5.500 2 5.500 5M13 3.800a3 3 0 0 1 0 5.400M15 12.500c1.900.700 3 2.300 3 4.500"/></symbol>
-  <symbol id="i-calendar" viewBox="0 0 20 20"><path d="M3 5h14v12H3zM3 9h14M7 3v4M13 3v4"/></symbol>
-  <symbol id="i-team" viewBox="0 0 20 20"><path d="M8 12l4-4M9 5.500l1.500-1.500a3.500 3.500 0 0 1 5 5L14 10.500M11 14.500 9.500 16a3.500 3.500 0 0 1-5-5L6 9.500"/></symbol>
-  <symbol id="i-filter" viewBox="0 0 20 20"><path d="M3 5h14M6 10h8M8.500 15h3"/></symbol>
-  <symbol id="i-bell" viewBox="0 0 20 20"><path d="M5 8a5 5 0 0 1 10 0v3.500l1.500 2.500h-13L5 11.500zM8.500 17h3"/></symbol>
-  <symbol id="i-send" viewBox="0 0 20 20"><path d="M3 10l14-6-5 13-3-5.500zM9 11.500L17 4"/></symbol>
-  <symbol id="i-clip" viewBox="0 0 20 20"><path d="M15.500 9.500l-6 6a3.500 3.500 0 0 1-5-5L11 4a2.400 2.400 0 0 1 3.400 3.400L8 13.800a1.200 1.200 0 0 1-1.700-1.700L12 6.500"/></symbol>
-  <symbol id="i-inbox" viewBox="0 0 20 20"><path d="M3 11l2.500-7h9L17 11v5H3zM3 11h4l1 2h4l1-2h4"/></symbol>
-  <symbol id="i-pulse" viewBox="0 0 20 20"><path d="M2 10h4l2.500-6 3.500 12 2.500-6H18"/></symbol>
-  <symbol id="i-plus" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></symbol>
-  <symbol id="i-search" viewBox="0 0 20 20"><path d="M9 14.500a5.500 5.500 0 1 0 0-11 5.500 5.500 0 0 0 0 11zM13 13l4 4"/></symbol>
-  <symbol id="i-theme" viewBox="0 0 20 20"><path d="M16.500 12A7 7 0 0 1 8 3.500 7 7 0 1 0 16.500 12z"/></symbol>
-  <symbol id="i-out" viewBox="0 0 20 20"><path d="M12 4H4v12h8M9 10h8M14 7l3 3-3 3"/></symbol>
-  <symbol id="i-clock" viewBox="0 0 20 20"><path d="M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM10 6v4l2.500 2"/></symbol>
-  <symbol id="i-stop" viewBox="0 0 20 20"><path d="M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM5.200 5.200l9.600 9.600"/></symbol>
-  <symbol id="i-check" viewBox="0 0 20 20"><path d="M4 10.500l4 4 8-9"/></symbol>
-  <symbol id="i-close" viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></symbol>
-  <symbol id="i-edit" viewBox="0 0 20 20"><path d="M4 16l.700-3.500L13 4.200l2.800 2.800-8.300 8.300z"/></symbol>
-  <symbol id="i-export" viewBox="0 0 20 20"><path d="M10 3v9M6.500 8.500L10 12l3.500-3.500M4 14v3h12v-3"/></symbol>
-  <symbol id="i-left" viewBox="0 0 20 20"><path d="M12 5l-5 5 5 5"/></symbol>
-  <symbol id="i-right" viewBox="0 0 20 20"><path d="M8 5l5 5-5 5"/></symbol>
+  <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="10" rx="2"/><rect x="13" y="11" width="8" height="10" rx="2"/><g opacity=".45"><rect x="13" y="3" width="8" height="6" rx="2"/><rect x="3" y="15" width="8" height="6" rx="2"/></g></symbol>
+  <symbol id="i-board" viewBox="0 0 24 24"><rect x="2.5" y="3" width="5.5" height="18" rx="1.8"/><rect x="9.3" y="3" width="5.5" height="12.5" rx="1.8"/><rect x="16.1" y="3" width="5.5" height="8" rx="1.8" opacity=".45"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><rect x="8.5" y="4" width="13" height="4" rx="1.6"/><rect x="8.5" y="10" width="13" height="4" rx="1.6"/><rect x="8.5" y="16" width="9" height="4" rx="1.6"/><g opacity=".45"><rect x="2.5" y="4" width="4" height="4" rx="1.3"/><rect x="2.5" y="10" width="4" height="4" rx="1.3"/><rect x="2.5" y="16" width="4" height="4" rx="1.3"/></g></symbol>
+  <symbol id="i-finished" viewBox="0 0 24 24"><path opacity=".4" d="M4 10h16v8.500a2.5 2.5 0 0 1-2.5 2.500h-11A2.5 2.5 0 0 1 4 18.500z"/><rect x="2.5" y="3" width="19" height="5.5" rx="1.6"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.6" d="M8.8 15.200l2.3 2.2 4.2-4.3"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4.3"/><path d="M1.5 20c0-4 3.3-6.3 7.5-6.300s7.5 2.3 7.5 6.300a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1z"/><g opacity=".45"><path d="M14.9 4a4.3 4.3 0 1 1 0 8 6.8 6.8 0 0 0 0-8z"/><path d="M16.8 13.800c3.3.4 5.7 2.5 5.7 6.200a1 1 0 0 1-1 1h-3.100c.5-3-.3-5.5-1.6-7.200z"/></g></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><path opacity=".4" d="M3 11.200h18V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M5 4.500h14a2 2 0 0 1 2 2v3.200H3V6.500a2 2 0 0 1 2-2z"/><rect x="6.3" y="2" width="3" height="5" rx="1.5"/><rect x="14.7" y="2" width="3" height="5" rx="1.5"/><rect x="13" y="14" width="4.8" height="4" rx="1.2"/></symbol>
+  <symbol id="i-team" viewBox="0 0 24 24"><rect opacity=".4" x="3" y="5" width="18" height="16.5" rx="2.5"/><rect x="8.8" y="2" width="6.4" height="5" rx="1.5"/><circle cx="12" cy="11.7" r="2.8"/><path d="M6.8 19c.4-2.7 2.5-4 5.2-4s4.8 1.3 5.2 4z"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8" d="M3.5 6h17M7 12h10M10 18h4"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M12 2.300a6.7 6.7 0 0 0-6.7 6.700v4l-1.9 3A1.3 1.3 0 0 0 4.5 18h15a1.3 1.3 0 0 0 1.1-2l-1.9-3V9A6.7 6.7 0 0 0 12 2.300z"/><path opacity=".5" d="M8.6 19.300h6.800a3.4 3.4 0 0 1-6.8 0z"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 2.3 9.700l7.5 3.200z"/><path opacity=".5" d="M22 2l-7.7 19.7-3.2-7.500z"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M20.3 11.300l-8.3 8.300a5.2 5.2 0 0 1-7.4-7.400l8.5-8.500a3.4 3.4 0 0 1 4.9 4.900l-8.3 8.200a1.7 1.7 0 0 1-2.4-2.400l7.2-7.2"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><path opacity=".4" d="M6.3 3h11.400L21.5 12H15.600l-1.3 2.600H9.700L8.4 12H2.500z"/><path d="M2.5 12h5.900l1.3 2.600h4.600l1.3-2.600h5.900v6.500a2.5 2.5 0 0 1-2.5 2.500H5a2.5 2.5 0 0 1-2.5-2.500z"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8" d="M2 12h4l3.5-8 4.8 16 3.2-8H22"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.4" d="M12 4.500v15M4.5 12h15"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" opacity=".25"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8" d="M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.500l5 5"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24"><circle opacity=".4" cx="12" cy="12" r="9.5"/><path d="M12 2.500a9.5 9.5 0 0 1 0 19z"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24"><path opacity=".4" d="M5 3h8v18H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8" d="M10 12h10.500M17 8l4 4-4 4"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle opacity=".35" cx="12" cy="12" r="10"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.9" d="M12 6.500V12l3.7 2.5"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><path opacity=".35" d="M7.9 2h8.200L22 7.900v8.200L16.1 22H7.900L2 16.100V7.900z"/><rect x="6" y="10" width="12" height="4" rx="1.3"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.6" d="M4.5 12.800l5 5L19.7 6.5"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5.5 5.500l13 13M18.5 5.500l-13 13"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path opacity=".4" d="M5.3 14.6 14.6 5.300l4.1 4.1-9.3 9.300z"/><path d="M16 3.900a2 2 0 0 1 2.8 0l1.3 1.300a2 2 0 0 1 0 2.800l-1.3 1.3-4.1-4.100z"/><path d="M3.5 20.500l1.5-5.6 4.1 4.100z"/></symbol>
+  <symbol id="i-export" viewBox="0 0 24 24"><path opacity=".4" d="M3.5 14H7v3.500h10V14h3.500v5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.9" d="M12 3v10M7.5 9l4.5 4.500L16.5 9"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.2" d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.2" d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6.5" cy="6.5" r="3.5"/><circle cx="17.5" cy="17.5" r="3.5"/><g opacity=".45"><circle cx="17.5" cy="6.5" r="3.5"/><circle cx="6.5" cy="17.5" r="3.5"/></g></symbol>
+  <symbol id="i-colours" viewBox="0 0 24 24"><path opacity=".4" d="M12 2s7.5 7.2 7.5 12.500a7.5 7.5 0 0 1-15 0C4.5 9.2 12 2 12 2z"/><path d="M12 2s7.5 7.2 7.5 12.500A7.5 7.5 0 0 1 12 22z"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path opacity=".35" d="M10.7 3.300a1.5 1.5 0 0 1 2.6 0l9 15.900a1.5 1.5 0 0 1-1.3 2.300H3a1.5 1.5 0 0 1-1.3-2.300z"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M12 9.500v4"/><circle cx="12" cy="17.8" r="1.7"/></symbol>
+  <symbol id="i-flag" viewBox="0 0 24 24"><path opacity=".45" d="M8 4h12.500l-3.2 4.7 3.2 4.800H8z"/><rect x="4" y="2.3" width="3.2" height="19.5" rx="1.6"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M11.3 2.700a1.5 1.5 0 0 1 1.4 0L22 7.600l-9.3 5a1.5 1.5 0 0 1-1.4 0L2 7.600z"/><path opacity=".45" d="M4.6 11.2 2 12.600l9.3 5a1.5 1.5 0 0 0 1.4 0l9.3-5-2.6-1.4-6.7 3.600a1.5 1.5 0 0 1-1.4 0z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.8"/><path opacity=".5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.7" d="M12 2v1.500M12 20.500V22M2 12h1.500M20.5 12H22M5 5l1 1M18 18l1 1M5 19l1-1M18 6l1-1"/></symbol>
 </svg>
 <aside id="side"></aside>
 <button id="bell" class="btn icon" type="button" aria-haspopup="dialog" hidden><svg class="i" aria-hidden="true"><use href="#i-bell"/></svg><span class="count num" hidden></span></button>
@@ -42,6 +51,8 @@
 <dialog id="panel" class="panel" tabindex="-1"></dialog>
 <dialog id="form" class="modal"></dialog>
 <dialog id="news" class="modal"></dialog>
+<dialog id="more" class="modal"></dialog>
+<dialog id="find" class="modal"></dialog>
 <dialog id="sure" class="modal"></dialog>
 <dialog id="picture"></dialog>
 <div id="tip" role="tooltip" hidden></div>

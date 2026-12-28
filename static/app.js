@@ -2,7 +2,7 @@
 // Work board. The server decides what this person may see; this file only draws it.
 
 const LABELS = { new: "No owner", assigned: "To do", in_progress: "In progress", blocked: "Blocked", done: "Done", cancelled: "Cancelled" };
-const TONES = { new: "var(--soft)", assigned: "var(--blue)", in_progress: "var(--power)", blocked: "var(--copper)", done: "var(--power)", cancelled: "var(--soft)" };
+const TONES = { new: "var(--soft)", assigned: "var(--todo)", in_progress: "var(--doing)", blocked: "var(--stuck)", done: "var(--done)", cancelled: "var(--soft)" };
 const PRIORITY = { P0: "Critical", P1: "High", P2: "Medium", P3: "Low" };
 const ROLES = { "": "Engineer", manager: "Project manager", admin: "Admin" };
 const OPEN = ["new", "assigned", "in_progress", "blocked"];
@@ -137,7 +137,7 @@ const ready = (ticket) => isOpen(ticket) && ticket.parts?.done > 0 && ticket.par
 /** One tap to close it, for those who may. It stands on cards that react to a press themselves. */
 function closing(ticket) {
   const alone = (event) => event.stopPropagation();
-  return ready(ticket) && mayMove(ticket, "done") && h("button.btn.main", { "data-id": `close-${ticket.id}`, onpointerdown: alone, onkeydown: alone, onclick: (event) => (alone(event), changeStatus(ticket, "done")) }, icon("check"), "Move to Done");
+  return ready(ticket) && mayMove(ticket, "done") && h("button.btn.go", { "data-id": `close-${ticket.id}`, onpointerdown: alone, onkeydown: alone, onclick: (event) => (alone(event), changeStatus(ticket, "done")) }, icon("check"), "Move to Done");
 }
 
 function progress(ticket) {
@@ -166,7 +166,7 @@ function ago(iso) {
 /** "5 min ago", kept right by the clock at the end of this file. */
 const since = (iso) => h("time", { "data-at": iso }, ago(iso));
 
-const TINTS = ["#0a8272", "#4a68b8", "#b1541a", "#2f7f9e", "#7a5fa8", "#5d7d2c"];
+const TINTS = ["#00796a", "#2f5fd0", "#b04a12", "#1f7396", "#7d4fb0", "#4f6f1f"];
 
 const initials = (name) => name.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase();
 /** One person in a menu. The face is drawn by the style sheet, so a phone's own list shows only the words. */
@@ -231,12 +231,14 @@ function setFilter(changes, replace) {
   else location.hash = address.slice(1);
 }
 
+const textOf = (ticket) => `#${ticket.id} ${ticket.number} ${ticket.title} ${ticket.details} ${ticket.project} ${ticket.owner ? nameOf(ticket.owner) : ""}`.toLowerCase();
+
 function shown() {
   const { q = "", owner, project, priority, due, raised, when } = place();
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
   const week = isoDay(addDays(monday(today()), 6)), from = { week: isoDay(monday(today())), month: `${data.today.slice(0, 7)}-01`, year: `${data.today.slice(0, 4)}-01-01` }[when];
   return inView().filter((ticket) => {
-    const text = `#${ticket.id} ${ticket.number} ${ticket.title} ${ticket.details} ${ticket.project} ${ticket.owner ? nameOf(ticket.owner) : ""}`.toLowerCase();
+    const text = textOf(ticket);
     return (
       words.every((word) => text.includes(word)) &&
       (!owner || String(ticket.owner ?? "none") === owner) &&
@@ -276,7 +278,7 @@ function filterBar(log = false) {
 }
 
 function heading(title, ...extra) {
-  return h(".top", h("h1", title), extra, h("button.btn.main.wide", { onclick: () => openForm() }, icon("plus"), "New ticket"));
+  return h(".top", h("h1", title), extra);
 }
 
 // --- the start page: one for each level --------------------------------------
@@ -285,13 +287,40 @@ function overview() {
   return data.me.admin ? everything() : !data.me.raises ? myWork() : [viewSwitch(), ...(place().all ? everything() : myRequests())];
 }
 
-function hero(summary, slim) {
-  const hour = new Date().getHours(), surface = h("canvas", { "aria-hidden": "true" });
-  membrane(surface);
-  return h("header.hero.rise", { class: slim ? "slim" : "" }, surface, h("div",
+/** `all`: the tickets to draw week by week. An engineer's banner has the drumhead instead. */
+function hero(summary, all) {
+  const hour = new Date().getHours(), surface = all ? null : h("canvas", { "aria-hidden": "true" });
+  if (surface) membrane(surface);
+  return h("header.hero.rise", { class: all ? "" : "slim" }, surface, h("div",
     h("p.date", today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })),
-    h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`), h("p", summary),
-    h("button.btn.wide", { onclick: () => openForm() }, icon("plus"), "New ticket")));
+    h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`), h("p", summary)), all && scope(all));
+}
+
+/** A smooth line through the points that never swings past them, so it shows no number that isn't there. */
+function curve(points) {
+  const step = points[1][0] - points[0][0], rise = points.slice(1).map(([, y], i) => y - points[i][1]);
+  const lean = points.map((_, i) => (i === 0 ? rise[0] : i === rise.length ? rise[i - 1] : rise[i - 1] * rise[i] <= 0 ? 0 : (2 * rise[i - 1] * rise[i]) / (rise[i - 1] + rise[i])));
+  return points.slice(1).map(([x, y], i) => `C${x - (2 * step) / 3} ${points[i][1] + lean[i] / 3} ${x - step / 3} ${y - lean[i + 1] / 3} ${x} ${y}`);
+}
+
+/** Raised and finished in each of the last eight weeks. The dashes lead to this week, which isn't over. */
+function scope(all) {
+  const first = addDays(monday(today()), -49), weeks = Array.from({ length: 8 }, (_, i) => {
+    const from = isoDay(addDays(first, i * 7)), to = isoDay(addDays(first, i * 7 + 6)), within = (iso) => iso && iso.slice(0, 10) >= from && iso.slice(0, 10) <= to;
+    return { from, name: i === 7 ? "This week" : shortDate(from), raised: all.filter((ticket) => within(ticket.created)).length, finished: all.filter((ticket) => ticket.status === "done" && within(ticket.done)).length };
+  });
+  const most = Math.max(...weeks.flatMap((week) => [week.raised, week.finished]), 4), high = (value) => 92 - (80 * value) / most, across = (i) => 6.25 + i * 12.5;
+  const line = (key, tone, fill) => {
+    const points = weeks.map((week, i) => [across(i), high(week[key])]), parts = curve(points), start = `M${points[0]}`, last = points[6];
+    return [fill && ["path", { d: `${start}${parts.slice(0, 6).join("")}V100H${points[0][0]}Z`, style: `fill:color-mix(in srgb,${tone} 20%,transparent)` }],
+      ["path", { d: start + parts.slice(0, 6).join(""), style: `stroke:${tone}` }], ["path", { class: "now", d: `M${last}${parts[6]}`, style: `stroke:${tone}` }]].filter(Boolean);
+  };
+  const now = weeks[7], dot = (key, tone) => h("i.dot", { style: { left: `${across(7)}%`, top: `${high(now[key])}%`, "--tone": tone } });
+  return h(".scope", h(".keys", h("span", { style: { "--tone": "var(--second)" } }, `${now.raised} raised this week`), h("span", { style: { "--tone": "var(--mark)" } }, `${now.finished} finished`)),
+    h(".glass", { "aria-hidden": "true" }, drawing("0 0 100 100", "", [...line("finished", "var(--mark)", true), ...line("raised", "var(--second)")]), h("span.most", String(most)), dot("raised", "var(--second)"), dot("finished", "var(--mark)"),
+      weeks.map((week, i) => h(".week", { style: { left: `${across(i)}%` }, "data-tip": `${i === 7 ? "This week so far" : `Week of ${week.name}`}\nRaised: ${week.raised}\nFinished: ${week.finished}` }))),
+    h(".dates", { "aria-hidden": "true" }, weeks.map((week, i) => h("span", { style: { left: `${across(i)}%` } }, week.name))),
+    h("table.unseen", h("caption", "Raised and finished each week"), h("tr", h("th", "Week of"), h("th", "Raised"), h("th", "Finished")), weeks.map((week) => h("tr", h("td", week.name), h("td", String(week.raised)), h("td", String(week.finished))))));
 }
 
 /** The numbers the start pages share. Subtickets stand behind their main ticket. */
@@ -309,41 +338,43 @@ function inWords({ open, late, blocked }) {
   return blocked.length ? `Nothing is overdue. ${plural(blocked.length, "ticket")} blocked.` : `${plural(open.length, "ticket")} open, none late or blocked.`;
 }
 
-const tile = (n, tone, symbol, label, value, click) =>
-  h("button.tile.rise", { style: { "--n": n, "--tone": tone }, onclick: click }, h("span.badge", icon(symbol)), h("b", { "data-count": value }, String(value)), h("span.soft", label));
+const tile = (n, status, symbol, label, value, note, click) =>
+  h("button.tile.rise", { class: status === "late" && value ? "hot" : "", style: { "--n": n, "--tone": `var(--${status})` }, onclick: click },
+    h("span.badge", icon(symbol)), h("b.num", { "data-count": value }, String(value)), h("span.name", label), h("span.small.soft.cut", note));
 
-function tiles({ open, late, blocked, thisWeek }) {
+function tiles({ all, open, late, blocked, thisWeek }) {
+  const going = open.filter((ticket) => ticket.status === "in_progress"), busy = new Set(going.map((ticket) => ticket.owner)).size, waiting = open.filter((ticket) => ["new", "assigned"].includes(ticket.status)).length;
+  const from = isoDay(addDays(monday(today()), -7)), to = isoDay(monday(today())), before = all.filter((ticket) => ticket.status === "done" && ticket.done >= from && ticket.done < to).length;
   return h("section.tiles", { "aria-label": "Totals" },
-    tile(1, "var(--blue)", "inbox", "Open", open.length, () => go("board")),
-    tile(2, "var(--power)", "pulse", "In progress", open.filter((ticket) => ticket.status === "in_progress").length, () => go("board")),
-    tile(3, "var(--copper)", "stop", "Blocked", blocked.length, () => go("board")),
-    tile(4, "var(--late)", "clock", "Overdue", late.length, () => go("list", { due: "late" })),
-    tile(5, "var(--power)", "check", "Finished this week", thisWeek.length, () => go("finished", { when: "week" })));
+    tile(1, "todo", "inbox", "Open", open.length, waiting ? `${waiting} not started` : "All started", () => go("board")),
+    tile(2, "doing", "pulse", "In progress", going.length, busy ? `${busy} ${busy === 1 ? "person" : "people"} on it` : "Nobody has started", () => go("board")),
+    tile(3, "stuck", "stop", "Blocked", blocked.length, blocked.length ? blocked[0].reason || blocked[0].title : "Nothing is stuck", () => go("board")),
+    tile(4, "late", "clock", "Overdue", late.length, late.length ? `Oldest ${plural(Math.max(...late.map((ticket) => daysSince(ticket.due))), "day")} late` : "All on time", () => go("list", { due: "late" })),
+    tile(5, "done", "check", "Finished this week", thisWeek.length, `${before} last week`, () => go("finished", { when: "week" })));
 }
 
 /** Admin: everything, what needs a decision first. */
 function everything() {
   const sums = totals(), { all, every, late, blocked } = sums, finish = every.filter(ready).sort(byUrgency), desk = openOnes(data.first).filter((ticket) => !ready(ticket));
   const urgent = [...new Set([...outer(every.filter((ticket) => !ticket.owner)), ...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || ticket.priority === "P0"))])].filter((ticket) => !ready(ticket)).slice(0, 8);
-  return [hero(inWords(sums)), tiles(sums),
+  return [hero(inWords(sums), sums.all), tiles(sums),
     h(".two",
       h(".stack",
-        finish.length > 0 && h("section.box.rise.ready", { "aria-label": "Ready to close", style: { "--n": 3 } }, h("header", h("h2", "Ready to close"), h("span.small", "every subticket is done")),
+        finish.length > 0 && h("section.box.rise.ready", { "aria-label": "Ready to close", style: { "--n": 3 } }, h("header", icon("flag"), h("h2", "Ready to close"), h("span.small", "every subticket is done")),
           finish.map((ticket) => h(".closing", ticketLine(ticket), closing(ticket)))),
         desk.length > 0 && box("On my desk", 4, h("span.small.soft", "yours to do or to hand on"), desk.slice(0, 5).map((ticket) => ticketLine(ticket, true))),
-        box("Needs attention", 5, null, urgent.length ? urgent.map((ticket) => ticketLine(ticket)) : h("p.soft", "Nothing late, blocked or due today.")),
-        weekChart(all)),
+        box("Needs attention", 5, null, urgent.length ? urgent.map((ticket) => ticketLine(ticket)) : h("p.soft", "Nothing late, blocked or due today."))),
       h(".stack", todayBox(),
         box("Workload", 6, h("a.small", { href: "#/people" }, "Everyone"), legend(), workloadRows(busiest().slice(0, 8))),
-        projectBox(all),
-        data.recent.length > 0 && box("Latest activity", 8, null, activity(6))))];
+        projectBox(all))),
+    data.recent.length > 0 && box("Latest activity", 8, null, h(".feed", activity(6)))];
 }
 
 /** Project manager: what they asked for, by program, and how far it is. */
 function myRequests() {
   const sums = totals(), week = new Set(sums.thisWeek), shown = sums.all.filter((ticket) => isOpen(ticket) || week.has(ticket));
   const codes = [...new Set(shown.map((ticket) => ticket.project))].sort((a, b) => !a - !b || a.localeCompare(b));
-  return [hero(inWords(sums)), tiles(sums),
+  return [hero(inWords(sums), sums.all), tiles(sums),
     !shown.length && h("section.box.rise", h("p.soft", "You have nothing open. Send the bot a voice note, or tap New ticket.")),
     h(".two", codes.map((code, n) => {
       const mine = shown.filter((ticket) => ticket.project === code).sort((a, b) => isOpen(b) - isOpen(a) || byUrgency(a, b));
@@ -354,7 +385,7 @@ function myRequests() {
 /** Engineer: only their own tickets, in the order the bot's morning message has too, each with its next step. */
 function myWork() {
   const sums = totals(), first = openOnes(data.first), waits = sums.open.filter((ticket) => !data.first.includes(ticket.id));
-  return [hero(inWords(sums), true),
+  return [hero(inWords(sums)),
     h("section", { "aria-label": "What to do, the most important first" },
       h(".top", h("h2", "Do these in this order"), h("span.small.soft", `${sums.thisWeek.length} finished this week`)),
       h(".jobs", [...first, ...waits].map(job)),
@@ -369,13 +400,14 @@ function job(ticket, n) {
     h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
       h("span.row", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), newMark(ticket.id)), h("b", ticket.title),
       h("span.small.soft", ticket.self ? "Added by you" : `From ${nameOf(ticket.requester)}`, ticket.status === "blocked" && `, waiting on: ${ticket.reason || "no reason given yet"}`), progress(ticket)),
-    h(".act", h("button.btn.main", { "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, icon(next === "done" ? "check" : "pulse"), step),
-      ticket.status !== "blocked" && h("button.btn", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, icon("stop"), "Blocked")));
+    h(".act", h("button.btn", { class: next === "done" ? "go" : "main", "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, icon(next === "done" ? "check" : "pulse"), step),
+      ticket.status !== "blocked" && h("button.btn.stop", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, icon("stop"), "Blocked")));
 }
 
 /** Without what was finished on this page a moment ago, before the server's next answer. */
 const openOnes = (ids) => ids.map((id) => data.tickets.find((ticket) => ticket.id === id)).filter((ticket) => ticket && isOpen(ticket));
-const box = (title, n, extra, ...inside) => h("section.box.rise", { style: { "--n": n } }, h("header", h("h2", title), extra), inside);
+const SIGNS = { "On my desk": "inbox", "Needs attention": "alert", Today: "sun", Workload: "people", "Latest activity": "pulse" }; // the rest are programs
+const box = (title, n, extra, ...inside) => h("section.box.rise", { style: { "--n": n } }, h("header", icon(SIGNS[title] || "layers"), h("h2", title), extra), inside);
 const activity = (most) => data.recent.filter((line) => inView().some((ticket) => ticket.id === line.ticket)).slice(0, most).map((line) => h("button.item", { onclick: () => openTicket(line.ticket) }, face(line.who),
   h("span.grow", h(".cut", h("b", nameOf(line.who)), " ", line.kind === "comment" ? `said: ${line.text}` : line.text), h("span.small.soft", `${numberOf(line.ticket)}, `, since(line.at)))));
 
@@ -407,26 +439,8 @@ function projectBox(all) {
     h("button.person.code", { onclick: () => go("board", { project: code }), "data-tip": `${open.length} open, ${done} of ${all} finished` },
       h("span.chip.code", code),
       h("span.levels", [...Object.keys(PRIORITY), null].map((level) => { const count = open.filter((ticket) => (ticket.priority || null) === level).length; return count > 0 && h("span.tag", h("span", { class: level || "" }, `${level || "Not set"} × ${count}`)); }), !open.length && h("span.small.soft", "All finished")),
-      h("span.num.small", `${done} of ${all} done`))),
+      h("span.num.small", `${done} of ${all} done`, h("span.meter", { "aria-hidden": "true" }, h("i", { style: { width: `${(100 * done) / all}%` } }))))),
     over > 0 && h("a.small.last", { href: `#/finished${place().all ? "?all=1" : ""}` }, plural(over, "finished program")));
-}
-
-function weekChart(all) {
-  const first = addDays(monday(today()), -49);
-  const weeks = Array.from({ length: 8 }, (_, i) => {
-    const from = isoDay(addDays(first, i * 7)), to = isoDay(addDays(first, i * 7 + 6)), within = (iso) => iso && iso.slice(0, 10) >= from && iso.slice(0, 10) <= to;
-    return { from, raised: all.filter((ticket) => within(ticket.created)).length, finished: all.filter((ticket) => ticket.status === "done" && within(ticket.done)).length };
-  });
-  const most = Math.max(...weeks.flatMap((week) => [week.raised, week.finished]), 1);
-  const step = [1, 2, 5, 10, 20, 50, 100, 200, 500].find((size) => most / size <= 4) || Math.ceil(most / 4), top = Math.ceil(most / step) * step;
-  const bar = (value, tone) => h("i", { style: { height: `${(100 * value) / top}%`, "--tone": tone } });
-  return h("section.box.rise", { style: { "--n": 6 } },
-    h("header", h("h2", "Raised and finished each week"), h(".legend", { style: { "margin-left": "auto" } }, h("span", { style: { "--tone": "var(--blue)" } }, "Raised"), h("span", { style: { "--tone": "var(--power)" } }, "Finished"))),
-    h(".chart", Array.from({ length: top / step }, (_, i) => h(".line", { style: { bottom: `${(100 * (i + 1) * step) / top}%` } }, h("span", String((i + 1) * step)))),
-      weeks.map((week, n) => h(".week", { tabindex: 0, style: { "--n": n }, "data-tip": `Week of ${shortDate(week.from)}\nRaised: ${week.raised}\nFinished: ${week.finished}` },
-        bar(week.raised, "var(--blue)"), bar(week.finished, "var(--power)"), h("span", shortDate(week.from))))),
-    h("details.table", h("summary", "Show as a table"), h("table", h("tr", h("th", "Week of"), h("th", "Raised"), h("th", "Finished")),
-      weeks.map((week) => h("tr", h("td", shortDate(week.from)), h("td.num", String(week.raised)), h("td.num", String(week.finished)))))));
 }
 
 // --- board ------------------------------------------------------------------
@@ -444,7 +458,7 @@ function board() {
       const inLane = tickets.filter((ticket) => ticket.status === status).sort(status === "done" ? (a, b) => b.done.localeCompare(a.done) : byUrgency);
       const visible = status === "done" ? inLane.slice(0, DONE_SHOWN) : inLane;
       return h("section.lane", { "data-status": status, style: { "--tone": TONES[status] }, "aria-label": LABELS[status] },
-        h("header", LABELS[status], h("span.chip.num", String(inLane.length))),
+        h("header", LABELS[status], h("span.num", String(inLane.length))),
         visible.map((ticket, n) => card(ticket, n)),
         !inLane.length && h("p.small.soft", "Nothing here"),
         status === "done" && (inLane.length > visible.length || found.some(filed)) && h("button.btn", { "data-id": "older", onclick: () => go("finished", { q, owner, project }) }, icon("finished"), "Finished earlier"));
@@ -560,7 +574,7 @@ async function changeStatus(ticket, status, from) {
 function burst(box) {
   if (!box || calm.matches) return;
   for (let i = 0; i < 26; i++) {
-    const angle = Math.random() * 2 * Math.PI, far = 60 + Math.random() * 110, dot = h("i.spark", { style: { left: `${box.left + box.width / 2}px`, top: `${box.top + box.height / 2}px`, "--tone": ["var(--power)", "var(--copper)", "var(--blue)"][i % 3] } });
+    const angle = Math.random() * 2 * Math.PI, far = 60 + Math.random() * 110, dot = h("i.spark", { style: { left: `${box.left + box.width / 2}px`, top: `${box.top + box.height / 2}px`, "--tone": ["var(--done)", "var(--stuck)", "var(--mark)"][i % 3] } });
     (document.querySelector("dialog[open]") || document.body).append(dot);
     dot.animate([{ translate: "0 0", scale: 1 }, { translate: `${far * Math.cos(angle)}px ${far * Math.sin(angle)}px`, scale: 1, opacity: 1, offset: 0.6 }, { translate: `${far * 1.1 * Math.cos(angle)}px ${far * Math.sin(angle) + 50}px`, scale: 0, opacity: 0 }],
       { duration: 700 + Math.random() * 300, easing: "cubic-bezier(.1,.8,.3,1)" }).onfinish = () => dot.remove();
@@ -697,7 +711,7 @@ function calendar() {
         const iso = isoDay(date), due = tickets.filter((ticket) => ticket.due === iso).sort(byUrgency);
         return h(".day", { class: `${date.getMonth() !== month.getMonth() ? "out" : ""} ${iso === data.today ? "today" : ""} ${due.length || iso === data.today ? "" : "free"}` },
           h("span", h("span.day-name", `${date.toLocaleDateString("en-IN", { weekday: "short" })} `), String(date.getDate())),
-          due.map((ticket, i) => h("button.due.cut", { hidden: due.length > 5 && i > 3, style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status] }, "data-tip": `${ticket.number} ${ticket.title}\n${ticket.owner ? nameOf(ticket.owner) : "Nobody yet"}, ${isLate(ticket) ? "overdue" : LABELS[ticket.status].toLowerCase()}`, onclick: () => openTicket(ticket.id) }, ticket.title)),
+          due.map((ticket, i) => h("button.due.cut", { class: isOpen(ticket) ? "" : "closed", hidden: due.length > 5 && i > 3, style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status] }, "data-tip": `${ticket.number} ${ticket.title}\n${ticket.owner ? nameOf(ticket.owner) : "Nobody yet"}, ${isLate(ticket) ? "overdue" : LABELS[ticket.status].toLowerCase()}`, onclick: () => openTicket(ticket.id) }, ticket.title)),
           due.length > 5 && h("button.more", { onclick: (event) => { event.target.parentNode.querySelectorAll(".due").forEach((ticket) => (ticket.hidden = false)); event.target.remove(); } }, `${due.length - 4} more`));
       }))];
 }
@@ -847,12 +861,12 @@ async function openTicket(id) {
     delete panel.dataset.shown; // what was refused goes back to what it was
     refreshPanel();
   };
-  const inside = h(".inside",
+  const inside = h(".inside", h(".head",
     h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, partOf(ticket)) : idOf(ticket), !ticket.may_write && h("span.chip", "Read only"), !quick && tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
       ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"), h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
     h("h1", ticket.title),
-    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": status === "blocked" ? "var(--copper)" : status === "assigned" ? "var(--blue)" : "var(--power)" },
-      onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status]))),
+    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": `var(--lamp-${status})` },
+      onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status])))),
     ready(ticket) && h("p.note.good", "Every subticket is done.", mayMove(ticket, "done") ? " Have a look, then move it to Done." : ""),
     ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
     ticket.undelivered && h("p.note", ticket.undelivered === "blocked" ? `Telegram refused this message, most likely because ${nameOf(ticket.owner)} has blocked the bot. Please tell them yourself.`
@@ -1072,19 +1086,91 @@ const viewName = (view, short) => (view === "overview" && !data.me.raises ? (sho
 
 function sideBar(view) {
   const open = outer(data.tickets.filter((ticket) => isOpen(ticket) && (!reader() || own(ticket)))).length;
-  const traces = [30, 62, 94, 150, 182].map((x, i) => ["path", { d: `M${x} 400V${200 + i * 26}l${i % 2 ? -26 : 26} -30V${40 + i * 22}` }]);
-  const pads = [30, 62, 94, 150, 182].map((x, i) => ["circle", { cx: x + (i % 2 ? -26 : 26), cy: 36 + i * 22, r: 5 }]);
+  const lines = [30, 62, 94, 158, 194].map((x, i) => `M${x} 400V${200 + i * 26}l${i % 2 ? -26 : 26} -30V${40 + i * 22}`);
+  const traces = [...lines.map((d) => ["path", { d }]), ...lines.slice(1, 4).map((d, i) => ["path", { d, class: "signal", style: `--n:${i}` }])];
+  const pads = [30, 62, 94, 158, 194].map((x, i) => ["circle", { cx: x + (i % 2 ? -26 : 26), cy: 36 + i * 22, r: 5 }]);
+  const waiting = data.asking > 0 && h("span.chip.count.num", { "data-tip": "Waiting for approval" }, String(data.asking));
   $("side").replaceChildren(...[
-    drawing("0 0 224 400", "traces", [...traces, ...pads]),
+    drawing("0 0 248 400", "traces", [...traces, ...pads]),
     h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),
-    h("nav", { "aria-label": "Pages" }, Object.entries(VIEWS).filter(([key]) => mayOpen(key)).map(([key]) =>
-      h("button.nav", { "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": viewName(key) + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", viewName(key)), h("span.short", viewName(key, true)), key === "board" && h("span.count.num", String(open)), key === "team" && data.asking > 0 && h("span.chip.blocked.count.num", { "data-tip": "Waiting for approval" }, String(data.asking))))),
-    h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", ROLES[data.me.role])),
-      h("button", { onclick: () => { const dark = document.documentElement.dataset.theme !== "dark"; setTheme(dark ? "dark" : "light"); localStorage.theme = dark ? "dark" : "light"; }, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
-      h("button", { onclick: async () => (await send("/logout", "POST", {})) && location.reload(), "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))),
-    view !== "team" && h("button.float", { onclick: () => openForm() }, icon("plus"), "New ticket")].filter(Boolean));
+    h("button.btn.new", { "data-id": "new", "aria-label": "New ticket", onclick: () => openForm() }, icon("plus"), h("span", "New ticket")),
+    h("button.seek", { "data-id": "seek", "aria-label": "Find anything", onclick: openFind }, icon("search"), h("span", "Find anything"), h("kbd", "Ctrl K")),
+    h("nav", { "aria-label": "Pages" }, pages().map((key) =>
+      h("button.nav", { class: underThumb().includes(key) ? "" : "extra", "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": viewName(key) + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", viewName(key)), h("span.short", viewName(key, true)), key === "board" && h("span.count.num", String(open)), key === "team" && waiting)),
+      h("button.btn.float", { "data-id": "plus", "aria-label": "New ticket", onclick: () => openForm() }, icon("plus")),
+      h("button.nav.menu", { "data-id": "nav-more", "aria-haspopup": "dialog", "aria-current": underThumb().includes(view) ? undefined : "true", onclick: openMore }, icon("more"), h("span.short", "More"), waiting && waiting.cloneNode(true))),
+    h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", ROLES[data.me.role])), h(".tools",
+      h("button", { "data-id": "colours", onclick: openMore, "aria-label": "Colours", "data-tip": "Colours" }, icon("colours")),
+      h("button", { "data-id": "theme", onclick: turnLight, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
+      h("button", { "data-id": "out", onclick: signOut, "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))))]);
 }
 
+const pages = () => Object.keys(VIEWS).filter(mayOpen);
+const underThumb = () => ["overview", "board", data.me.raises ? "list" : "calendar"]; // on a phone; the others are under More
+const signOut = async () => (await send("/logout", "POST", {})) && location.reload();
+
+// --- find anything: pages, tickets, programs and people, all from one box ----
+
+/** What fits the words, the closest first. Only what this person may see is on this page at all. */
+function hits(q) {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean), fits = (text) => words.every((word) => text.toLowerCase().includes(word)), all = reader() ? { all: "1" } : {};
+  const live = new Set(data.tickets.map((ticket) => ticket.id)), tickets = words.length ? [...data.tickets, ...(older || []).filter((ticket) => !live.has(ticket.id))].filter((ticket) => words.every((word) => textOf(ticket).includes(word))) : [];
+  const far = (ticket) => ([String(ticket.id), ticket.number.toLowerCase()].includes(words.join(" ").replace("#", "")) ? 0 : fits(ticket.title) ? 1 : 2) + (isOpen(ticket) ? 0 : 0.5);
+  return [
+    ...tickets.sort((a, b) => far(a) - far(b) || byUrgency(a, b)).slice(0, 7).map((ticket) => ({ open: () => openTicket(ticket.id), show: [face(ticket.owner), h("span.grow.cut", ticket.title), idOf(ticket), statusChip(ticket.status)] })),
+    ...(words.length ? data.projects.filter(fits).slice(0, 3).map((code) => ({ open: () => go("board", { project: code, ...all }), show: [icon("layers"), h("span.grow", code), h("span.small.soft", "Program")] })) : []),
+    ...(words.length && data.me.raises ? data.people.filter((someone) => someone.active && fits(someone.name)).slice(0, 4).map((someone) => ({ open: () => go("board", { owner: someone.id, ...all }), show: [face(someone.id), h("span.grow", someone.name), h("span.small.soft", "Their tickets")] })) : []),
+    ...pages().filter((key) => fits(viewName(key))).map((key) => ({ open: () => go(key), show: [icon(key), h("span.grow", viewName(key)), h("span.small.soft", "Page")] })),
+    ...(fits("New ticket") ? [{ open: () => openForm(), show: [icon("plus"), h("span.grow", "New ticket"), h("kbd", "C")] }] : []),
+  ];
+}
+
+function openFind() {
+  const box = $("find"), list = h(".hits", { id: "hits", role: "listbox", "aria-label": "Results" });
+  let found = [], at = 0;
+  const pick = (one) => (box.close(), one?.open());
+  const mark = (to) => {
+    at = Math.max(0, Math.min(found.length - 1, to));
+    [...list.children].forEach((row, i) => row.setAttribute("aria-selected", String(i === at)));
+    list.children[at]?.scrollIntoView({ block: "nearest" });
+    input.setAttribute("aria-activedescendant", `hit-${at}`);
+  };
+  const fill = () => {
+    found = hits(input.value);
+    list.replaceChildren(...(found.length ? found.map((one, i) => h("button.hit", { id: `hit-${i}`, role: "option", tabindex: -1, onclick: () => pick(one), onpointermove: () => at !== i && mark(i) }, one.show)) : [h("p.empty", { style: { padding: "18px" } }, "Nothing matches that.")]));
+    if (found.length) mark(0);
+  };
+  const input = h("input", { name: "find", type: "search", autocomplete: "off", placeholder: "A ticket, a number, a program or a person", "aria-label": "Find anything", role: "combobox", "aria-expanded": "true", "aria-controls": "hits", oninput: fill,
+    onkeydown: (event) => {
+      const by = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      if (by) event.preventDefault(), mark(at + by);
+      if (event.key === "Enter") event.preventDefault(), pick(found[at]);
+      if (event.key === "Escape") event.preventDefault(), box.close(); // a search field would only empty itself
+    } });
+  present(box, "Find anything", h(".inside", h(".search", icon("search"), input), list));
+  fill();
+  input.focus();
+  if (!older) loadOlder().then(() => box.open && fill());
+}
+
+// --- look: light or dark and the colours, kept on this device ---------------
+
+const SCHEMES = { teal: ["Teal", "#0b1c19", "#2fd6b8"], cobalt: ["Cobalt", "#0f1735", "#93acff"], plum: ["Plum", "#26101d", "#ff9fce"], graphite: ["Graphite", "#15181b", "#f3f5f4"] };
+
+function openMore() {
+  const light = (name, text) => h("button", { "aria-pressed": String(document.documentElement.dataset.theme === name), onclick: () => (keepTheme(name), openMore()) }, text);
+  present($("more"), "More", h(".inside", h(".row", h("h1.grow", matchMedia("(max-width:860px)").matches ? "More" : "Look and feel"), h("button.btn.icon", { "aria-label": "Close", onclick: () => $("more").close() }, icon("close"))),
+    h(".pages", pages().filter((key) => !underThumb().includes(key)).map((key) => h("button.btn", { "data-id": `go-${key}`, onclick: () => ($("more").close(), go(key)) }, icon(key), viewName(key), key === "team" && data.asking > 0 && h("span.chip.blocked", String(data.asking))))),
+    h(".swatches", { role: "group", "aria-label": "Colours" }, Object.entries(SCHEMES).map(([key, [name, dark, bright]]) =>
+      h("button.swatch", { "aria-pressed": String((localStorage.scheme || "teal") === key), style: { "--a": dark, "--b": bright }, onclick: () => (keepScheme(key), openMore()) }, h("i"), name))),
+    h(".row", h(".pick", { role: "group", "aria-label": "Light or dark" }, light("light", "Light"), light("dark", "Dark")), h("span.grow"), h("button.btn", { onclick: signOut }, icon("out"), "Sign out"))));
+}
+
+const setScheme = (name) => (document.documentElement.dataset.scheme = SCHEMES[name] ? name : "teal");
+const keepScheme = (name) => setScheme((localStorage.scheme = name));
+const keepTheme = (name) => setTheme((localStorage.theme = name));
+const turnLight = () => keepTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+setScheme(localStorage.scheme);
 const setTheme = (name) => (document.documentElement.dataset.theme = name);
 setTheme(localStorage.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
 
@@ -1330,6 +1416,7 @@ $("panel").addEventListener("close", () => {
 $("form").addEventListener("close", refreshPanel); // it wasn't updated while the form was over it
 $("panel").addEventListener("focusout", (event) => event.target.closest("dl :is(select, input)") && setTimeout(refreshPanel, 400)); // nor while they were in a menu
 addEventListener("keydown", (event) => {
+  if (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey) && data) return event.preventDefault(), void (document.querySelector("dialog[open]") || openFind());
   if (event.target.closest("input,textarea,select") || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) return;
   if (event.key === "/") event.preventDefault(), $("search")?.focus();
   if (event.key === "c" && data) event.preventDefault(), openForm();

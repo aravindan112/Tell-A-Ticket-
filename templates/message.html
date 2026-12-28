@@ -6,12 +6,15 @@
 <title>Sign in</title>
 <link rel="icon" href="/static/icon.svg">
 <style>
+@font-face{font-family:"Red Hat Display";src:url(/static/rh-display.woff2) format("woff2");font-weight:300 900;font-display:swap}
+@font-face{font-family:"Red Hat Text";src:url(/static/rh-text.woff2) format("woff2");font-weight:300 700;font-display:swap}
 :root{color-scheme:light dark}
-body{margin:0;min-height:100dvh;display:grid;place-items:center;background:light-dark(#f2f6f5,#0a1413);color:light-dark(#10201e,#e6efed);font:17px/1.5 "Segoe UI",system-ui,sans-serif}
-main{max-width:420px;margin:16px;padding:32px;border-radius:18px;background:light-dark(#fff,#101d1c);box-shadow:0 18px 40px #10201e26}
-img{width:44px}h1{font-size:1.4rem;margin:14px 0 6px}p{margin:0}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:light-dark(#e4e8e5,#0c1110);color:light-dark(#0b1412,#eaf1ef);font:17px/1.55 "Red Hat Text","Segoe UI",system-ui,sans-serif}
+main{max-width:420px;margin:16px;border-radius:16px;overflow:hidden;background:light-dark(#fff,#171e1c);box-shadow:0 0 0 1px light-dark(#d9e0dc,#28322f),0 3px 0 light-dark(#bcc7c1,#040606),0 30px 50px -20px #0b141270}
+header{display:flex;align-items:center;gap:14px;padding:20px 26px;background:linear-gradient(200deg,#15302b,#0b1c19 70%);color:#fff}
+img{width:46px}h1{margin:0;font:900 1.5rem/1.1 "Red Hat Display","Segoe UI",sans-serif;letter-spacing:-.02em}p{margin:0;padding:22px 26px 26px}
 </style>
 {% if entering %}<script src="/static/enter.js" defer></script>
 {% endif %}</head>
-<body><main><img src="/static/icon.svg" alt=""><h1>Work board</h1><p>{{ text }}</p></main></body>
+<body><main><header><img src="/static/icon.svg" alt=""><h1>Work board</h1></header><p>{{ text }}</p></main></body>
 </html>
