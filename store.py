@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS daily (  -- the last morning message, evening questio
     person_id INTEGER NOT NULL REFERENCES people(id), kind TEXT NOT NULL, day TEXT, message_id INTEGER, tickets TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (person_id, kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS misheard (heard TEXT PRIMARY KEY COLLATE NOCASE, program TEXT NOT NULL);  -- put right with a tap, so it is known next time
+CREATE TABLE IF NOT EXISTS programs (name TEXT PRIMARY KEY COLLATE NOCASE, now TEXT);  -- added on the dashboard, or an old name and what it is called now
 CREATE TABLE IF NOT EXISTS imported (name TEXT PRIMARY KEY);  -- names already taken from people.csv
 """
 ADDED = {  # columns that older databases lack; `session` is part of every sign-in, so a new value signs the person out
@@ -337,13 +338,14 @@ def words(db: sqlite3.Connection) -> Words:
     """Names, the vocabulary files and the programs of all tickets that were sent, the last used first. A draft's program may be misheard."""
     found = load_words((person["name"], person["also_called"]) for person in people(db))
     used = db.execute("SELECT json_extract(ticket, '$.project_code') AS code FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != '' GROUP BY code ORDER BY MAX(id) DESC")
-    codes = {_code(code): code for code in found.projects}
-    for (code,) in used:
-        if code and _code(code) not in codes:  # "4u 8 channel" is 4U 8CH
-            codes[_code(code)] = code
-            found.projects.append(code)
+    listed = db.execute("SELECT name, now FROM programs ORDER BY rowid").fetchall()
+    renamed, codes = {_code(old): new for old, new in listed if new}, {}
+    for code in [*found.projects, *(code for (code,) in used if code), *(new or name for name, new in listed)]:
+        code = renamed.get(_code(code), code)
+        codes.setdefault(_code(code), code)  # "4u 8 channel" is 4U 8CH
+    found.projects[:] = codes.values()
     found.listen[:0] = [code for code in found.projects[:PROGRAM_HINTS] if code not in found.listen]
-    right = {heard: codes.get(_code(program)) for heard, program in db.execute("SELECT heard, program FROM misheard")}
+    right = {heard: codes.get(_code(program)) for heard, program in [*db.execute("SELECT heard, program FROM misheard"), *(row for row in listed if row["now"])]}
     return found._replace(programs_as={heard: program for heard, program in right.items() if program})
 
 
@@ -362,6 +364,62 @@ def forget_program(db: sqlite3.Connection, said: str, program: str) -> None:
         if _has(said, heard, any_case=True):
             db.execute("DELETE FROM misheard WHERE heard = ?", (heard,))
     db.commit()
+
+
+def now_called(db: sqlite3.Connection, program: str) -> str:
+    """Whoever still says or types the old name of a program means the same one."""
+    renamed = {_code(old): new for old, new in db.execute("SELECT name, now FROM programs WHERE now IS NOT NULL")}
+    return renamed.get(_code(program), program)
+
+
+@whole
+def add_program(db: sqlite3.Connection, new: str) -> None:
+    """Known from now on, on the dashboard and when it is spoken, before it has a ticket."""
+    new = _program_name(db, new)
+    _in_use(db, new)
+    db.execute("INSERT INTO programs (name) VALUES (?)", (new,))
+
+
+@whole
+def rename_program(db: sqlite3.Connection, old: str, new: str, by: int, join: bool = False) -> None:
+    """All its tickets go along, finished ones and drafts too, because it is part of their numbers. `join`: the new name is another program's, and they know."""
+    if not (known := next((program for program in words(db).projects if _code(program) == _code(old)), None)):
+        raise NotAllowed(f"There is no program called {old} any more.")
+    old = known  # as the word list writes it
+    new = _program_name(db, new, old, join)
+    for row in db.execute("SELECT * FROM tickets WHERE ticket != ''").fetchall():
+        ticket = Ticket.model_validate_json(row["ticket"])
+        if ticket.project_code and _code(ticket.project_code) == _code(old) and ticket.project_code != new:
+            # a change still waiting in Telegram was made from the old version
+            update(db, row["id"], ticket=ticket.model_copy(update={"project_code": new}).model_dump_json(), revision=None)
+            if row["status"] != "draft":
+                log(db, row["id"], by, "renamed", f"renamed the program {ticket.project_code} to {new}")
+    for table, name, means in (("misheard", "heard", "program"), ("programs", "name", "now")):  # what led to the old name leads to the new one
+        for one, program in db.execute(f"SELECT {name}, {means} FROM {table}").fetchall():
+            if program and _code(program) == _code(old):
+                db.execute(f"UPDATE {table} SET {means} = ? WHERE {name} = ?", (new, one))
+    _in_use(db, new)
+    db.execute("INSERT OR REPLACE INTO programs VALUES (?, ?)", (old, new))
+    if _code(old) != _code(new):  # known by itself, or it would go when the old name is given to another program
+        db.execute("INSERT OR IGNORE INTO programs (name) VALUES (?)", (new,))
+
+
+def _in_use(db: sqlite3.Connection, new: str) -> None:
+    """A name that is given again no longer leads to another program."""
+    for name, now in db.execute("SELECT name, now FROM programs").fetchall():
+        if _code(name) == _code(new) != _code(now or ""):
+            db.execute("DELETE FROM programs WHERE name = ?", (name,))
+
+
+def _program_name(db: sqlite3.Connection, new: str, old: str = "", join: bool = False) -> str:
+    """The name to give, or why it can't be given."""
+    _decent(new)
+    if not _code(new):
+        raise NotAllowed("A program needs a name with letters or numbers.")
+    taken = next((program for program in words(db).projects if _code(program) == _code(new) != _code(old)), None)
+    if taken and not join:
+        raise NotAllowed(f"There is a program called {taken.upper()} already.")
+    return taken or new
 
 
 def match(everyone: list[sqlite3.Row], spoken: str | None) -> sqlite3.Row | None:
@@ -521,9 +579,9 @@ def number(row: sqlite3.Row) -> str:
 
 
 def programs(db: sqlite3.Connection) -> set[str]:
-    """Every program we know, in capitals: from the vocabulary and from the tickets."""
+    """Every program we know, in capitals: from the vocabulary, from the tickets, and what they were called before."""
     used = db.execute("SELECT DISTINCT json_extract(ticket, '$.project_code') FROM tickets WHERE ticket != ''")
-    return {code.upper() for code in [*words(db).projects, *(row[0] for row in used)] if code}
+    return {code.upper() for code in [*words(db).projects, *(row[0] for row in used), *(row[0] for row in db.execute("SELECT name FROM programs"))] if code}
 
 
 def title(row: sqlite3.Row) -> str:
@@ -763,6 +821,8 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
             raise NotAllowed(NOT_THEM)
         moved = False
     after = _same_program(db, row, after).model_copy(update={"owner": before.owner})  # assign() changes the name together with the owner
+    if (after.project_code or "").upper() == (before.project_code or "").upper():
+        after = after.model_copy(update={"project_code": before.project_code})  # the dashboard shows and sends it in capitals
     different = changes(before, after)
     if different and row["status"] == "cancelled" and not moved:
         raise NotAllowed(f"Ticket {number(row)} was cancelled. Reopen it first.")

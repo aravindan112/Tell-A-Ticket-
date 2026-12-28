@@ -147,6 +147,7 @@ function place() {
   const [view, query] = location.hash.slice(2).split("?");
   const filters = Object.fromEntries(new URLSearchParams(query));
   const allowed = Object.hasOwn(VIEWS, view) && (!data || mayOpen(view));
+  if (data && filters.project !== "none" && !data.projects.includes(filters.project)) delete filters.project; // renamed since, and an empty page would look like lost tickets
   return { view: allowed ? view : "overview", ...filters };
 }
 
@@ -432,12 +433,36 @@ function programs(all) {
     const mine = live.filter((ticket) => ticket.project === code), open = mine.filter(isOpen).sort(byUrgency), total = mine.length + (data.older[code] || 0);
     return { code, open, done: total - open.length, all: total, first: `${open[0]?.priority || "P9"}${code}`, over: !open.length && mine.every((ticket) => daysSince(ticket.done) >= QUIET) };
   }).sort((a, b) => a.first.localeCompare(b.first)), over = rows.filter((row) => row.over).length;
-  if (!rows.length) return h("p.soft", "No program has a ticket yet.");
+  const edit = data.me.admin && h("button.btn", { "data-id": "programs", onclick: () => openPrograms() }, icon("edit"), "Add or rename");
+  if (!rows.length) return [h("p.soft", "No program has a ticket yet."), h(".row.last", edit)];
   return [h(".programs", rows.filter((row) => !row.over).map(({ code, open, done, all }) => {
     const critical = open.filter((ticket) => ticket.priority === "P0").length;
     return h("button.program", { onclick: () => go("board", { project: code }) }, h("b", code), h("span.small.soft", open.length ? `${open.length} open` : "All finished", critical > 0 && h("span.chip.late", `, ${critical} critical`)),
       h("span.meter", { "aria-hidden": "true" }, h("i", { style: { width: `${(100 * done) / all}%` } })), h("span.small.soft", `${done} of ${all} done`));
-  })), over > 0 && h("a.small.last", { href: `#/finished${place().all ? "?all=1" : ""}` }, plural(over, "finished program"))];
+  })), h(".row.last", edit, over > 0 && h("a.small", { href: `#/finished${place().all ? "?all=1" : ""}` }, plural(over, "finished program")))];
+}
+
+/** For an admin: add a program before it has a ticket, or give one another name. The server answers with the new list. */
+async function openPrograms(list) {
+  list ??= await get("/api/programs");
+  if (!list) return;
+  const name = (value, label) => h("input", { name: "name", maxlength: 40, required: true, autocomplete: "off", value, "aria-label": label });
+  const row = (one) => h("form.rename", { "data-id": one.name, oninput: ({ currentTarget: form }) => form.classList.toggle("changed", form.name.value.trim().toUpperCase() !== one.name), onsubmit: async (event) => {
+    event.preventDefault();
+    const wish = event.target.elements.name.value.trim(), twin = list.find((other) => other !== one && other.name === wish.toUpperCase());
+    if (wish.toUpperCase() === one.name) return;
+    if (twin && !(await sure(`${twin.name} exists already. Make ${one.name} part of it? ${one.tickets ? `${plural(one.tickets, "ticket")} will move there. ` : ""}You can't separate them again.`, "Join them", true))) return;
+    const now = await send("/api/programs", "PUT", { old: one.name, name: wish, join: !!twin });
+    if (now) say(twin ? `${one.name} is part of ${twin.name} now` : `${one.name} is ${wish.toUpperCase()} now`), openPrograms(now);
+  } }, name(one.name, `Name of ${one.name}`), h("span.small.soft", one.tickets ? plural(one.tickets, "ticket") : "No tickets yet"), h("button.btn.main", "Rename"));
+  present($("form"), "Programs", h(".inside", h("h1", "Programs"),
+    h("form.add", { onsubmit: async (event) => {
+      event.preventDefault();
+      const wish = event.target.elements.name.value.trim(), now = await send("/api/programs", "POST", { name: wish });
+      if (now) say(`${wish.toUpperCase()} is added`), openPrograms(now);
+    } }, h("label", "New program", h(".row", name("", "New program"), h("button.btn.main", icon("plus"), "Add")))),
+    list.length > 0 && h("section", h("h3", "Change a name"), h("p.small.soft", "All its tickets and their numbers change with it. Whoever still says the old name to the bot means the new one."), list.map(row)),
+    h(".end", h("button.btn", { onclick: () => $("form").close() }, "Close"))));
 }
 
 // --- board ------------------------------------------------------------------
@@ -1108,6 +1133,7 @@ function hits(q) {
     ...(words.length ? data.projects.filter(fits).slice(0, 3).map((code) => ({ open: () => go("board", { project: code, ...all }), show: [icon("layers"), h("span.grow", code), h("span.small.soft", "Program")] })) : []),
     ...(words.length && data.me.raises ? data.people.filter((someone) => someone.active && fits(someone.name)).slice(0, 4).map((someone) => ({ open: () => go("board", { owner: someone.id, ...all }), show: [face(someone.id), h("span.grow", someone.name), h("span.small.soft", "Their tickets")] })) : []),
     ...pages().filter((key) => fits(viewName(key))).map((key) => ({ open: () => go(key), show: [icon(key), h("span.grow", viewName(key)), h("span.small.soft", "Page")] })),
+    ...(data.me.admin && fits("Programs, add or rename") ? [{ open: () => openPrograms(), show: [icon("layers"), h("span.grow", "Programs"), h("span.small.soft", "Add or rename")] }] : []),
     ...(fits("New ticket") ? [{ open: () => openForm(), show: [icon("plus"), h("span.grow", "New ticket"), h("kbd", "C")] }] : []),
   ];
 }

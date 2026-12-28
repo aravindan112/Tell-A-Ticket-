@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 
 import guard
 import store
+import ticket as tk_module
 import web
 from ticket import Part, Ticket
 
@@ -764,6 +765,103 @@ def test_a_program_of_a_sent_ticket_is_known_from_then_on(office):
     draft = store.add_draft(office, 1, "Check it", 0)
     store.update(office, draft, ticket=Ticket(title="Check it", details="", owner=None, project_code="Misheard", priority=None, due_date=None).model_dump_json())
     assert "Garuda" in store.words(office).projects and "Misheard" not in store.words(office).projects
+
+
+def program(db, by, method="PUT", expect=200, **body):
+    answer = browser(db, by).request(method, "/api/programs", json=body)
+    assert answer.status_code == expect, answer.text
+    return {one["name"]: one["tickets"] for one in answer.json()} if expect == 200 else answer.json()["detail"]
+
+
+def numbers(db, *ids):
+    return [store.number(store.get(db, one)) for one in ids]
+
+
+def test_a_program_gets_another_name_and_all_its_tickets_go_along(office):
+    main = raise_it(office, "Lata", "Lata", project="Garuda")
+    part, other = raise_it(office, "Lata", "Ben", parent=main), raise_it(office, "Lata", "Ben", project="K7")
+    over, gone, draft = raise_it(office, "Lata", "Ben", project="garuda"), raise_it(office, "Lata", "Ben", project="Garuda"), store.add_draft(office, 1, "For Garuda", 0)
+    move(office, "Ben", over, "done"), move(office, "Lata", gone, "cancelled")
+    store.update(office, draft, ticket=store.get(office, main)["ticket"])
+    store.update(office, main, revision=json.dumps({"ticket": store.get(office, main)["ticket"], "said": "", "by": 1}))
+    store.learn_program(office, "guh rue da", "Garuda")
+    office.execute("UPDATE outbox SET sent_at = created_at, read_at = created_at"), office.execute("UPDATE cards SET stale = 0"), office.commit()
+    sent, ben = office.execute("SELECT count(*) FROM outbox").fetchone()[0], browser(office, "Ben").get("/api/board").json()
+    assert program(office, "Lata", old="GARUDA", name=" Vega 2 ") == {"K7": 1, "VEGA 2": 3}
+    assert numbers(office, main, part, over, gone, draft, other) == [f"VEGA 2-{one}" for one in (main, part, over, gone, draft)] + [f"K7-{other}"]
+    page = browser(office, "Ben").get("/api/board").json()
+    assert page["version"] != ben["version"] and {t["number"] for t in page["tickets"]} == {f"VEGA 2-{part}", f"VEGA 2-{over}", f"VEGA 2-{gone}", f"K7-{other}"}
+    assert page["news"] == [] and page["recent"] == ben["recent"] and office.execute("SELECT count(*) FROM outbox").fetchone()[0] == sent  # nobody is called for it
+    assert "renamed the program Garuda to Vega 2" in [line["text"] for line in browser(office, "Ben").get(f"/api/ticket/{part}").json()["history"]]
+    assert store.get(office, main)["revision"] is None  # it would bring the old name back
+    assert browser(office, "Lata").get("/api/board").json()["projects"] == ["K7", "VEGA 2"]
+    assert numbers(office, new := raise_it(office, "Mohan", project="garuda")) == [f"VEGA 2-{new}"]  # typed from habit
+    known = store.words(office)
+    assert [tk_module.known_program(said, known) for said in ("Garuda", "GARUDA", "guh rue da", "Vega two")] == ["Vega 2"] * 4 and "Garuda" not in known.projects
+
+
+def test_names_can_be_changed_again_given_back_and_used_for_something_else(office):
+    ticket = raise_it(office, "Lata", project="Orion")
+    called = lambda: (numbers(office, ticket)[0], store.words(office).projects, {old: tk_module.known_program(old, store.words(office)) for old in ("Orion", "Vega", "Nova")})
+    program(office, "Lata", old="Orion", name="Vega"), program(office, "Lata", old="Vega", name="Nova")
+    assert called() == (f"NOVA-{ticket}", ["Nova"], {"Orion": "Nova", "Vega": "Nova", "Nova": "Nova"})
+    program(office, "Lata", old="NOVA", name="Orion")
+    assert called() == (f"ORION-{ticket}", ["Orion"], {"Orion": "Orion", "Vega": "Orion", "Nova": "Orion"})
+    program(office, "Lata", "POST", name="Vega")  # an old name for a new program
+    assert called() == (f"ORION-{ticket}", ["Orion", "Vega"], {"Orion": "Orion", "Vega": "Vega", "Nova": "Orion"})
+    program(office, "Lata", old="Orion", name="O-Rion")  # only written in another way
+    assert called()[:2] == (f"O-RION-{ticket}", ["O-Rion", "Vega"])
+    assert "no program called Mars" in program(office, "Lata", old="Mars", name="Venus", expect=409)
+
+
+def test_two_programs_become_one_only_when_they_say_so(office):
+    one, two = raise_it(office, "Lata", project="Orion"), raise_it(office, "Lata", project="4U 8CH")
+    assert program(office, "Lata", old="Orion", name="4u, 8 channel", expect=409) == "There is a program called 4U 8CH already."
+    assert numbers(office, one, two) == [f"ORION-{one}", f"4U 8CH-{two}"]
+    assert program(office, "Lata", old="Orion", name="4u, 8 channel", join=True) == {"4U 8CH": 2}
+    assert numbers(office, one, two) == [f"4U 8CH-{one}", f"4U 8CH-{two}"]
+
+
+def test_a_program_is_known_before_it_has_a_ticket(office):
+    page = browser(office, "Mohan").get("/api/board").json()
+    assert program(office, "Lata", "POST", name=" Garuda ") == {"GARUDA": 0} and "Garuda" in store.words(office).projects
+    after = browser(office, "Mohan").get("/api/board").json()
+    assert after["version"] != page["version"] and after["projects"] == ["GARUDA"]
+    assert program(office, "Lata", "POST", name="garuda", expect=409) == "There is a program called GARUDA already."
+    assert "letters or numbers" in program(office, "Lata", "POST", name="&-!", expect=409)
+    program(office, "Lata", "POST", name="  ", expect=422), program(office, "Lata", "POST", name="x" * 41, expect=422)
+    assert program(office, "Lata", old="Garuda", name="Vega") == {"VEGA": 0}
+    assert program(office, "Lata", "POST", name="Garuda") == {"GARUDA": 0, "VEGA": 0} and program(office, "Lata", old="Garuda", name="Vega", join=True) == {"VEGA": 0}
+    for name in ("Mohan", "Ben"):
+        for method, body in (("GET", {}), ("POST", {"name": "Nova"}), ("PUT", {"old": "Vega", "name": "Nova"})):
+            assert "admins" in program(office, name, method, expect=403, **body)
+    assert store.words(office).projects == ["Vega"]
+
+
+def test_a_program_name_goes_through_the_same_check_as_a_ticket(office, monkeypatch):
+    raise_it(office, "Lata", project="Orion")
+    monkeypatch.setattr(web.guard, "judge", lambda text: "offensive")
+    program(office, "Lata", "POST", name="Something rude", expect=422), program(office, "Lata", old="Orion", name="Something rude", expect=422)
+    assert store.words(office).projects == ["Orion"]
+
+
+def test_a_program_of_the_word_list_can_get_another_name_too(office, monkeypatch, tmp_path):
+    (tmp_path / "vocab.txt").write_text("@Orion = oh ryan\n!UVM", encoding="utf-8")
+    monkeypatch.setattr(tk_module, "VOCAB_FILES", [tmp_path / "vocab.txt"])
+    program(office, "Lata", old="ORION", name="Vega")
+    known = store.words(office)
+    assert known.projects == ["Vega"] and tk_module.known_program("Orion", known) == "Vega"
+    heard = Ticket(title="Check pin 14", details="Check pin 14.", owner=None, project_code="Orion", priority=None, due_date=None)
+    monkeypatch.setattr(tk_module, "_written", lambda messages: heard.model_copy())
+    assert tk_module.write_ticket("For Orion, check pin 14.", known, date.today(), "Lata").project_code == "Vega"
+
+
+def test_the_capitals_of_the_dashboard_are_no_change_of_the_program(office):
+    ticket = raise_it(office, "Ben", "Ben", project="Orion")
+    raise_it(office, "Lata", "Chitra", parent=ticket)
+    fields = FIELDS | {"owner": who(office, "Ben")["id"], "project": "ORION", "title": "Write the whole DMA driver"}
+    assert browser(office, "Ben").put(f"/api/ticket/{ticket}", json=fields).status_code == 200  # the page sends what it shows
+    assert "Program" not in str([row["text"] for row in office.execute("SELECT text FROM history")]) and browser(office, "Lata").get("/api/board").json()["projects"] == ["ORION"]
 
 
 def test_who_takes_over_work_starts_at_to_do(office):

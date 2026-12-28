@@ -2415,6 +2415,15 @@ def test_the_program_may_be_said_with_the_number_but_only_the_right_one(two):
     assert two.status() == ["assigned", "done"] and two.last(MEERA).text == "✅ ORION-2 Close timing: done"
 
 
+def test_the_old_name_of_a_program_still_finds_the_ticket(two):
+    store.rename_program(two.db, "K7", "Vega", 1)
+    two.says("K7 2 is done")
+    assert two.status() == ["assigned", "done"] and two.last(MEERA).text == "✅ VEGA-2 Close timing: done"
+    assert bot.by_number(two.db, store.by_telegram(two.db, LEAD), "K7-1, high priority").row["id"] == 1 == bot.by_number(two.db, store.by_telegram(two.db, LEAD), "Vega 1, high priority").row["id"]
+    card = bot.card_for(two.context, 1, store.by_telegram(two.db, MEERA))[0]
+    assert "VEGA-1" in card and "renamed" not in card
+
+
 @pytest.mark.parametrize("words", ["Ticket 7 is done", "1 and 7 are done"])
 def test_a_number_that_is_not_theirs_changes_nothing(two, words):
     two.says(words)

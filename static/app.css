@@ -149,7 +149,9 @@ input:read-only:not([type=checkbox],[type=file],[type=date]){color:var(--soft);b
 .lately,.programs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:16px 36px}.lately button{display:block;max-width:100%;padding:4px 0}.lately button:hover{color:var(--power-ink)}
 .program{display:grid;grid-template-columns:1fr auto;gap:7px 10px;align-items:baseline;padding:4px 0}.program b{font:700 1.06rem var(--mono)}.program .meter{grid-column:1/-1}.program:hover b{color:var(--power-ink)}.program .chip{gap:0}
 .legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:12px;font-size:.9rem;color:var(--soft)}.legend span::before{content:"";display:inline-block;width:12px;height:8px;margin-right:8px;border-radius:1px;transform:skewX(-22deg);background:var(--tone)}
-.last{display:inline-block;margin-top:14px}
+.last{display:inline-block;margin-top:14px}.row.last{display:flex}
+.rename{grid-template-columns:minmax(0,1fr) 104px;align-items:center;gap:12px;padding:5px 0}.rename .btn,.rename.changed .soft{display:none}.rename.changed .btn{display:inline-flex;justify-content:center}.rename .soft{text-align:right}
+.rename input,.add input{font:600 1rem var(--mono);width:100%}.rename input:not(:hover,:focus){background:none;border-color:var(--line)}.add .row{flex-wrap:nowrap}.inside section>.small{margin:2px 0 8px}
 .ahead{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}.ahead button{display:grid;justify-items:center;align-content:start;gap:3px;min-height:82px;padding:8px 2px;border:1px solid var(--line);border-radius:6px;color:var(--soft);transition:border-color .18s,background .18s}
 .ahead b{font:700 1.2rem/1.2 var(--title)}.ahead .some b{color:var(--ink)}.ahead .cells{width:calc(100% - 14px);justify-content:center}.ahead .cells i{max-width:12px}.ahead .some:hover{border-color:var(--power);background:var(--wash)}.ahead button:first-child{border-color:var(--edge);background:var(--wash)}
 

@@ -270,8 +270,8 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
     ).fetchall()
     last = dict(
         db.execute(  # news about a part is news about its main ticket
-            """SELECT id, max(at) FROM (SELECT ticket_id AS id, at FROM history UNION ALL SELECT parent_id, at FROM history
-               JOIN tickets ON tickets.id = ticket_id WHERE parent_id IS NOT NULL) GROUP BY id"""
+            """SELECT id, max(at) FROM (SELECT ticket_id AS id, at FROM history WHERE kind != 'renamed' UNION ALL SELECT parent_id, at FROM history
+               JOIN tickets ON tickets.id = ticket_id WHERE parent_id IS NOT NULL AND kind != 'renamed') GROUP BY id"""
         ).fetchall()
     )
     open_ids = {row["id"] for row in rows if row["status"] in store.OPEN}

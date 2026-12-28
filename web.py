@@ -29,13 +29,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect
 from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
 import daily
 import guard
 import store
-from ticket import IST, Ticket
+from ticket import IST, Ticket, _code
 
 PORT = 8000
 LINK_SECONDS = 10 * 60
@@ -65,7 +66,7 @@ class Static(StaticFiles):
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-app.mount("/static", Static(directory=CODE / "static"), name="static")
+app.mount("/static", GZipMiddleware(Static(directory=CODE / "static")), name="static")  # a third of the size, for phones
 app.state.bot = None  # the bot's Telegram username, set once it has connected
 app.state.in_telegram = False  # true once @BotFather knows the dashboard's address, so a link can open a ticket inside Telegram
 pages = Jinja2Templates(CODE / "templates")
@@ -354,7 +355,8 @@ def _version(db, viewer) -> str:
     asking = _asking(db, viewer)
     unsent = db.execute(f"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND {theirs}").fetchone()[0]
     news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (viewer["id"],)).fetchone())
-    return f"{BUILD}-{last}-{hash(tuple(team))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
+    programs = [tuple(row) for row in db.execute("SELECT * FROM programs")] if store.may_raise(viewer) else []
+    return f"{BUILD}-{last}-{hash((*team, *programs))}-{asking}-{unsent}-{news[0]}.{news[1]}-{datetime.now(IST).date()}"
 
 
 async def _left(request: Request) -> None:
@@ -401,7 +403,7 @@ def _everything(db, viewer, version: str) -> dict:
         "me": {"id": viewer["id"], "name": viewer["name"], "role": store.level(viewer), "admin": is_admin, "raises": reads_all, "gives": sorted(gives)},
         "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, viewer, tickets), "news": _news(db, viewer, tickets),
         "older": older, "old_days": OLD_DAYS,
-        "projects": sorted(({ticket["project"] for ticket in tickets} | set(older)) - {""} | (set(store.words(db).projects) if reads_all else set())),
+        "projects": sorted(({ticket["project"] for ticket in tickets} | set(older)) - {""} | ({code.upper() for code in store.words(db).projects} if reads_all else set())),
         "busy": store.BUSY, "overloaded": store.OVERLOADED,
         "asking": _asking(db, viewer),
     }  # fmt: skip
@@ -411,7 +413,7 @@ def _recent(db, viewer, tickets: list[dict]) -> list[dict]:
     """The last things that happened, and the last on tickets they raised, for a project manager's own page."""
     seen = {ticket["id"]: ticket["requester"] == viewer["id"] for ticket in tickets}
     recent, own = [], 0
-    for row in db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 500"):
+    for row in db.execute("SELECT * FROM history WHERE kind != 'renamed' ORDER BY id DESC LIMIT 500"):
         if row["ticket_id"] in seen and (len(recent) < 15 or seen[row["ticket_id"]] and own < 15):
             own += seen[row["ticket_id"]]
             recent.append({"ticket": row["ticket_id"], "who": row["person_id"], "at": row["at"], "kind": row["kind"], "text": row["text"]})
@@ -562,7 +564,7 @@ def _as_ticket(db, fields: Fields) -> tuple[Ticket, object]:
         raise store.NotAllowed(store.NOT_THEM)
     ticket = Ticket(
         title=fields.title.strip(), details=fields.details.strip(), owner=owner["name"] if owner else None,
-        project_code=fields.project.strip() or None, priority=fields.priority, due_date=fields.due,
+        project_code=store.now_called(db, fields.project) or None, priority=fields.priority, due_date=fields.due,
     )  # fmt: skip
     return ticket, owner
 
@@ -596,7 +598,7 @@ def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(
         raise HTTPException(403, "Only the person who raised this ticket, or an admin, can edit it.")
     after, owner = _as_ticket(db, fields)
     before = Ticket.model_validate_json(row["ticket"])
-    if (after.title, after.details, after.project_code) != (before.title, before.details, before.project_code):
+    if (after.title, after.details, (after.project_code or "").upper()) != (before.title, before.details, (before.project_code or "").upper()):
         _for_work(after.title, after.details, after.project_code)
     store.edit(db, ticket_id, after, viewer["id"], owner=owner)
     later = store.due_after(db, ticket_id, after.due_date) if after.due_date != before.due_date else []
@@ -660,6 +662,16 @@ class RequestsTo(BaseModel):
     person: int | None  # None: project managers choose an admin for each ticket
 
 
+class Program(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=40)
+
+
+class Renamed(Program):
+    old: str
+    join: bool = False  # another program has this name, and the two become one
+
+
 class Approval(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     person: int | None = None  # someone already on the list, or
@@ -710,6 +722,28 @@ def _with_work(db) -> set[int]:
 def _decent(*texts: str) -> None:
     if guard.bad_words(" ".join(texts)):
         raise HTTPException(422, guard.OFFENSIVE)
+
+
+@app.get("/api/programs")
+def programs(db=Depends(database), viewer=Depends(admin)):
+    """Every program, with how many tickets it ever had."""
+    used = db.execute("SELECT json_extract(ticket, '$.project_code') FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != ''")
+    tickets = Counter(_code(code) for (code,) in used if code)
+    return [{"name": name.upper(), "tickets": tickets[_code(name)]} for name in sorted(store.words(db).projects, key=str.upper)]
+
+
+@app.post("/api/programs")
+def add_program(program: Program, db=Depends(database), viewer=Depends(admin)):
+    _for_work(program.name)
+    store.add_program(db, program.name)
+    return programs(db, viewer)
+
+
+@app.put("/api/programs")
+def rename_program(program: Renamed, db=Depends(database), viewer=Depends(admin)):
+    _for_work(program.name)
+    store.rename_program(db, program.old, program.name, viewer["id"], program.join)
+    return programs(db, viewer)
 
 
 @app.post("/api/person")

@@ -9,7 +9,6 @@ import pytest
 import ticket as tk
 from ticket import IST, Ticket, Words, calendar_days, calendar_lines, changes, edit_gaps, find_gaps, load_words, only_said, settle, spoken_date, spoken_priorities, tidy
 
-tk.VOCAB_FILES = tk.VOCAB_FILES[1:]  # not the private one, so the tests pass on any PC
 
 VOCAB = Words(["Meera"], ["K7", "ATE", "self-cal", "FIR"], ["K7"], [], {})
 NOTHING = Words([], [], [], [], {})

@@ -422,7 +422,7 @@ def write_ticket(source: str, words: Words, today: date, speaker: str, before: T
         ticket = _written([*messages, {"role": "assistant", "content": ticket.model_dump_json()}, {"role": "user", "content": again}])
     if ticket.owner:
         ticket.owner = tidy(ticket.owner, words)[0]
-    if ticket.project_code and ticket.project_code in set(words.terms) - set(words.projects):
+    if ticket.project_code and ticket.project_code in set(words.terms) - set(words.projects) - set(words.programs_as):
         ticket.project_code = None
     ticket = only_said(f"Correction: {correction}" if before else source, ticket, today, speaker, before)
     ticket = in_their_words(source, ticket, words, today, before, correction)

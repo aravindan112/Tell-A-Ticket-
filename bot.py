@@ -170,7 +170,7 @@ def _seconds(old: sqlite3.Row, new: sqlite3.Row) -> float:
 
 def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines: list[sqlite3.Row]) -> str:
     """The newest thing that happened. It is the first line, which is what a phone's notification shows."""
-    line = lines[0]
+    line = next((line for line in lines if line["kind"] != "renamed"), lines[0])  # their tickets have a new number, but nothing happened to them
     by, kind, text = line["person_id"], line["kind"], line["text"]
     name, mine = who(db, viewer, by), by == viewer["id"]
     level = daily.LEVELS.get(tk.Ticket.model_validate_json(row["ticket"]).priority)
@@ -992,6 +992,10 @@ def cannot_divide(db: sqlite3.Connection, me: sqlite3.Row, row: sqlite3.Row) -> 
     return ""
 
 
+def programs_said(db: sqlite3.Connection, words: str) -> set[str]:
+    return {store.now_called(db, code).upper() for code in store.programs(db) if tk._has(words, code, any_case=True)}
+
+
 def under(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None:
     """They ask for a subticket and say no number: the main ticket that waits, or the only one it can be. Otherwise they choose."""
     if not tk.asks_subticket(words) or tk.before_asking(words, store.words(db)):  # with work of its own first, it is a new ticket that has a subticket
@@ -999,7 +1003,7 @@ def under(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None:
     if not store.full(me):
         return Aim(why=cannot_divide(db, me, None)) if not store.may_raise(me) else None
     program = lambda row: (tk.Ticket.model_validate_json(row["ticket"]).project_code or "").upper()
-    said = [code for code in store.programs(db) if tk._has(words, code, any_case=True)]
+    said = programs_said(db, words)
     fits = lambda rows: [row for row in rows if program(row) in said] or rows if said else rows
     held = [row for row in waiting(db, me) if not row["parent_id"]]
     if held := [row for row in held if parts_waiting(row)][:1] or fits(held):
@@ -1028,7 +1032,7 @@ def by_number(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None
     one = next((one for one in names if one.sure), names[0])
     clear = one.sure or details or part  # "create a subticket for ticket 19": it is for that one, wherever they say the number
     row = store.get(db, one.id)
-    called = f"{one.program}-{one.id}" if one.program else f"#{one.id}"
+    called = f"{store.now_called(db, one.program).upper()}-{one.id}" if one.program else f"#{one.id}"
     if one.alone or not one.program and (not row or row["status"] in ("done", "cancelled")):  # "3 is for Meera", said to a list of subtickets
         listed = next((row for row in waiting(db, me) if len(parts_waiting(row)) >= one.id), None)
         if listed:
@@ -1050,7 +1054,7 @@ def by_number(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None
     if part:
         if why := cannot_divide(db, me, row):
             return Aim(why=why)
-        main, said = tk.Ticket.model_validate_json(row["ticket"]).project_code, tk.program_of_subticket(words, store.words(db), programs)
+        main, said = tk.Ticket.model_validate_json(row["ticket"]).project_code, store.now_called(db, tk.program_of_subticket(words, store.words(db), programs))
         if main and said and tk._letters(said) != tk._letters(main):  # one of the two was heard wrong
             return Aim(why=f"Ticket {store.number(row)} is for {main} and not {said}, so I changed nothing. A subticket has the program of its main ticket. Please say it again with the right number.")
     if not store.may_edit(me, row):
@@ -1075,7 +1079,7 @@ def by_meaning(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | Non
         if not open_ones:
             return Aim(why="There is no task in that, so I made no ticket. If it is for a ticket you sent, say its number too, for example “ATLAS-19, by Friday”.")
         program = lambda row: (tk.Ticket.model_validate_json(row["ticket"] if row["status"] == "draft" else json.loads(row["revision"])["ticket"]).project_code or "").upper()
-        said = [code for code in programs if tk._has(words, code, any_case=True)]
+        said = programs_said(db, words)
         fits = [row for row in open_ones if program(row) in said]
         none = [row for row in open_ones if not program(row)]
         can = fits + none if said else none[:1] if tk.UNKNOWN_PROGRAM.search(words) else []
@@ -1321,7 +1325,7 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
         if move.ids:
             rows = [store.get(db, ticket_id) for ticket_id in move.ids]
             for ticket_id, one in zip(move.ids, rows):
-                called = f"{move.programs[ticket_id]}-{ticket_id}" if ticket_id in move.programs else None  # "ORION 15" isn't ATLAS-15
+                called = f"{store.now_called(db, move.programs[ticket_id]).upper()}-{ticket_id}" if ticket_id in move.programs else None  # "ORION 15" isn't ATLAS-15
                 if not one or one["status"] == "draft" or not store.may_see(db, me, one) or called and tk._letters(called) != tk._letters(store.number(one)):
                     unknown.append(called or f"#{ticket_id}")
         elif here and not move.about:

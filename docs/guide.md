@@ -16,7 +16,7 @@ The details behind the [README](../README.md).
 
 **Add a subticket.** An admin says it with the main ticket's number: "Create a subticket for ticket 18, Meera has to update the manual, P1". Without a number the bot asks which ticket it belongs to. Everything said after "create a subticket" is about the subticket; the main ticket changes only if they say "the main ticket". If the work is missing, the bot asks for it before anything is sent.
 
-**Programs.** The bot knows every program that a sent ticket has had, in any spelling. If it hears one that it doesn't know, or none, it shows the three likeliest as buttons. One tap puts it right, and the bot remembers what it had misheard. A new program needs no setup: send the ticket and it is known.
+**Programs.** The bot knows every program that a sent ticket has had, in any spelling. If it hears one that it doesn't know, or none, it shows the three likeliest as buttons. One tap puts it right, and the bot remembers what it had misheard. A new program needs no setup: send the ticket and it is known. An admin can also add one before it has a ticket, or change a name: **Overview**, **Programs**, **Add or rename**. All tickets of that program then have the new name in their numbers, the message in Telegram changes silently, and whoever still says the old name means the new one. If the new name is another program's, the dashboard asks before it makes them one.
 
 **Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by its line ("the second one is for Ravi"), or say "the main ticket is critical", then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
 
@@ -151,11 +151,14 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 ## Open it from anywhere
 
-By default the dashboard works on your office network only. To open it from home or on the road, put a tunnel with HTTPS in front of it. The PC then connects outwards to the tunnel, and no port of your router is opened. The code for this is there and has automated tests, but it has not been in daily use yet. With [Tailscale Funnel](https://tailscale.com/kb/1223/funnel):
+By default the dashboard works on your office network only. To open it from home or on the road, put a tunnel with HTTPS in front of it. The PC then connects outwards to the tunnel, and no port of your router is opened. With [Tailscale Funnel](https://tailscale.com/kb/1223/funnel):
 
 1. Install Tailscale on this PC and sign in. Its free plan is for personal use; a company needs a paid one. Give the PC a neutral name first, because the address becomes public.
-2. Run `tailscale set --unattended=true`, so it keeps working while nobody is signed in to Windows, and `tailscale funnel --bg 8000`. It prints an address that starts with `https://`.
-3. Put that address into `.env` as `DASHBOARD_URL=`, and run `autostart.ps1` again.
+2. Run `tailscale set --unattended=true`, so it keeps working while nobody is signed in to Windows. Turn off key expiry for this PC in Tailscale's admin console.
+3. Put the PC's address, `https://name.tailnet.ts.net`, into `.env` as `DASHBOARD_URL=`, and run `autostart.ps1` again. From now on the server accepts connections only from this PC, so the old office address stops working.
+4. Run `tailscale funnel --bg 8000`. It stays on after a restart. Everybody opens the dashboard once from the bot, because old sign-ins end here.
+
+Whoever gets into that Tailscale account gets close to this PC, so protect it with two-step sign-in.
 
 The bot then gets a **Dashboard** button next to the message box. It opens the dashboard inside Telegram, signed in, with no link and no password. Colleagues install nothing. The ticket numbers in the messages become links too, which open in the phone's browser. To have them open inside Telegram, set the bot's Main Mini App in @BotFather to the same address with `/telegram` at the end, and restart the bot.
 
