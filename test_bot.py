@@ -2262,7 +2262,7 @@ def test_a_strangers_rude_name_is_not_shown(chat):
 def test_the_bot_restarts_itself_only_when_it_hangs(monkeypatch):
     """A dashboard that is full, or shuts the door on visitors, is not hanging: strangers must not be able to restart the bot."""
     hangs, gone, shut = bot.httpx.ReadTimeout("hangs"), bot.httpx.ConnectError("gone"), [bot.httpx.ReadError("reset"), bot.httpx.RemoteProtocolError("closed")]
-    ended, answers = [], [200] * 3 + [hangs] * 3 + [503] * bot.HANGS + shut * bot.HANGS + [hangs, gone] * (bot.HANGS // 2)
+    ended, answers = [], [200] * 3 + [hangs] * 3 + [503] * bot.HANGS + shut * bot.HANGS + [hangs, gone, 500, hangs, gone] * (bot.HANGS // 5)
 
     def get(url, **__):
         if isinstance(answer := answers.pop(0), Exception):

@@ -1474,15 +1474,20 @@ def test_a_refused_page_still_learns_why(db, door):
 
 
 def test_half_sent_sign_ins_leave_room_for_everybody_else(db, door, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:secret")
     monkeypatch.setattr(web, "STRANGERS_SENDING", 3)
     monkeypatch.setattr(web, "SILENT_SECONDS", 60)
     held = [socket.create_connection(door) for _ in range(3)]
     for one in held:
         one.sendall(HALF_SENT)
     until(lambda: web._busy["strangers"] == 3)
-    late = socket.create_connection(door, timeout=5)
+    late, start = socket.create_connection(door, timeout=5), time.monotonic()
     late.sendall(HALF_SENT)
-    assert whole_answer(late).startswith(b"HTTP/1.1 503"), "told to come back"
+    assert whole_answer(late).startswith(b"HTTP/1.1 408") and time.monotonic() - start < 3, "gone long before the first ones"
+    said = json.dumps({"proof": proof({"id": who(db, "Ben")["telegram_id"]})})
+    real = socket.create_connection(door, timeout=5)
+    real.sendall(f"POST /telegram HTTP/1.1\r\nHost: x\r\nX-Board: 1\r\nContent-Type: application/json\r\nContent-Length: {len(said)}\r\n\r\n{said}".encode())
+    assert real.recv(1000).startswith(b"HTTP/1.1 200"), "somebody of the team still gets in meanwhile"
     ben = browser(db, "Ben").cookies["who"]
     ask = socket.create_connection(door, timeout=5)
     ask.sendall(f"POST /api/read HTTP/1.1\r\nHost: x\r\nX-Board: 1\r\nCookie: who={ben}\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{{\"ticket\": 1}}".encode())

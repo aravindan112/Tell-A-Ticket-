@@ -47,7 +47,7 @@ OLD_DAYS = 60  # more than the eight weeks the chart shows
 CHANGES_A_MINUTE = 35  # by one person. Fewer than the 40 the server handles at once, so nobody can keep it busy alone
 AT_ONCE = {"news": 12, "file": 5}  # by one person: pages waiting for news, and files on their way. Nobody can take every place
 MAX_BODY = 262_144  # everything except files is a form
-STRANGERS_SENDING = 100  # at once. Their sign-ins are tiny, so more than this is somebody filling the server with half-sent ones
+STRANGERS_SENDING = 100  # at once. More than this is somebody filling the server with half-sent sign-ins. A real one is tiny and arrives whole
 OPEN_AT_ONCE = 450  # connections. Windows can wait for 512, and one more would stop the dashboard
 FROM_ONE_PLACE = 300  # of them from one address: a computer, or a Wi-Fi router with everybody's phones behind it
 LEAVE = {"Connection": "close"}  # frees the place at once. Not for people who may still be sending: they would never see the answer
@@ -90,7 +90,7 @@ async def refused(request: Request) -> Response | None:
             body = bytearray()
             most, seconds = (16_384, 5) if stranger else (MAX_BODY, 20)
             if stranger and _busy["strangers"] >= STRANGERS_SENDING:
-                return Response("Busy, please try again", status_code=503, headers=LEAVE)
+                seconds = 0.5  # not refused: that would keep the team out for as long as somebody does this
             _busy["strangers"] += stranger
             try:
                 async with asyncio.timeout(seconds):  # nobody can keep a place occupied by sending one letter at a time
