@@ -1879,9 +1879,11 @@ def watch(app: Application) -> None:
     silent = 0
     while silent < HANGS:
         time.sleep(30)
+        alive = time.monotonic() - app.bot_data.get("pulse", time.monotonic()) < 60  # no pulse yet: still starting
         try:
-            httpx.get(f"http://127.0.0.1:{web.PORT}/static/icon.svg", timeout=10).raise_for_status()
-            alive = time.monotonic() - app.bot_data.get("pulse", time.monotonic()) < 60  # no pulse yet: still starting
+            httpx.get(f"http://127.0.0.1:{web.PORT}/static/icon.svg", timeout=10)
+        except (httpx.ReadError, httpx.RemoteProtocolError):
+            pass  # turned away at the door, like a "busy": too many visitors, which a restart wouldn't change
         except httpx.HTTPError:
             alive = False
         silent = 0 if alive else silent + 1

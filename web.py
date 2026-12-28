@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import ClientDisconnect
 from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
 import daily
@@ -46,14 +47,25 @@ OLD_DAYS = 60  # more than the eight weeks the chart shows
 CHANGES_A_MINUTE = 35  # by one person. Fewer than the 40 the server handles at once, so nobody can keep it busy alone
 AT_ONCE = {"news": 12, "file": 5}  # by one person: pages waiting for news, and files on their way. Nobody can take every place
 MAX_BODY = 262_144  # everything except files is a form
+STRANGERS_SENDING = 100  # at once. Their sign-ins are tiny, so more than this is somebody filling the server with half-sent ones
 OPEN_AT_ONCE = 450  # connections. Windows can wait for 512, and one more would stop the dashboard
 FROM_ONE_PLACE = 300  # of them from one address: a computer, or a Wi-Fi router with everybody's phones behind it
+LEAVE = {"Connection": "close"}  # frees the place at once. Not for people who may still be sending: they would never see the answer
 SILENT_SECONDS = 10  # for a connection that asks for nothing
 SHOWN_INLINE = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # anything else is only ever downloaded
 CODE = store.HERE  # templates and static files stay here even when tests move the data
 
+
+class Static(StaticFiles):
+    def lookup_path(self, path: str):
+        try:
+            return super().lookup_path(path)
+        except OSError:  # Windows refuses names like a<b. Anyone can ask for one, and each would write an error to bot.log
+            return "", None
+
+
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-app.mount("/static", StaticFiles(directory=CODE / "static"), name="static")
+app.mount("/static", Static(directory=CODE / "static"), name="static")
 app.state.bot = None  # the bot's Telegram username, set once it has connected
 app.state.in_telegram = False  # true once @BotFather knows the dashboard's address, so a link can open a ticket inside Telegram
 pages = Jinja2Templates(CODE / "templates")
@@ -77,6 +89,9 @@ async def refused(request: Request) -> Response | None:
         if not re.fullmatch(r"/api/ticket/\d+/file", path):  # add_file() checks who is asking before it reads anything
             body = bytearray()
             most, seconds = (16_384, 5) if stranger else (MAX_BODY, 20)
+            if stranger and _busy["strangers"] >= STRANGERS_SENDING:
+                return Response("Busy, please try again", status_code=503, headers=LEAVE)
+            _busy["strangers"] += stranger
             try:
                 async with asyncio.timeout(seconds):  # nobody can keep a place occupied by sending one letter at a time
                     async for part in request.stream():
@@ -84,7 +99,11 @@ async def refused(request: Request) -> Response | None:
                         if len(body) > most:
                             return Response("Too large", status_code=413)
             except TimeoutError:
-                return Response("Too slow", status_code=408)
+                return Response("Too slow", status_code=408, headers=LEAVE)
+            except ClientDisconnect:
+                return Response("Cut off", status_code=400)
+            finally:
+                _busy["strangers"] -= stranger
             request._body = bytes(body)
     return None
 
@@ -429,10 +448,10 @@ def _happened(row, who: str, me: str) -> str:
 
 
 def _find(db, viewer, ticket_id: int):
-    row = store.get(db, ticket_id)
-    if not row or row["status"] == "draft" or not row["ticket"] or not store.may_read(db, viewer, row):
+    rows = _visible(db, viewer, "id = ?", ticket_id)
+    if not rows:
         raise HTTPException(404, "Ticket not found.")  # the same answer either way, so nobody learns it exists
-    return row
+    return rows[0]
 
 
 def _part_in(db, viewer, ticket_id: int) -> None:

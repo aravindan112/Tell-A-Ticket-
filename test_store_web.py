@@ -1410,3 +1410,64 @@ def test_empty_messages_and_files_and_absurd_numbers_get_an_answer(office):
     assert empty.status_code >= 400 and "empty" in empty.json()["detail"]
     assert asha.get("/api/ticket/99999999999999999999999").status_code == 422
     assert [line["kind"] for line in asha.get(page).json()["history"]] == ["raised", "assigned"]
+
+
+# --- before the dashboard gets a public address -----------------------------
+
+
+def test_a_draft_that_was_dropped_stays_private(db):
+    """Its number is missing on the board, so an admin could have asked for exactly that one."""
+    asha, ben = browser(db, "Asha"), who(db, "Ben")["id"]
+    dropped, sent = store.add_draft(db, ben, "never mind", 1), add(db)
+    with db:
+        db.execute("UPDATE tickets SET ticket = (SELECT ticket FROM tickets WHERE id = ?), status = 'cancelled' WHERE id = ?", (sent, dropped))
+    assert asha.get(f"/api/ticket/{sent}").status_code == 200
+    for person in (asha, browser(db, "Ben")):
+        assert person.get(f"/api/ticket/{dropped}").status_code == 404
+
+
+def test_strangers_cannot_write_errors_into_the_log(db, door, caplog):
+    for name in ("a%3Cb", "a%7Cb", "%22", "x" * 300, "x" * 5000, "%00", "..%5C..%5C.env", "CON"):
+        assert TestClient(web.app).get(f"/static/{name}").status_code == 404, name
+    for _ in range(3):
+        with socket.create_connection(door) as one:
+            one.sendall(HALF_SENT)
+            until(lambda: web._busy["strangers"] == 1)
+        until(lambda: web._busy["strangers"] == 0)
+    assert not caplog.records
+
+
+def whole_answer(one):
+    """Fails if the server keeps the connection, and with it a place, after its answer."""
+    one.settimeout(8)
+    return b"".join(iter(lambda: one.recv(1000), b""))
+
+
+HALF_SENT = b"POST /telegram HTTP/1.1\r\nHost: x\r\nX-Board: 1\r\nContent-Length: 100\r\n\r\n"
+
+
+def test_a_refused_page_still_learns_why(db, door):
+    """Ending the connection right after the answer would lose it for someone who is still sending."""
+    ben, long = browser(db, "Ben").cookies["who"], b'{"title": "' + b"x" * 400_000 + b'"}'
+    for who_is_it, status in ((ben, 413), ("expired", 401)):
+        with socket.create_connection(door, timeout=5) as one:
+            one.sendall(f"POST /api/ticket HTTP/1.1\r\nHost: x\r\nX-Board: 1\r\nCookie: who={who_is_it}\r\nContent-Length: {len(long)}\r\n\r\n".encode() + long)
+            assert one.recv(1000).startswith(f"HTTP/1.1 {status}".encode())
+
+
+def test_half_sent_sign_ins_leave_room_for_everybody_else(db, door, monkeypatch):
+    monkeypatch.setattr(web, "STRANGERS_SENDING", 3)
+    monkeypatch.setattr(web, "SILENT_SECONDS", 60)
+    held = [socket.create_connection(door) for _ in range(3)]
+    for one in held:
+        one.sendall(HALF_SENT)
+    until(lambda: web._busy["strangers"] == 3)
+    late = socket.create_connection(door, timeout=5)
+    late.sendall(HALF_SENT)
+    assert whole_answer(late).startswith(b"HTTP/1.1 503"), "told to come back"
+    ben = browser(db, "Ben").cookies["who"]
+    ask = socket.create_connection(door, timeout=5)
+    ask.sendall(f"POST /api/read HTTP/1.1\r\nHost: x\r\nX-Board: 1\r\nCookie: who={ben}\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{{\"ticket\": 1}}".encode())
+    assert (told := ask.recv(1000)).startswith(b"HTTP/1.1 200"), f"whoever is signed in isn't counted with them {told}"
+    assert all(whole_answer(one).startswith(b"HTTP/1.1 408") for one in held)
+    until(lambda: web._busy["strangers"] == 0)
