@@ -996,7 +996,7 @@ function openForm(ticket, main) {
     h("h1", heading), main && h("p.soft", main.title),
     !ticket && !data.me.raises && h("p.soft", "For work somebody gave you directly. It goes on your own list, and admins and project managers can see it there. Say in the details who asked for it."),
     field("Title", h("input", { name: "title", required: true, maxlength: 200, value: ticket?.title || "", placeholder: "Close timing on the channelizer" })),
-    field("Details", h("textarea", { name: "details", maxlength: 8000, rows: 6 }, ticket?.details || "")),
+    field("Details", h("textarea", { name: "details", maxlength: 40000, rows: 6 }, ticket?.details || "")),
     h(".pair",
       field("Owner", h("select", { name: "owner", required: data.me.role === "manager" || !!person(ticket?.owner)?.active }, !only && h("option", { value: "" }, "Nobody yet"), team)),
       field("Priority", h("select", { name: "priority" }, priorityOptions(ticket || main)))),

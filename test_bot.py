@@ -570,6 +570,19 @@ def test_long_and_html_text_fits_one_message_and_breaks_no_tags(chat):
         assert chat.ticket.title in mine.text and "<3> &" in mine.text and len(mine.text) <= 4096
 
 
+def test_text_full_of_emoji_fits_too_as_telegram_counts_most_of_them_twice(chat):
+    chat.ticket.details = "🔧" * 2500
+    chat.heard = SPOKEN + " 🔩" * 1500
+    chat.voice()
+    card, length = chat.last(LEAD), lambda message: len(message.text.encode("utf-16-le")) // 2
+    assert length(card) <= 4096 and "the rest is on the dashboard" in card.text
+    chat.tap("Send to Meera", card)
+    assert "🔧" in chat.last(MEERA).text and length(chat.last(MEERA)) <= 4096
+    sent = []
+    asyncio.run(bot.say(NS(bot=NS(send_message=AsyncMock(side_effect=lambda to, text: sent.append(text)))), MEERA, "🔧" * 5000))
+    assert "".join(sent) == "🔧" * 5000 and max(len(part) for part in sent) == 2000
+
+
 # --- one message per ticket -------------------------------------------------
 
 

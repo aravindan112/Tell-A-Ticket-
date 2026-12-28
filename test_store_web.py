@@ -1,14 +1,18 @@
 """People, roles, name matching and what the dashboard lets each person see and do."""
 
+import asyncio
 import csv
 import hashlib
 import hmac
 import io
 import json
 import re
+import socket
 import sqlite3
+import threading
 import time
 from datetime import date
+from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
@@ -74,6 +78,10 @@ def add(db, by="Asha", owner="Ben", title="Fix clock"):
         giver = by if store.may_give(db, who(db, by), who(db, owner)) else "Asha"
         store.assign(db, ticket_id, who(db, owner), who(db, giver)["id"])
     return ticket_id
+
+
+def manager(db, name):
+    store.change_person(db, who(db, name)["id"], name, "manager", "", "")
 
 
 # --- people -----------------------------------------------------------------
@@ -421,11 +429,11 @@ def test_signing_out_ends_every_copy_of_the_sign_in(db):
     assert here.post("/logout").status_code == 200 and copied.get("/api/board").status_code == 401
 
 
-def test_huge_request_from_a_stranger_is_cut_off(db):
-    big = (b"x" * 10_000 for _ in range(20))
+def test_huge_request_is_cut_off(db):
+    big = (b"x" * 1000 for _ in range(20))
     assert TestClient(web.app, headers=BOARD).post("/login", content=big).status_code == 413
     for path in ("/api/asking/file", "/api/person/x/file"):  # only real uploads may be larger
-        assert browser(db, "Ben").post(path, content=b"[" * 100_000).status_code == 413
+        assert browser(db, "Ben").post(path, content=b"[" * 300_000).status_code == 413
 
 
 def test_private_pages_are_not_kept_and_a_tunnel_needs_https(db, monkeypatch):
@@ -621,6 +629,7 @@ def test_news_is_one_line_per_ticket_newest_first_in_plain_words(db):
 
 
 def test_reading_a_ticket_clears_it_for_that_person_only_and_looking_up_does_not(db):
+    manager(db, "Chitra")
     first, second = add(db, by="Chitra"), add(db, by="Chitra")
     say(db, "Asha", first, "When?")
     ben = browser(db, "Ben")
@@ -654,6 +663,7 @@ def test_reading_on_one_device_reaches_the_others_and_nobody_else(db):
 
 
 def test_an_admin_who_joined_the_thread_hears_the_answer_and_nobody_else_does(db):
+    manager(db, "Chitra")
     ticket_id = add(db, by="Chitra")
     store.change_person(db, who(db, "Chandra")["id"], "Chandra", "admin", "", "")  # sees it, but never joined in
     say(db, "Asha", ticket_id, "Which clock?")
@@ -663,6 +673,7 @@ def test_an_admin_who_joined_the_thread_hears_the_answer_and_nobody_else_does(db
 
 
 def test_page_names_only_those_who_will_get_the_message_in_telegram(db):
+    manager(db, "Chitra")
     ticket_id = add(db, by="Chitra")
     tells = lambda name: browser(db, name).get(f"/api/ticket/{ticket_id}").json()["tells"]
     assert tells("Ben") == ["Chitra"]
@@ -1115,3 +1126,164 @@ def test_a_new_start_puts_everything_into_the_database_file_itself(tmp_path):
     copied = tmp_path / "copy.db"
     copied.write_bytes((tmp_path / "t.db").read_bytes())
     assert [person["name"] for person in store.people(store.open_db(copied))] == ["Asha"]
+
+
+# --- what the audit of 28 December found ------------------------------------
+
+
+@pytest.fixture
+def door(monkeypatch):
+    """The real server on a free port."""
+    monkeypatch.setattr(web, "SILENT_SECONDS", 0.4)
+    with socket.create_server(("127.0.0.1", 0)) as entrance:
+        server = web.uvicorn.Server(web.uvicorn.Config(web.app, http=web.Door, log_level="error", timeout_keep_alive=60))
+        running = threading.Thread(target=lambda: asyncio.run(server.serve([entrance]), loop_factory=asyncio.SelectorEventLoop))
+        running.start()
+        yield entrance.getsockname()
+        server.should_exit = server.force_exit = True
+        running.join()
+
+
+def closed(one, seconds=5.0):
+    one.settimeout(seconds)
+    try:
+        return one.recv(1000) == b""
+    except TimeoutError:
+        return False
+    except OSError:
+        return True
+
+
+def test_connections_that_ask_for_nothing_are_ended(db, door):
+    held = [socket.create_connection(door) for _ in range(4)]
+    for one in held:
+        one.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n")  # and never the rest
+    assert all(closed(one) for one in held)
+    again = socket.create_connection(door, timeout=5)
+    again.sendall(b"GET /static/icon.svg HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert again.recv(20).startswith(b"HTTP/1.1 200")
+    again.sendall(b"GET / HT")  # a second request that never ends, on a connection that was good
+    while again.recv(100_000):
+        pass
+
+
+@pytest.mark.parametrize("limit", ["FROM_ONE_PLACE", "OPEN_AT_ONCE"])
+def test_nobody_can_take_every_connection(db, door, monkeypatch, limit):
+    monkeypatch.setattr(web, limit, 6)
+    monkeypatch.setattr(web, "SILENT_SECONDS", 60)
+    held = [socket.create_connection(door) for _ in range(6)]
+    assert closed(socket.create_connection(door)) and not closed(held[0], 0.2)
+
+
+def test_dashboard_comes_back_on_the_same_port_after_a_crash(db, monkeypatch):
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        monkeypatch.setattr(web, "PORT", free.getsockname()[1])
+    tries, seen, waits = [], [], []
+
+    class Server:
+        def __init__(self, config):
+            seen.append(config.http)
+
+        async def serve(self, sockets):
+            tries.append(sockets[0].getsockname()[1])
+            raise ValueError("too many file descriptors in select()")
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            raise StopIteration
+
+    monkeypatch.setattr(web.uvicorn, "Server", Server)
+    monkeypatch.setattr(web.time, "sleep", wait)
+    with pytest.raises(StopIteration):
+        web.serve()
+    assert tries == [web.PORT] * 3 and set(seen) == {web.Door}
+
+
+def test_an_engineer_learns_nothing_about_others_when_a_ticket_cannot_be_reopened(db):
+    main = add(db, owner="Asha")
+    part = store.add_draft(db, who(db, "Asha")["id"], "x", 0, main)
+    store.update(db, part, ticket=Ticket(title="Part", project_code="K7", owner=None, priority=None, due_date=None, details="").model_dump_json())
+    store.confirm(db, part)
+    store.assign(db, part, who(db, "Ben"), who(db, "Asha")["id"])
+    store.set_status(db, part, "done", who(db, "Ben")["id"])
+    store.set_status(db, main, "cancelled", who(db, "Asha")["id"])
+    move = lambda name: browser(db, name).post(f"/api/ticket/{part}/status", json={"status": "in_progress"})
+    assert move("Ben").status_code == move("Asha").status_code == 409
+    assert "ask an admin" in move("Ben").json()["detail"] and "K7" not in move("Ben").text
+    assert f"K7-{main}" in move("Asha").text
+
+
+def test_trying_numbers_does_not_list_the_team(db):
+    ben, form = browser(db, "Ben"), {"title": "Mine", "details": "", "project": "", "priority": None, "due": None}
+    mine = ben.post("/api/ticket", json=form | {"owner": None}).json()["id"]
+    for send in (lambda owner: ben.post("/api/ticket", json=form | {"owner": owner}), lambda owner: ben.put(f"/api/ticket/{mine}", json=form | {"owner": owner})):
+        real, nobody = send(who(db, "Chitra")["id"]), send(9999)
+        assert (real.status_code, real.text) == (nobody.status_code, nobody.text) and real.status_code == 409
+
+
+def test_an_engineers_own_ticket_is_gone_from_them_once_an_admin_gives_it_away(db):
+    ben, form = browser(db, "Ben"), {"title": "Mine", "details": "", "project": "", "priority": None, "due": None}
+    mine = ben.post("/api/ticket", json=form | {"owner": None}).json()["id"]
+    assert ben.get(f"/api/ticket/{mine}").json()["may_edit"]
+    store.assign(db, mine, who(db, "Chitra"), who(db, "Asha")["id"])
+    say(db, "Chitra", mine, "Secret answer")
+    assert ben.get(f"/api/ticket/{mine}").status_code == 404
+    assert ben.put(f"/api/ticket/{mine}", json=form | {"owner": who(db, "Ben")["id"], "priority": "P0"}).status_code == 404
+    assert ben.post(f"/api/ticket/{mine}/status", json={"status": "cancelled"}).status_code == 404
+    assert "Secret" not in ben.get("/api/board").text and not store.may_edit(who(db, "Ben"), store.get(db, mine))
+    assert browser(db, "Chitra").get(f"/api/ticket/{mine}").status_code == 200
+
+
+def test_a_newcomer_with_a_former_members_name_starts_with_nothing(db):
+    ticket_id, asha = add(db, owner="Ben"), who(db, "Asha")["id"]
+    store.set_status(db, ticket_id, "done", who(db, "Ben")["id"])
+    earlier = who(db, "Ben")["id"]
+    for round in (1, 2):  # the second one leaves too
+        store.disconnect(db, who(db, "Ben")["id"], asha, leave=True)
+        store.add_person(db, "Ben")
+        assert who(db, "Ben")["id"] not in (earlier, asha)
+        db.execute("UPDATE people SET telegram_id = 9000 + id WHERE name = 'Ben'")
+        db.commit()
+    assert browser(db, "Ben").get("/api/board").json()["tickets"] == [] and browser(db, "Ben").get(f"/api/ticket/{ticket_id}").status_code == 404
+    row = store.get(db, ticket_id)
+    assert store.name(db, row["owner_id"]) == Ticket.model_validate_json(row["ticket"]).owner == f"Ben (former, {earlier})"
+
+
+def test_a_long_ticket_can_still_be_changed_on_the_dashboard(db):
+    ticket_id, words = add(db), "Measure the clock. " * 1500
+    form = {"title": "Clock", "details": words, "owner": who(db, "Ben")["id"], "project": "K7", "priority": "P1", "due": None}
+    assert browser(db, "Asha").put(f"/api/ticket/{ticket_id}", json=form).status_code == 200
+
+
+def test_a_file_that_could_not_be_written_leaves_no_trace(db, monkeypatch):
+    ticket_id = add(db)
+
+    def full(*args):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", full)
+    before = db.execute("SELECT count(*) FROM history").fetchone()[0]
+    with pytest.raises(OSError):
+        store.add_file(db, ticket_id, "plan.pdf", b"x", who(db, "Ben")["id"])
+    assert db.execute("SELECT count(*) FROM files").fetchone()[0] == 0 and db.execute("SELECT count(*) FROM history").fetchone()[0] == before
+
+
+def test_somebody_elses_file_looks_like_one_that_is_not_there(db):
+    store.add_file(db, add(db), "plan.pdf", b"x", who(db, "Ben")["id"])
+    there, not_there = (browser(db, "Chitra").get(f"/api/file/{n}") for n in (1, 99))
+    assert (there.status_code, there.text) == (not_there.status_code, not_there.text)
+
+
+def test_a_request_only_connects_and_never_sets_the_database_up_again(db, monkeypatch):
+    asha, done = browser(db, "Asha"), []
+    connect = sqlite3.connect
+
+    def watched(*args, **options):
+        one = connect(*args, **options)
+        one.set_trace_callback(done.append)
+        return one
+
+    monkeypatch.setattr(sqlite3, "connect", watched)
+    assert asha.get("/api/board").status_code == 200
+    assert done and not any("checkpoint" in line or "CREATE" in line for line in done)  # a save had to wait for these, up to seconds on a busy PC

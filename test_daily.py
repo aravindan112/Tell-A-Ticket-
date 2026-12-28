@@ -140,6 +140,20 @@ def test_the_recap_says_what_happened_and_names_each_ticket_once(db, add):
     assert "ask in the ticket's messages on the /dashboard" in said
 
 
+def test_the_recap_of_a_very_busy_day_is_still_one_message(db, add):
+    long = "🔧" * 40 + " Check the reference clock of the second receiver board"
+    for n in range(6):
+        add(long, status="done", priority="P0")
+        add(long, status="blocked", reason="🔩" * 40 + " waiting for the vendor")
+        add(long, due=-3)
+        add(long, owner=None, status="new")
+        add(long, by=BEN)
+        add(long, status="in_progress")
+        add(long, status="in_progress", age=20)
+    shown = text(daily.write(db, someone(db, ASHA), "recap", NOON))
+    assert len(shown.encode("utf-16-le")) // 2 < 4096 and "6 finished" in shown and "+ " in shown and shown.count("<b>") == 8
+
+
 def test_the_recap_shows_what_engineers_added_for_themselves(db, add):
     add("Clock check", by=BEN, status="in_progress", priority="P1"), add("Given work", status="in_progress"), add("Older", by=BEN, status="blocked", reason="parts", age=3)
     said = text(daily.write(db, someone(db, ASHA), "recap", NOON))
