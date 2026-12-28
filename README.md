@@ -18,7 +18,7 @@ Speech recognition and ticket writing run on your own PC. No cloud AI is used.
 
 - **Tickets by voice:** create, correct, divide into subtickets and update them.
 - **Live dashboard:** board, workload, calendar, finished tickets and an Excel export, on a phone or a computer.
-- **Radar:** every open ticket is a blip. The closer to the centre, the sooner it is due.
+- **Radar:** every open ticket is a blip. The closer to the centre, the sooner it is due. Point at a ticket or a person in a list, and the radar marks where they are.
 - **Daily messages:** what to do first at 9:00, "how far are these?" at 17:00, and a recap at 18:00.
 - **Messages and files** on each ticket, in Telegram and on the dashboard.
 - **Work only:** insults and nude pictures are refused.
