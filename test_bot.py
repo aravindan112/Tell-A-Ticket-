@@ -1879,6 +1879,9 @@ def test_everything_people_send_has_an_answer():
     assert [answers(text="hello"), answers(voice=file), answers(audio=file), answers(photo=[file]), answers(document=file)] == [
         bot.on_text, bot.on_voice, bot.on_voice, bot.on_file, bot.on_file]  # fmt: skip
     assert [answers(video=file), answers(video_note=file)] == [bot.on_video, bot.on_video]
+    sticker = file | {"is_animated": False, "is_video": False, "type": "regular"}
+    assert [answers(sticker=sticker), answers(location={"longitude": 1, "latitude": 1})] == [bot.start, bot.start]
+    assert answers(delete_chat_photo=True) is None  # Telegram's own notes about the chat
 
 
 # --- saying how far it is ---------------------------------------------------
@@ -2032,3 +2035,33 @@ def test_where_telegram_refuses_to_edit_a_new_card_takes_the_old_ones_place(sent
     sent.tap("In progress", sent.ping, MEERA)
     [card] = sent.bot.visible(MEERA)
     assert card is not sent.ping and list(card.buttons) == GOING and len(sent.bot.visible(LEAD)) == 1
+
+
+# --- careless input ----------------------------------------------------------
+
+
+def test_a_deadline_that_is_over_is_said_on_the_card_and_asked_for(chat):
+    chat.heard, chat.ticket = "Meera, check pin 14 on the K7 by yesterday, high priority.", chat.ticket.model_copy(update={"due_date": None})
+    chat.voice()
+    assert "⚠️ “yesterday” is already over, so there is no due date yet. Reply with a new one" in chat.last(LEAD).text
+    assert "You didn't say" not in chat.last(LEAD).text  # they did
+
+
+def test_a_ticket_that_waited_until_its_day_was_over_is_not_sent_without_a_new_one(chat):
+    due = chat.ticket.due_date
+    chat.ticket = chat.ticket.model_copy(update={"due_date": date(2026, 11, 30)})
+    chat.voice()
+    chat.tap("Send to Meera", chat.last(LEAD))
+    assert chat.toast == "30 November 2026 is already over. Please change the due date."
+    assert chat.to(MEERA) == [] and chat.row()["status"] == "draft"
+    chat.ticket = chat.ticket.model_copy(update={"due_date": due})
+    chat.text("by the 24th", chat.last(LEAD))
+    chat.tap("Send to Meera", chat.last(LEAD))
+    assert len(chat.to(MEERA)) == 1
+
+
+def test_changing_a_sent_ticket_to_a_day_that_is_over_asks_for_another(sent):
+    sent.tap("Edit", sent.receipt)
+    sent.text("Change the date to yesterday", sent.last(LEAD))
+    assert "“yesterday” is already over. When is it due?" in sent.last(LEAD).text
+    assert sent.now().due_date == date(2026, 12, 24) and len(sent.to(MEERA)) == 1

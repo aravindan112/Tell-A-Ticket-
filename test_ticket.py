@@ -561,3 +561,38 @@ HINTS = ["Meera", "Rohith", "FPGA", "UART", "FIFO", "RTL"]
 def test_what_nobody_said_is_not_taken_for_words(heard, sure, silent, loudness, seconds, text, problem):
     kept, trouble = tk._trouble(heard, sure, silent, loudness, seconds, HINTS)
     assert kept == text and (problem in trouble if problem else not trouble)
+
+
+# --- a deadline that can't be one ---------------------------------------------
+
+MONDAY = date(2026, 12, 28)
+
+
+@pytest.mark.parametrize(
+    "said, day, why",
+    [
+        ("by 20 December", date(2026, 12, 20), "20 December 2026 is already over"), ("by December 20", date(2026, 12, 20), "20 December 2026 is already over"), ("by 20 December 2025", date(2025, 12, 20), "20 December 2025 is already over"),
+        ("by yesterday", None, "“yesterday” is already over"), ("by last Friday", None, "“last Friday” is already over"), ("by 30 February", None, "There is no 30 February"), ("change the date to 20 December", date(2026, 12, 20), "20 December 2026 is already over"),
+        ("by 20 December 2027", date(2027, 12, 20), ""), ("by 20 December next year", date(2027, 12, 20), ""), ("by 5 January", date(2027, 1, 5), ""), ("by the 20th", date(2027, 1, 20), ""), ("by 15 August", date(2027, 8, 15), ""), ("by today", MONDAY, ""),
+        ("by 20 December 2045", date(2045, 12, 20), "20 December 2045 is more than five years away"), ("in 99999999999 days", None, ""),
+        ("It failed last Friday, fix it by Wednesday", date(2026, 12, 30), ""), ("It worked until yesterday", None, ""), ("Go back to yesterday's build", None, ""), ("Compare it to last week", None, ""), ("by the last week of January", None, ""),
+    ],
+)  # fmt: skip
+def test_a_day_that_is_over_is_no_deadline(said, day, why):
+    assert (spoken_date(said, MONDAY), tk.wrong_deadline(said, MONDAY)) == (day, why)
+
+
+def test_a_deadline_that_is_over_stays_out_of_the_ticket_and_in_the_text(monkeypatch):
+    said = "Check the fan by 20 December."
+    monkeypatch.setattr(tk, "_written", lambda messages: make(title="Check the fan", details=said, owner=None, project_code=None, priority=None, due_date=date(2026, 12, 20)))
+    ticket = tk.write_ticket(said, Words([], [], [], [], {}), MONDAY, "Asha")
+    assert ticket.due_date is None and "20 December" in ticket.details
+
+
+@pytest.mark.parametrize("correction", ["Change the date to 20 December.", "Make it two weeks earlier.", "The due date is yesterday."])
+def test_an_edit_to_a_day_that_is_over_changes_nothing(monkeypatch, correction):
+    before = make(title="Check the fan", details="Check the fan.", owner=None, project_code=None, priority=None, due_date=date(2027, 1, 5))
+    for model_says in (date(2026, 12, 20), None):
+        monkeypatch.setattr(tk, "_written", lambda messages: before.model_copy(update={"due_date": model_says}))
+        assert tk.write_ticket("Check the fan by 5 January.", Words([], [], [], [], {}), MONDAY, "Asha", before, correction) == before
+    assert tk.wrong_deadline(correction, MONDAY, before.due_date).endswith("is already over")

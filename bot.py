@@ -206,7 +206,8 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
 
 def facts(t: tk.Ticket, *first_and_last: str | None) -> str:
     first, *last = first_and_last
-    due = t.due_date and f"due {t.due_date:%a} {t.due_date.day} {t.due_date:%b}"
+    far = t.due_date and (t.due_date - datetime.now(tk.IST).date()).days > 300  # "20 Dec" alone would be read as this year's
+    due = t.due_date and f"due {t.due_date:%a} {t.due_date.day} {t.due_date:%b}{f' {t.due_date.year}' if far else ''}"
     level = t.priority and f"{daily.MARKS[t.priority]} {daily.LEVELS[t.priority]}"
     return " · ".join(filter(None, [first, level, due, *last]))
 
@@ -341,6 +342,8 @@ def parts_text(db: sqlite3.Connection, main: tk.Ticket, parts: list[tk.Part], ro
         lines = [facts(t.model_copy(update={"priority": own.get("priority")}), name, own.get("project_code"))]
         if tk._letters(t.details) != tk._letters(t.title):
             lines.append(clip(t.details, max(room // len(parts) - 160, 60), "…"))
+        if not t.due_date and (wrong := tk.wrong_deadline(part.said, datetime.now(tk.IST).date())):
+            lines.append(f"⚠️ {wrong}, so it has no due date")
         if part.missing:
             lines.append(clip(f"⚠️ Heard, but not in it: {', '.join(part.missing)}", 200))
         if part.invented:
@@ -349,11 +352,11 @@ def parts_text(db: sqlite3.Connection, main: tk.Ticket, parts: list[tk.Part], ro
     return "\n\n".join(shown)
 
 
-def unsaid(t: tk.Ticket, has_owner: bool, task: bool, asked: bool = True) -> list[str]:
+def unsaid(t: tk.Ticket, has_owner: bool, task: bool, asked: bool = True, due: bool = False) -> list[str]:
     """What a new ticket still lacks, and what to say to add it."""
     lacks = [
         (task, "what has to be done", "check the clock on the new board"), (has_owner or t.owner, "who should do it", "for Meera"), (asked, "who asked for it", "Ravi asked me"),
-        (t.project_code, "which program it is for", "for Orion"), (t.priority, "how urgent it is", "high priority"), (t.due_date, "when it's due", "by Friday"),
+        (t.project_code, "which program it is for", "for Orion"), (t.priority, "how urgent it is", "high priority"), (t.due_date or due, "when it's due", "by Friday"),
     ]  # fmt: skip
     lacks = [(what, example) for there, what, example in lacks if not there]
     if not lacks:
@@ -413,10 +416,14 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     elif t.owner and not named:
         checks.append(f"⚠️ I can't tell who should do it from “{clip(t.owner, 100)}”. {then}")
     task = t.title != tk.NO_TASK
+    had = None if is_draft else tk.Ticket.model_validate_json(row["ticket"]).due_date
+    wrong = tk.wrong_deadline(row["source"] if is_draft else pending["said"], datetime.now(tk.IST).date(), had) if t.due_date == had else ""
+    if wrong:
+        checks.append(f"⚠️ {wrong}, so {'there is no due date yet' if is_draft else 'the due date stays as it was'}. Reply with a new one, for example “by Friday”.")
     if note.get("sound"):
         checks.append(f"⚠️ {note['sound']} Please check every word, or cancel this and say it again.")
     if is_draft:
-        checks += unsaid(t, bool(owner or parts), task, not own or says_who_asked(db, viewer, row["source"]))
+        checks += unsaid(t, bool(owner or parts), task, not own or says_who_asked(db, viewer, row["source"]), bool(wrong))
     if own:
         checks.append("It goes on your own list. Admins and project managers can see there that you added it yourself.")
     elif owner and (is_draft or moved and not refused):
@@ -1267,12 +1274,14 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
         return False
     if before and after == before and parts == had:
         await show(context, me, ticket_id)
-        await ask(context, me, ticket_id, f"{CHANGE} I couldn't find a change in that, so nothing is different.", "Pin 40, not 14")
+        wrong = tk.wrong_deadline(correction, today, before.due_date)
+        why = f"{wrong}. When is it due?" if wrong else "I couldn't find a change in that, so nothing is different."
+        await ask(context, me, ticket_id, f"{CHANGE} {why}", "By Friday" if wrong else "Pin 40, not 14")
         return False
     if before and not about:
         missing, invented = old.get("missing", []), old.get("invented", [])
     elif before:
-        missing, invented = tk.edit_gaps(before, about, after, words)
+        missing, invented = tk.edit_gaps(before, tk.without_wrong_deadline(about, today, before.due_date), after, words)
     else:
         missing, invented = tk.find_gaps(about, after, words)
     missing = [word for word in missing if word not in me["name"]]  # "GM here" needn't be in the ticket
@@ -1615,6 +1624,7 @@ def listen_to(app: Application) -> None:
     app.add_handler(MessageHandler(private & (filters.PHOTO | filters.Document.ALL), on_file))
     app.add_handler(MessageHandler(private & (filters.VIDEO | filters.VIDEO_NOTE), on_video))
     app.add_handler(MessageHandler(private & filters.TEXT, on_text))
+    app.add_handler(MessageHandler(private & ~filters.StatusUpdate.ALL, start))  # a sticker, a place, a contact: no answer looks like a broken bot
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|todo|start|block|done|change):\d+$|^give:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(on_day, pattern=r"^day:(start|block|done|still):\d+$"))
     app.add_handler(CallbackQueryHandler(on_pick, pattern=r"^pick:(todo|start|block|done|show|none|new):\d+$"))

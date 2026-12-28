@@ -489,6 +489,7 @@ def read_file(file_id: int, db=Depends(database), viewer=Depends(signed_in)):
 
 
 class Fields(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)  # a title of only spaces is none
     title: str = Field(min_length=1, max_length=200)
     details: str = Field(max_length=40_000)  # a ticket can grow by voice; one that is longer than this couldn't be changed here
     owner: int | None
@@ -507,6 +508,7 @@ class Status(BaseModel):
 
 
 class Comment(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     text: str = Field(min_length=1, max_length=4000)
 
 
@@ -643,7 +645,9 @@ class Engineer(BaseModel):
 
 
 @app.exception_handler(RequestValidationError)
-def not_understood(request: Request, error: RequestValidationError):
+@app.exception_handler(UnicodeEncodeError)  # an emoji cut in half
+@app.exception_handler(OverflowError)  # a ticket number with thirty digits
+def not_understood(request: Request, error: Exception):
     """The usual answer repeats what was sent, and fails on half a letter."""
     return JSONResponse({"detail": "That couldn't be saved. Check the fields and try again."}, status_code=422)
 

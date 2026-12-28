@@ -78,7 +78,10 @@ const daysSince = (iso) => Math.round((today() - day(iso)) / 864e5);
 /** Finished a while ago: off the board. It stays on the Finished page for good. */
 const filed = (ticket) => ticket.status === "done" && daysSince(ticket.done) >= KEPT;
 const longDate = (iso) => day(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
-const shortDate = (iso) => day(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+/** With the year if it is far away: "20 Dec" alone would be read as this year's. */
+const shortDate = (iso) => day(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: Math.abs(day(iso) - today()) > 300 * 864e5 ? "numeric" : undefined });
+/** The first day that can be chosen: today, or the day it already has if that is over. */
+const firstDue = (ticket) => (ticket?.due && ticket.due < data.today ? ticket.due : data.today);
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 /** Without subtickets whose main ticket is in there too: that one stands for them, so nothing is shown or counted twice. */
 const outer = (tickets) => { const ids = new Set(tickets.map((ticket) => ticket.id)); return tickets.filter((ticket) => !ids.has(ticket.parent)); };
@@ -842,10 +845,11 @@ async function openTicket(id) {
   panel.dataset.id = id;
   const steps = ["assigned", "in_progress", "blocked", "done"];
   const local = data.tickets.find((one) => one.id === id) || ticket;
-  const quick = ticket.may_edit && isOpen(ticket), set = (key, read = String) => async ({ target }) => {
-    if (key === "due" && target.value && target.value < "2020") return; // still typing the year
+  const quick = ticket.may_edit && isOpen(ticket), set = (key, read = String) => async ({ target, type }) => {
+    if (key === "due" && target.value && target.value < "1000" && type === "change") return; // still typing the year
     const value = target.value ? read(target.value) : null;
     if (await saveFields(id, { [key]: value })) say(key === "owner" ? `${ticket.number} is with ${nameOf(value)} now` : "Saved");
+    else target.value = ticket[key] ?? ""; // refused, so it shows what is saved
     target.blur(); // or the panel would wait for them to finish; only now, because a menu that closes takes the keyboard back
     delete panel.dataset.shown; // what was refused goes back to what it was
     refreshPanel();
@@ -862,7 +866,7 @@ async function openTicket(id) {
       : person(ticket.owner)?.joined ? "Telegram hasn't delivered this yet. The bot keeps trying." : `${nameOf(ticket.owner)} hasn't joined the bot, so they haven't seen this. ${data.me.admin ? "The link to send them is on the Team page." : ""}`),
     h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), quick ? h("select", { name: "owner", "aria-label": "Owner", onchange: set("owner", Number) }, !ticket.owner && h("option", { value: "" }, "Choose who does it"), ownerOptions(ticket)) : ticket.owner ? nameOf(ticket.owner) : "Nobody yet"),
       h("dt", "Priority"), h("dd", quick ? h("select", { name: "priority", "aria-label": "Priority", class: ticket.priority || "", onchange: set("priority") }, priorityOptions(ticket)) : tag({ priority: ticket.priority }) || h("span.soft", "Not set")),
-      h("dt", "Due"), h("dd.row", quick && h("input", { name: "due", type: "date", "aria-label": "Due", value: ticket.due || "", onchange: set("due") }), quick ? isLate(ticket) && dueChip(ticket) : dueChip(ticket) || h("span.soft", "Not set")),
+      h("dt", "Due"), h("dd.row", quick && h("input", { name: "due", type: "date", "aria-label": "Due", min: firstDue(ticket), value: ticket.due || "", onchange: set("due"), onblur: (event) => event.target.value && event.target.value < "1000" && set("due")(event) }), quick ? isLate(ticket) && dueChip(ticket) : dueChip(ticket) || h("span.soft", "Not set")),
       h("dt", "Program"), h("dd", (ticket.project && h("span.code", ticket.project)) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)), selfMark(ticket))),
     (ticket.parts || ticket.may_split) && h("section", h(".row", h("h2", "Subtickets"), progress(ticket), h("span.grow"),
       ticket.may_split && h("button.btn", { onclick: () => openForm(null, ticket) }, icon("plus"), "Add")),
@@ -990,7 +994,7 @@ function openForm(ticket, main) {
       field("Owner", h("select", { name: "owner", required: data.me.role === "manager" || !!person(ticket?.owner)?.active }, !only && h("option", { value: "" }, "Nobody yet"), team)),
       field("Priority", h("select", { name: "priority" }, priorityOptions(ticket || main)))),
     h(".pair",
-      field("Due", h("input", { name: "due", type: "date", value: ticket?.due || "" })),
+      field("Due", h("input", { name: "due", type: "date", min: firstDue(ticket), value: ticket?.due || "" })),
       field("Program", programField((ticket || main)?.project || ""))),
     h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", ticket ? "Save changes" : main ? "Add subticket" : data.me.raises ? "Raise ticket" : "Add to my list")))));
   const first = read();

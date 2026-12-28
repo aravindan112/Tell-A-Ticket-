@@ -129,7 +129,7 @@ def change(db: sqlite3.Connection, words: str, today: date) -> bool:
         return True
     if what in ("holiday", "workday"):
         day = tk.spoken_date(f"by {rest}", today) or (date.fromisoformat(rest) if re.fullmatch(r"\d{4}-\d\d-\d\d", rest) else None)
-        if not day:
+        if not day or day < today:
             return False
         kept = {text for text in holidays(db) if text >= today.isoformat()} - {day.isoformat()}
         store.set_setting(db, "holidays", " ".join(sorted(kept | ({day.isoformat()} if what == "holiday" else set()))))

@@ -1058,7 +1058,7 @@ def test_a_flood_of_changes_is_stopped_but_reading_is_not(office):
 
 
 def test_the_page_gets_the_order_the_morning_message_has(office):
-    late = raise_it(office, "Hema", "Ben", priority="P3", due="2020-01-01")
+    late = raise_it(office, "Hema", "Ben", priority="P3", due="2026-12-02")
     critical, main = raise_it(office, "Hema", "Ben"), raise_it(office, "Hema", "Hema")
     raise_it(office, "Hema", "Ben", parent=main)
     first = lambda name: browser(office, name).get("/api/board").json()["first"]
@@ -1308,3 +1308,40 @@ def test_a_request_only_connects_and_never_sets_the_database_up_again(db, monkey
     monkeypatch.setattr(sqlite3, "connect", watched)
     assert asha.get("/api/board").status_code == 200
     assert done and not any("checkpoint" in line or "CREATE" in line for line in done)  # a save had to wait for these, up to seconds on a busy PC
+
+
+# --- careless input ----------------------------------------------------------
+
+
+def test_a_day_that_is_over_is_refused_but_a_late_ticket_can_still_be_changed(office):
+    refused = lambda answer: (answer.status_code, answer.json()["detail"])
+    asha, before = browser(office, "Asha"), office.execute("SELECT count(*) FROM tickets").fetchone()[0]
+    over = (409, "30 November 2026 is already over. Please change the due date.")
+    assert refused(asha.post("/api/ticket", json=FIELDS | {"due": "2026-11-30"})) == over
+    assert refused(asha.post("/api/ticket", json=FIELDS | {"due": "0026-12-30"}))[1].startswith("30 December 26 is already over")
+    assert "more than five years away" in refused(asha.post("/api/ticket", json=FIELDS | {"due": "2206-12-30"}))[1]
+    assert office.execute("SELECT count(*) FROM tickets").fetchone()[0] == before  # nothing half made stays behind
+    ticket_id = raise_it(office, "Asha", "Ben", due="2026-12-02")
+    page, fields = f"/api/ticket/{ticket_id}", FIELDS | {"owner": who(office, "Ben")["id"], "due": "2026-12-02"}
+    assert refused(asha.put(page, json=fields | {"due": "2026-11-30"})) == over and asha.get(page).json()["due"] == "2026-12-02"
+    late = Ticket.model_validate_json(store.get(office, ticket_id)["ticket"]).model_copy(update={"due_date": date(2026, 11, 20)})
+    store.update(office, ticket_id, ticket=late.model_dump_json())  # as if ten days had passed
+    assert asha.put(page, json=fields | {"due": "2026-11-20", "priority": "P2"}).status_code == 200
+    assert move(office, "Ben", ticket_id, "done").status_code == 200
+
+
+@pytest.mark.parametrize("wrong", [{"title": "   "}, {"title": "\ud83d"}, {"due": "2027-02-30"}, {"due": "tomorrow"}, {"priority": "P9"}, {"owner": 9999}])
+def test_careless_fields_get_an_answer_and_make_no_ticket(office, wrong):
+    before = office.execute("SELECT count(*) FROM tickets").fetchone()[0]
+    answer = browser(office, "Asha").post("/api/ticket", content=json.dumps(FIELDS | wrong))
+    assert answer.status_code in (409, 422) and answer.json()["detail"]
+    assert office.execute("SELECT count(*) FROM tickets").fetchone()[0] == before
+
+
+def test_empty_messages_and_files_and_absurd_numbers_get_an_answer(office):
+    page, asha = f"/api/ticket/{raise_it(office, 'Asha', 'Ben')}", browser(office, "Asha")
+    assert asha.post(f"{page}/comment", json={"text": "  \n "}).status_code == 422
+    empty = asha.post(f"{page}/file?name=plan.pdf", content=b"")
+    assert empty.status_code >= 400 and "empty" in empty.json()["detail"]
+    assert asha.get("/api/ticket/99999999999999999999999").status_code == 422
+    assert [line["kind"] for line in asha.get(page).json()["history"]] == ["raised", "assigned"]

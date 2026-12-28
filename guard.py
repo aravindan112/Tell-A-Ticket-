@@ -21,6 +21,7 @@ PERSONAL = "This doesn't sound like work, so I can't send it. If it is, say what
 UNCHECKED = "I couldn't check that just now, so I didn't add it. Please try again in a minute."
 VIDEO = "Videos, moving pictures and sound files can't be added, because nobody can check them. Send a photo or describe it."
 PROGRAM = "Programs and scripts can't be added, because they could harm a computer."
+EMPTY = "That file is empty, so there is nothing to add."
 WAIT_SECONDS = 15  # for one answer
 PIECE = 200  # letters at most judged at once besides the whole, so that an insult can't hide in a harmless text
 
@@ -155,7 +156,7 @@ def file_problem(name: str, contents: bytes) -> str | None:
     start = contents[:16]
     if re.search(PROGRAM_NAME, name) or start.startswith((b"MZ", b"\x7fELF")):
         return PROGRAM
-    if PICTURE.match(start) or re.search(PICTURE_NAME, name):
+    if contents and (PICTURE.match(start) or re.search(PICTURE_NAME, name)):
         try:
             return VIDEO if _moves(contents) else OFFENSIVE if nakedness(contents) > TOO_NAKED else None
         except Exception as error:  # a broken picture, or the checker couldn't be loaded: nothing unchecked gets through
@@ -163,7 +164,7 @@ def file_problem(name: str, contents: bytes) -> str | None:
             return UNCHECKED
     if SOUND_OR_VIDEO.match(start) or re.search(VIDEO_NAME, name):
         return VIDEO
-    return None
+    return None if contents else EMPTY
 
 
 # --- flooding ---------------------------------------------------------------

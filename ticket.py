@@ -410,14 +410,15 @@ _count = lambda said: COUNT[said.lower()] if said.lower() in COUNT else int(said
 MONTH_NUMBER = {name.lower(): n for names in (month_name, month_abbr) for n, name in enumerate(names) if name}
 _MONTH = "|".join(sorted(MONTH_NUMBER, key=len, reverse=True)).replace("may", "(?-i:May)")  # "may 2 boards" is not a date
 _DAY = "|".join(day.lower() for day in WEEKDAYS)
-_COUNT = "|".join(COUNT) + r"|\d+"
+_COUNT = "|".join(COUNT) + r"|\d{1,3}"
+_YEAR = r"(?:,? (?P<year{}>20\d\d|next year)\b)?"
 DATE_PHRASES = re.compile(
     rf"(?P<after_tomorrow>day after tomorrow)|(?P<tomorrow>tomorrow)|(?P<today>\btoday|\btonight|\beod\b|end of the day)"
-    rf"|\b(?P<next>next )?(?P<weekday>{_DAY})\b(?: (?P<week_after>next week))?"
+    rf"|\b(?<!last )(?<!past )(?P<next>next )?(?P<weekday>{_DAY})\b(?: (?P<week_after>next week))?"
     rf"|\b(?:in|within) (?P<count>{_COUNT}) (?P<unit>days?|weeks?|months?)\b"
     rf"|(?P<end_week>end of (?:the|this) week)|(?P<next_week>next week)|(?P<end_month>end of (?:the|this) month|\bmonth[- ]end\b(?![ -](?:report|review|build|release|audit|meeting|summary)s?\b))"
-    rf"|\b(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?: of)? (?P<month>{_MONTH})\b"
-    rf"|\b(?P<month2>{_MONTH})\.? (?P<day2>\d{{1,2}})(?:st|nd|rd|th)?\b"
+    rf"|\b(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?: of)? (?P<month>{_MONTH})\b{_YEAR.format('')}"
+    rf"|\b(?P<month2>{_MONTH})\.? (?P<day2>\d{{1,2}})(?:st|nd|rd|th)?\b{_YEAR.format(2)}"
     # only a deadline: "on the 2nd channel" and "the 3rd stage" are hardware
     rf"|(?:(?<=\bby )|(?<=\bon )|(?<=\bbefore )|(?<=\buntil )|(?<=\btill )|(?<=\bthan )|(?<=\bpush it to )|(?<=\bmove it to )|(?<=\bchange it to )"
     rf"|(?<=\bdeadline is )|(?<=\bdate is )|(?<=\bdate )|(?<=\bdeadline )|(?<=\bmake it )|(?<=\bdue ))the (?P<day3>\d{{1,2}})(?:st|nd|rd|th)\b"
@@ -426,13 +427,54 @@ DATE_PHRASES = re.compile(
 )
 
 
-def _coming(today: date, day: int, month: int | None) -> date | None:
-    """The next time this day comes round."""
-    for ahead in range(366 * 4):
+def _coming(today: date, day: int, month: int | None, year: str = "") -> date | None:
+    """The next time this day comes round. If it passed in the last three months it is that one: on 28 December,
+    "20 December" is a slip and doesn't mean next year."""
+    if year:
+        try:
+            return date(today.year + 1 if year.lower() == "next year" else int(year), month, day)
+        except ValueError:
+            return None
+    for ahead in [*(range(0, -92, -1) if month else ()), *range(366 * 4)]:
         when = today + timedelta(ahead)
         if when.day == day and month in (None, when.month):
             return when
     return None
+
+
+def not_a_deadline(day: date, today: date) -> str:
+    """Why nothing can be due on this day, or nothing if it can."""
+    named = f"{day.day} {day:%B} {day.year}"
+    if day < today:
+        return f"{named} is already over"
+    return f"{named} is more than five years away" if day.year > today.year + 5 else ""
+
+
+# only what sets a deadline: "it worked until yesterday" and "compare it to last week" don't
+_BY = r"\b(?:by|due|deadline|date|(?:move|change|push|set|shift|postpone|extend)\b[^.]{0,30}? to)(?: (?:is|on|to|the|for))* "
+_OVER = rf"{_BY}((?:day before )?yesterday|(?:last|past) (?:{_DAY}|week|month))\b(?!['’]| of\b)"
+
+
+def _refused(said: str, today: date, due: date | None) -> tuple[str, str]:
+    if m := re.search(_OVER, said, re.I):
+        return f"“{m[1]}” is already over", m[0]
+    for m in DATE_PHRASES.finditer(said):
+        if by := re.search(f"{_BY}$", said[: m.start()], re.I):
+            day = spoken_date(f"by {m[0]}", today)
+            if why := not_a_deadline(day, today) if day else f"There is no {m[0]}":
+                return why, by[0] + m[0]
+    return next(filter(None, (not_a_deadline(day, today) for day in _moved(said, due))), "") if due else "", ""
+
+
+def wrong_deadline(said: str, today: date, due: date | None = None) -> str:
+    """What is wrong with the deadline they said: it is over, or there is no such day. `due`: the date the ticket has."""
+    return _refused(said, today, due)[0]
+
+
+def without_wrong_deadline(said: str, today: date, due: date | None) -> str:
+    """It is answered with a question, so it must not end up in the text of the ticket."""
+    why, words = _refused(said, today, due)
+    return said.replace(words, "", 1) if words else re.sub(EXTEND, "", said, flags=re.I) if why else said
 
 
 def _months_later(day: date, months: int) -> date:
@@ -467,7 +509,7 @@ def spoken_dates(said: str, today: date) -> set[date]:
             dates.add((today.replace(day=1) + timedelta(32)).replace(day=1) - timedelta(1))
         else:
             month = m["month"] or m["month2"]
-            dates.add(_coming(today, int(m["day"] or m["day2"] or m["day3"]), MONTH_NUMBER[month.lower()] if month else None))
+            dates.add(_coming(today, int(m["day"] or m["day2"] or m["day3"]), MONTH_NUMBER[month.lower()] if month else None, m["year"] or m["year2"] or ""))
     return dates - {None}
 
 
@@ -857,16 +899,17 @@ def only_said(said: str, ticket: Ticket, today: date, speaker: str = "", before:
         right["priority"] = levels.pop()
     elif ticket.priority not in (levels or _levels(said, MAYBE) | _levels(said, answer)) and (ticket.priority or not re.search(r"\bpriority\b", said, re.I)):
         undo.append("priority")
-    # the model knows whether a day is the deadline; code knows which date it is
+    # the model knows whether a day is the deadline; code knows which date it is, and that a day in the past can't be one
+    dates = spoken_dates(said, today) or (_moved(said, before.due_date) if before and before.due_date else set())
+    dates = {day for day in dates if day >= today}
     if ticket.due_date and ticket.due_date != keep.due_date:
-        dates = spoken_dates(said, today) or (_moved(said, before.due_date) if before and before.due_date else set())
         if re.search(OTHER_DAY, said, re.I):
             undo.append("due_date")
         elif len(dates) == 1:
             right["due_date"] = dates.pop()
         elif ticket.due_date not in dates:
             undo.append("due_date")
-    elif not ticket.due_date and not re.search(r"\b(?:due|deadline|date)\b", said, re.I):
+    elif not ticket.due_date and (not re.search(r"\b(?:due|deadline|date)\b", said, re.I) or not dates and wrong_deadline(said, today)):
         undo.append("due_date")
     return ticket.model_copy(update=right | {name: getattr(keep, name) for name in undo})
 
@@ -970,6 +1013,7 @@ def _capital(text: str) -> str:
 def in_their_words(source: str, ticket: Ticket, words: Words, today: date, before: Ticket | None = None, correction: str = "") -> Ticket:
     """The last word on the text: if the model lost or added anything, the ticket says what the speaker said instead."""
     if before:
+        correction = without_wrong_deadline(correction, today, before.due_date)
         fields = re.sub(EXTEND, "", correction, flags=re.I) if _moves(correction, before, ticket) else correction
         if before.owner and ticket.owner != before.owner:  # "for Lavanya, not Rohith"
             fields = re.sub(rf",? ?\b(?:not|instead of|rather than|from) (?:{'|'.join(map(re.escape, [before.owner, *before.owner.split()]))})\b", "", fields, flags=re.I)
@@ -1006,7 +1050,7 @@ def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], lis
     if ticket.priority:
         heard = re.sub(f"({CONNECTORS})|{_spoken_as(ticket.priority)}", lambda m: m[1] or "", heard, flags=re.I)
     if due := ticket.due_date:
-        whole += f"\n{due:%A %B}"
+        whole += f"\n{due:%A %B} {due.year}"
         # the day number counts as covered only where it was spoken as a date, not as "pin 24"
         month = f"{due:%b}[a-z]*"
         heard = re.sub(rf"\b{due.day}(?:st|nd|rd|th)\b|\b{due.day} (?={month})|(?<={due:%b} ){due.day}\b", "", heard)

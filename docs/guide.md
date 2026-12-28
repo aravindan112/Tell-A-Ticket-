@@ -6,6 +6,8 @@ The details behind the [README](../README.md).
 
 **Raise a ticket.** Send the bot a voice note about one task. Say who should do it, what to do, how urgent it is and when it's due. Always read the numbers before you send: if "14" was heard as "40", both texts say 40 and no warning appears.
 
+**Due dates.** A day that is already over can't be a due date. If you say "by 20 December" on the 28th, the bot tells you and asks for a new day, and the dashboard refuses it. For a day next year, say the year too. A ticket that is late already can still be changed and finished.
+
 **Change a ticket after sending.** Tap **Edit** under the bot's message and say or type the change. Or open it on the dashboard, where the owner, priority and date can be changed with one tap. The owner is told what changed.
 
 **Ticket numbers.** A ticket is called by its program and its own number, such as ORION-12, or #12 without a program. There is only one 12, so the number alone is enough when you speak. If the program is corrected later, ORION changes and 12 stays.

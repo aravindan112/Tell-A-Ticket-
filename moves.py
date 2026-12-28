@@ -24,7 +24,7 @@ TODO = r"to[ -]?do|not (?:yet )?started(?: yet)?"
 STATUSES = {"done": DONE, "in_progress": rf"{GOING}|progress", "blocked": rf"{STUCK}|hold|block", "assigned": TODO}
 
 _NAMED = "\ue000"  # stands behind a number that was said with its program, while we look
-_ONE = rf"(?:the )?(?:(?:sub[- ]?)?(?:tickets?|tasks?|items?) ?)?(?:numbers? ?)?#? ?\d+{_NAMED}?(?: (?:ticket|task))?"
+_ONE = rf"(?:the )?(?:(?:sub[- ]?)?(?:tickets?|tasks?|items?) ?)?(?:numbers? ?)?#? ?\d{{1,9}}{_NAMED}?(?: (?:ticket|task))?"
 _WORK = r"(?:sub[- ]?)?(?:ticket|task|item|one|work|job)"
 SUBJECT = rf"(?P<ids>{_ONE}(?:(?:,| and|, and| &) {_ONE})*)|(?:it|this|that|(?:this|that|the|my) {_WORK})|(?:the|my|that|this) (?P<about>[\w/.-]+(?: [\w/.-]+){{0,6}}) (?:ticket|task|item|one)"
 _IS = r"(?:is|are|was|were|has been|have been|has|have|got|'s|'re|'ve)"
@@ -99,7 +99,7 @@ def said(words: str, programs: Iterable[str] = ()) -> list[Move]:
             named[ticket_id], spoken[str(ticket_id)] = program, found[0]
             return f"{ticket_id}{_NAMED}"
 
-        text = re.sub(rf"(?<!\w)(?:{_spellings(program)})[\s-]*(?:(?:ticket|task|number)\s*)*#?\s*(?P<id>\d+|one)(?!\w)", alone, text, flags=re.I)
+        text = re.sub(rf"(?<!\w)(?:{_spellings(program)})[\s-]*(?:(?:ticket|task|number)\s*)*#?\s*(?P<id>\d{{1,9}}|one)(?!\w)", alone, text, flags=re.I)
     pieces, at = [], 0  # each with what stood before it and what comes after it
     joiner = ""
     for cut in [*_CUT.finditer(text), None]:

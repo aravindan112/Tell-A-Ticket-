@@ -6,11 +6,11 @@ import re
 import secrets
 import shutil
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import guard
-from ticket import IST, Part, Ticket, Words, changes, load_words
+from ticket import IST, Part, Ticket, Words, changes, load_words, not_a_deadline
 
 HERE = Path(__file__).parent
 DB_FILE = HERE / "tickets.db"
@@ -511,6 +511,11 @@ def _decent(*texts: str | None) -> None:
         raise NotAllowed(guard.OFFENSIVE)
 
 
+def _can_be_due(day: date | None) -> None:
+    if day and (why := not_a_deadline(day, date.fromisoformat(now()[:10]))):
+        raise NotAllowed(f"{why}. Please change the due date.")
+
+
 @whole
 def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
     """Turn a draft into a ticket. False if it already was one, so a double tap sends nothing twice."""
@@ -519,6 +524,7 @@ def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
     if row["status"] != "draft":
         return False
     _decent(row["ticket"], row["source"])
+    _can_be_due(Ticket.model_validate_json(row["ticket"]).due_date)
     _main_follows(db, row, "new", by)
     with db:
         done = db.execute("UPDATE tickets SET status = 'new' WHERE id = ? AND status = 'draft'", (ticket_id,)).rowcount
@@ -675,6 +681,8 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
     _decent(after.title, after.details, after.project_code, said)
     row = get(db, ticket_id)
     before = Ticket.model_validate_json(row["ticket"])
+    if after.due_date != before.due_date:  # one that is late already can still be changed
+        _can_be_due(after.due_date)
     chosen, owner = owner, owner or match(people(db), after.owner)
     moved = owner and owner["id"] != row["owner_id"]
     if moved and not may_give(db, person(db, by), owner):
