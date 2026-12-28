@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import BaseModel, ConfigDict, Field
+from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
 import daily
 import guard
@@ -44,7 +45,10 @@ UPLOAD_SECONDS = 5 * 60  # the largest file over a slow phone connection
 OLD_DAYS = 60  # more than the eight weeks the chart shows
 CHANGES_A_MINUTE = 35  # by one person. Fewer than the 40 the server handles at once, so nobody can keep it busy alone
 AT_ONCE = {"news": 12, "file": 5}  # by one person: pages waiting for news, and files on their way. Nobody can take every place
-MAX_BODY = 65_536  # everything except files is a short form
+MAX_BODY = 262_144  # everything except files is a form
+OPEN_AT_ONCE = 450  # connections. Windows can wait for 512, and one more would stop the dashboard
+FROM_ONE_PLACE = 300  # of them from one address: a computer, or a Wi-Fi router with everybody's phones behind it
+SILENT_SECONDS = 10  # for a connection that asks for nothing
 SHOWN_INLINE = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # anything else is only ever downloaded
 CODE = store.HERE  # templates and static files stay here even when tests move the data
 
@@ -60,7 +64,8 @@ BUILD = zlib.crc32(b"".join(file.read_bytes() for folder in ("static", "template
 async def refused(request: Request) -> Response | None:
     """What is turned away before the server does any work for it."""
     path = request.scope["path"]
-    if path not in ("/", "/login", "/telegram") and not path.startswith("/static/"):  # all a stranger can open: how to sign in
+    stranger = path in ("/", "/login", "/telegram") or path.startswith("/static/")  # all they can open: how to sign in
+    if not stranger:
         try:
             _signer("cookie").loads(request.cookies.get("who", ""), max_age=COOKIE_SECONDS)  # signed_in() then checks who it is
         except BadSignature:
@@ -71,11 +76,12 @@ async def refused(request: Request) -> Response | None:
             return Response("Refused", status_code=403)
         if not re.fullmatch(r"/api/ticket/\d+/file", path):  # add_file() checks who is asking before it reads anything
             body = bytearray()
+            most, seconds = (16_384, 5) if stranger else (MAX_BODY, 20)
             try:
-                async with asyncio.timeout(20):  # nobody can keep a place occupied by sending one letter at a time
+                async with asyncio.timeout(seconds):  # nobody can keep a place occupied by sending one letter at a time
                     async for part in request.stream():
                         body += part
-                        if len(body) > MAX_BODY:
+                        if len(body) > most:
                             return Response("Too large", status_code=413)
             except TimeoutError:
                 return Response("Too slow", status_code=408)
@@ -132,7 +138,7 @@ def ticket_page(ticket_id: int) -> str | None:
 
 
 def database():
-    db = store.open_db()
+    db = store.open_db(again=True)
     try:
         yield db
     finally:
@@ -461,7 +467,7 @@ def older(db=Depends(database), viewer=Depends(signed_in)):
 def read_file(file_id: int, db=Depends(database), viewer=Depends(signed_in)):
     file = db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
     if not file:
-        raise HTTPException(404, "File not found.")
+        raise HTTPException(404, "Ticket not found.")  # as _find() says, so nobody can count the files
     _find(db, viewer, file["ticket_id"])
     kind = mimetypes.guess_type(file["name"])[0]
     inline = kind in SHOWN_INLINE
@@ -476,7 +482,7 @@ def read_file(file_id: int, db=Depends(database), viewer=Depends(signed_in)):
 
 class Fields(BaseModel):
     title: str = Field(min_length=1, max_length=200)
-    details: str = Field(max_length=8000)
+    details: str = Field(max_length=40_000)  # a ticket can grow by voice; one that is longer than this couldn't be changed here
     owner: int | None
     project: str = Field(max_length=40)
     priority: Literal["P0", "P1", "P2", "P3"] | None
@@ -512,7 +518,7 @@ def _for_work(*texts: str, new_ticket: bool = False) -> None:
 def _as_ticket(db, fields: Fields) -> tuple[Ticket, object]:
     owner = store.person(db, fields.owner)
     if fields.owner and not owner:
-        raise HTTPException(422, "That person is no longer on the team.")
+        raise store.NotAllowed(store.NOT_THEM)
     ticket = Ticket(
         title=fields.title.strip(), details=fields.details.strip(), owner=owner["name"] if owner else None,
         project_code=fields.project.strip() or None, priority=fields.priority, due_date=fields.due,
@@ -528,7 +534,7 @@ def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
         raise HTTPException(403, "You can't raise tickets.")
     ticket, owner = _as_ticket(db, fields)
     if owner and not store.may_give(db, viewer, owner):
-        raise store.NotAllowed(f"You can't give tickets to {owner['name']}.")
+        raise store.NotAllowed(store.NOT_THEM)
     owner = owner or store.owner_for(db, viewer, None)
     if not owner and viewer["role"] == "manager":
         raise store.NotAllowed("Choose which admin it goes to.")
@@ -745,18 +751,39 @@ def export(finished: bool = False, db=Depends(database), viewer=Depends(signed_i
     return Response("\ufeff" + sheet.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+class Door(AutoHTTPProtocol):
+    """Turns connections away before they fill the server, and ends those that ask for nothing."""
+
+    def connection_made(self, transport) -> None:
+        super().connection_made(transport)
+        near = 0 if https() else sum(other.client and self.client and other.client[0] == self.client[0] for other in self.connections)  # a tunnel is one address
+        if len(self.connections) > OPEN_AT_ONCE or near > FROM_ONE_PLACE:
+            transport.abort()
+        else:
+            self.loop.call_later(SILENT_SECONDS, self._look, None)
+
+    def _look(self, before) -> None:
+        """`before`: the request that was answered at the last look. The same one again: nothing new was asked since."""
+        idle = self.cycle is None or self.cycle.response_complete
+        if idle and self.cycle is before:
+            self.transport.abort()
+        elif not self.transport.is_closing():
+            self.loop.call_later(SILENT_SECONDS, self._look, self.cycle if idle else self)
+
+
 def serve() -> None:
     """Runs for as long as the bot does, and starts again if it ever stops."""
     # access log off: it would write the sign-in links to the log
     # with a tunnel, only the tunnel may connect; plain http on the office network would expose the sign-ins
     config = uvicorn.Config(
-        app, host="127.0.0.1" if https() else "0.0.0.0", port=PORT, log_level="error", ws="none", access_log=False, server_header=False,
-        limit_concurrency=400,  # Windows can hold 512 connections here; the ones over this are told to come back
+        app, http=Door, log_level="error", ws="none", access_log=False, server_header=False,
+        limit_concurrency=400,  # the ones over this are told to come back
     )  # fmt: skip
     while True:
         try:
-            # Windows' default loop stops taking visitors for good if one phone drops off the Wi-Fi while connecting
-            asyncio.run(uvicorn.Server(config).serve(), loop_factory=asyncio.SelectorEventLoop)
+            with socket.create_server(("127.0.0.1" if https() else "0.0.0.0", PORT)) as entrance:  # closed after a crash too, so the next try gets the port
+                # Windows' default loop stops taking visitors for good if one phone drops off the Wi-Fi while connecting
+                asyncio.run(uvicorn.Server(config).serve([entrance]), loop_factory=asyncio.SelectorEventLoop)
         except (SystemExit, Exception) as error:
             logging.getLogger("web").error("The dashboard stopped (%r). Is port %s already in use? Trying again.", error, PORT)
         time.sleep(2)

@@ -315,12 +315,15 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
         text = f"{MARKS.get(ticket.priority, '▫️')} {about} · {_short(ticket.title, 60)}"
         return escape(text + (f" ({who})" if who else "") + (f": {_short(why, 60)}" if why else ""), quote=False)
 
-    parts = [f"📊 <b>Recap, {now:%a} {today.day} {now:%b}</b>\n{len(done)} finished · {still_open} open · {len(blocked)} blocked · {len(late)} late"]
-    for title, tickets in groups.items():
-        if tickets:
-            tickets.sort(key=lambda pair: (pair[1].priority or "P9", pair[1].due_date or date.max))
-            more = [f"+ {len(tickets) - MOST} more"] if len(tickets) > MOST else []
-            parts.append("\n".join([title, *(line(*pair) for pair in tickets[:MOST]), *more]))
+    for most in range(MOST, 0, -1):  # fewer of each on a busy day, or Telegram refuses the whole message
+        parts = [f"📊 <b>Recap, {now:%a} {today.day} {now:%b}</b>\n{len(done)} finished · {still_open} open · {len(blocked)} blocked · {len(late)} late"]
+        for title, tickets in groups.items():
+            if tickets:
+                tickets.sort(key=lambda pair: (pair[1].priority or "P9", pair[1].due_date or date.max))
+                more = [f"+ {len(tickets) - most} more"] if len(tickets) > most else []
+                parts.append("\n".join([title, *(line(*pair) for pair in tickets[:most]), *more]))
+        if len("".join(parts).encode("utf-16-le", "replace")) < 2 * 3800:  # the way Telegram counts, of 4096
+            break
     if len(parts) == 1:
         parts.append("A quiet day: nothing is late, blocked or waiting for an owner.")
     if blocked or late or quiet:

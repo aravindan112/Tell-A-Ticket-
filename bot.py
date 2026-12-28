@@ -49,7 +49,7 @@ MAX_SECONDS = 600  # longer notes could overflow the model's 8192-token window a
 NAMES_SHOWN = 24  # Telegram refuses a message with more than 100 buttons
 CHECK_SECONDS = 3
 DRAFT_ACTIONS = ("confirm", "edit", "cancel")
-CARD_MOST = 3900  # Telegram refuses a message over 4096 characters, and counts some emoji twice
+CARD_MOST = 3900  # Telegram refuses a message over 4096 characters, as size() counts them
 CUT = "… (the rest is on the dashboard)"
 TIMERS = set()  # asyncio forgets tasks nobody holds
 WORK_STATUS = {"todo": "assigned", "start": "in_progress", "block": "blocked", "done": "done"}
@@ -99,10 +99,11 @@ def keyboard(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
 
 async def say(context: Context, telegram_id: int, text: str, **last) -> Message:
     """Telegram refuses messages over 4096 characters, so split; buttons go on the last part."""
-    parts = [text[i : i + 4000] for i in range(0, len(text), 4000)]
-    for part in parts[:-1]:
+    while size(text) > 4000:
+        part = beginning(text, 4000)
         await context.bot.send_message(telegram_id, part)
-    return await context.bot.send_message(telegram_id, parts[-1], **last)
+        text = text[len(part) :]
+    return await context.bot.send_message(telegram_id, text, **last)
 
 
 async def quietly(call) -> None:
@@ -121,8 +122,17 @@ def invite_link(context_or_app, person: sqlite3.Row) -> str:
 # Each person has one message about a ticket. It is written from the database alone, so it can be written again at any time.
 
 
+def size(text: str) -> int:
+    """How long Telegram thinks it is: most emoji count as two."""
+    return len(text.encode("utf-16-le", "replace")) // 2
+
+
+def beginning(text: str, most: int) -> str:
+    return text.encode("utf-16-le", "replace")[: 2 * max(most, 0)].decode("utf-16-le", "ignore")
+
+
 def clip(text: str, most: int, cut: str = CUT) -> str:
-    return text if len(text) <= most else text[: max(most - len(cut), 0)] + cut
+    return text if size(text) <= most else beginning(text, most - len(cut)) + cut
 
 
 def esc(text: str) -> str:
@@ -303,7 +313,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
         rows.append(buttons)
 
     after = "".join(f"\n\n{esc(part)}" for part in ["\n".join(thread), *extra] if part)
-    room = CARD_MOST - len(first) - len(title) - len(about) - len(after)
+    room = CARD_MOST - size(first) - size(title) - size(about) - size(after)
     details = f"\n<blockquote expandable>{esc(clip(t.details, room))}</blockquote>" if t.details else ""
     return f"{head}\n{esc(about)}{details}{after}", keyboard(*rows) if rows else None
 
@@ -423,10 +433,10 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     news = clip(latest(db, row, viewer, history(db, ticket_id)), 600) if not is_draft and moved_on(db, viewer, row) else ""
     if is_draft and daily.reminded(db, row):
         news = "⏰ This isn't on your list yet. Add it or cancel it." if own else "⏰ You haven't sent this ticket yet, so nobody has it. Send it or cancel it."
-    room = CARD_MOST - len(news) - len(title) - len(about) - len(checks) - len(spelled)
-    details = clip(t.details, room - min(len(said), 500) if not parts else 300) if is_draft or not parts else ""
-    listed = parts_text(db, t, parts, room - len(details) - 300) if parts else ""
-    said = clip(said, max(room - len(details) - len(listed), 300 if parts else 0))
+    room = CARD_MOST - size(news) - size(title) - size(about) - size(checks) - size(spelled)
+    details = clip(t.details, room - min(size(said), 500) if not parts else 300) if is_draft or not parts else ""
+    listed = parts_text(db, t, parts, room - size(details) - 300) if parts else ""
+    said = clip(said, max(room - size(details) - size(listed), 300 if parts else 0))
     text = f"{esc(news)}\n<b>{esc(title)}</b>\n{esc(about)}\n\n{esc(details)}".strip()
     if checks:
         text += f"\n\n{esc(checks)}"
