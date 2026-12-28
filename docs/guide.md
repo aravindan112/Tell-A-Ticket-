@@ -111,7 +111,7 @@ No filter catches everything. It doesn't look inside PDF, Office or zip files, a
 
 ## Set it up
 
-You need a Windows PC that stays on, with an NVIDIA graphics card. It was built on an RTX 3060 with 12 GB; the two models together use about 9 GB.
+You need a Windows PC that stays on and meets the [minimum requirements](../README.md#minimum-requirements). The two models together use about 9 GB of the graphics card.
 
 1. Install [uv](https://docs.astral.sh/uv/) and [Ollama](https://ollama.com/download), then fetch the writing model:
    ```

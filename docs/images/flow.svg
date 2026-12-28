@@ -22,8 +22,8 @@
 <text x="832.0" y="162.0" font-size="15.5" fill="#9ea3ab">lost or added words</text>
 <path d="M730 135.0H748" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
 <path d="M934 87.0H1084L1098 101.0V183.0H934Z" fill="#35f0a1" stroke="#35f0a1"/>
-<text x="1016.0" y="130.0" font-size="19" font-weight="600" fill="#03150d">You</text>
-<text x="1016.0" y="153.0" font-size="15.5" fill="#03150d">check and send</text>
+<text x="1016.0" y="130.0" font-size="19" font-weight="600" fill="#03150d">The sender</text>
+<text x="1016.0" y="153.0" font-size="15.5" fill="#03150d">checks and sends</text>
 <path d="M914 135.0H932" fill="none" stroke="#35f0a1" stroke-width="1.6" marker-end="url(#a)"/>
 <path d="M1152 22H1302L1316 36V118H1152Z" fill="#0f1012" stroke="#41454c"/>
 <text x="1234.0" y="65" font-size="19" font-weight="600" fill="#f3f4f6">Telegram</text>
