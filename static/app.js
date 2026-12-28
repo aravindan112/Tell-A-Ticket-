@@ -63,47 +63,6 @@ function drawing(viewBox, className, paths) {
   return svg;
 }
 
-/** Bessel function of the first kind, order n, from its integral. */
-function bessel(n, x) {
-  let sum = 0;
-  for (let k = 0; k < 60; k++) {
-    const angle = ((k + 0.5) * Math.PI) / 60;
-    sum += Math.cos(n * angle - x * Math.sin(angle));
-  }
-  return sum / 60;
-}
-
-/** Behind the greeting: a drumhead vibrating in two ways at once, drawn in the text colour of its place. */
-function membrane(canvas) {
-  const RINGS = 26, SPOKES = 72, REACH = 17;
-  const still = Array.from({ length: RINGS }, (_, i) => bessel(0, ((i + 0.6) / RINGS) * REACH)), tilted = still.map((_, i) => bessel(1, ((i + 0.6) / RINGS) * REACH));
-  const pen = canvas.getContext("2d");
-  let last = 0;
-  const paint = (now) => {
-    if (!canvas.isConnected) return;
-    if (!calm.matches) requestAnimationFrame(paint);
-    if (now - last < 32 || document.hidden || !canvas.clientWidth) return; // 30 frames a second is plenty; phones hide it
-    last = now;
-    const scale = Math.min(devicePixelRatio, 2), width = canvas.clientWidth, height = canvas.clientHeight, time = now / 2400;
-    if (canvas.width !== Math.round(width * scale)) (canvas.width = width * scale), (canvas.height = height * scale);
-    pen.setTransform(scale, 0, 0, scale, 0, 0);
-    pen.clearRect(0, 0, width, height);
-    pen.strokeStyle = getComputedStyle(canvas).color;
-    const middle = width * 0.55, floor = height * 0.58, size = width * 0.55, lift = height * 0.3;
-    for (let ring = RINGS - 1; ring >= 0; ring--) {
-      const radius = ((ring + 1) / RINGS) * size, rise = still[ring] * Math.cos(time * 1.5);
-      pen.globalAlpha = 0.9 * (1 - ring / RINGS);
-      pen.beginPath();
-      for (let spoke = 0; spoke <= SPOKES; spoke++) {
-        const angle = (spoke / SPOKES) * 2 * Math.PI, up = rise + 0.55 * tilted[ring] * Math.cos(angle - time * 0.7);
-        pen.lineTo(middle + radius * Math.cos(angle), floor + radius * 0.3 * Math.sin(angle) - lift * up);
-      }
-      pen.stroke();
-    }
-  };
-  requestAnimationFrame(paint);
-}
-
 // --- facts about people, tickets and dates ----------------------------------
 
 const person = (id) => data.people.find((someone) => someone.id === id);
@@ -283,12 +242,28 @@ function overview() {
   return data.me.admin ? everything() : !data.me.raises ? myWork() : [viewSwitch(), ...(place().all ? everything() : myRequests())];
 }
 
-/** The greeting, and the day in one sentence. */
-function hero(summary) {
-  const hour = new Date().getHours(), surface = h("canvas", { "aria-hidden": "true" });
-  membrane(surface);
-  return h("header.hero.rise", surface, h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`),
-    h("p.soft", `${today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}. ${summary}`));
+/** The top of the start page: a greeting, the day in one sentence, the five numbers and the scope. */
+function deck(sums) {
+  const hour = new Date().getHours();
+  return h(".deck.rise", h("header.hero", h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`),
+    h("p.soft", `${today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}. ${inWords(sums)}`)), radar(sums.open), tiles(sums));
+}
+
+const TURN = 7; // seconds for one sweep
+const FAR = 14; // days from today to the rim
+
+/** Open tickets as echoes on a radar scope: what is due today is in the centre, two weeks or more is at the rim.
+    The sweep lights each one up as it passes. The lists say the same in words, so screen readers and the Tab key skip it. */
+function radar(open) {
+  const gone = (performance.now() / 1000) % TURN, out = (days) => 0.2 + 0.8 * Math.sqrt(Math.min(days, FAR) / FAR); // a redraw carries on where the sweep was
+  return h("figure.radar", { "aria-hidden": "true", style: { "--turn": `${TURN}s` } },
+    [0, 3, 7].map((days) => h("i.ring", { style: { "--r": out(days) } }, days === 7 && h("span", "1 week"))),
+    h("i.sweep", { style: { "animation-delay": `${-gone}s` } }),
+    open.filter((ticket) => ticket.due).sort(byUrgency).slice(0, 60).map((ticket) => {
+      const angle = (ticket.id * 137.5) % 360, far = isLate(ticket) ? 0.1 : Math.min(out(-daysSince(ticket.due)), 0.96), turn = (angle * Math.PI) / 180;
+      return h("button.blip", { class: ticket.priority === "P0" ? "big" : "", tabindex: -1, onclick: () => openTicket(ticket.id), "data-tip": `${ticket.title}\n${dueText(ticket)}, ${ticket.owner ? nameOf(ticket.owner) : "nobody yet"}`,
+        style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status], left: `${50 + 50 * far * Math.sin(turn)}%`, top: `${50 - 50 * far * Math.cos(turn)}%`, "animation-delay": `${(angle / 360) * TURN - gone - TURN}s` } });
+    }), h("figcaption", "Centre: due today. Rim: two weeks or more."));
 }
 
 /** A smooth line through the points that never swings past them, so it shows no number that isn't there. */
@@ -333,13 +308,38 @@ function inWords({ open, late, blocked }) {
   return blocked.length ? `Nothing is overdue. ${plural(blocked.length, "ticket")} blocked.` : `${plural(open.length, "ticket")} open, none late or blocked.`;
 }
 
-const tile = (label, value, tone, click) => h("button.tile", { class: value ? tone : "", onclick: click }, h("b.num", { "data-count": value }, String(value)), h("span", label));
+/** One small cell for each ticket, so a bar can be counted at a glance. */
+const cells = (tones, room) => h("span.cells", { "aria-hidden": "true" }, Array.from({ length: Math.max(room, tones.length) }, (_, i) => h("i", tones[i] && { class: "on", style: { "--tone": tones[i] } })));
+const inOrder = (tickets) => [...tickets].sort((a, b) => OPEN.indexOf(a.status) - OPEN.indexOf(b.status)).map((ticket) => TONES[ticket.status]);
+const CELLS = 24; // with more tickets than this, a cell on a number card stands for several
 
-/** One quiet line. Only what is blocked or late has a colour. */
-const tiles = ({ open, late, blocked, thisWeek }) => h("section.tiles.rise", { "aria-label": "Totals", style: { "--n": 1 } },
-  tile("Open", open.length, "", () => go("board")), tile("In progress", open.filter((ticket) => ticket.status === "in_progress").length, "", () => go("board")),
-  tile("Blocked", blocked.length, "blocked", () => go("board")), tile("Overdue", late.length, "late", () => go("list", { due: "late" })),
-  tile("Done this week", thisWeek.length, "", () => go("finished", { when: "week" })));
+function tile(label, symbol, value, tones, room, click, tone = "", tip) {
+  const few = Math.min(room, CELLS), lit = room > CELLS ? Math.ceil((tones.length * CELLS) / room) : tones.length;
+  return h("button.tile", { class: value ? tone : "", onclick: click, "data-tip": tip }, icon(symbol), h("span.label", label), h("b.num", { "data-count": value }, String(value)),
+    cells(Array.from({ length: lit }, (_, i) => tones[Math.floor((i * tones.length) / lit)]), few));
+}
+
+/** The same five numbers for everyone, counted over what this person may see. The dark cells are the other open tickets. */
+function tiles({ all, open, late, blocked, thisWeek }) {
+  const now = monday(today()), before = all.filter((ticket) => ticket.status === "done" && ticket.done.slice(0, 10) >= isoDay(addDays(now, -7)) && ticket.done.slice(0, 10) < isoDay(now)).length;
+  const moving = open.filter((ticket) => ticket.status === "in_progress"), some = (tickets, tone) => tickets.map(() => tone);
+  return h("section.tiles", { "aria-label": "Totals" },
+    tile("Open", "antenna", open.length, inOrder(open), open.length, () => go("board")),
+    tile("In progress", "pulse", moving.length, some(moving, "var(--doing)"), open.length, () => go("board")),
+    tile("Blocked", "stop", blocked.length, some(blocked, "var(--stuck)"), open.length, () => go("board"), "blocked"),
+    tile("Overdue", "clock", late.length, some(late, "var(--late)"), open.length, () => go(data.me.raises ? "list" : "board", data.me.raises ? { due: "late" } : {}), "late"),
+    tile("Done this week", "finished", thisWeek.length, some(thisWeek, "var(--done)"), Math.max(before, thisWeek.length), () => go("finished", { when: "week" }), "", `${before} last week`));
+}
+
+/** What is due on each of the next seven days. */
+function ahead(n) {
+  const open = outer(inView().filter(isOpen));
+  return box("Next 7 days", n, h("a.small", { href: "#/calendar" }, "Calendar"), h(".ahead", Array.from({ length: 7 }, (_, i) => {
+    const date = addDays(today(), i), due = open.filter((ticket) => ticket.due === isoDay(date)).sort(byUrgency), name = date.toLocaleDateString("en-IN", { weekday: "short" });
+    return h("button", { class: due.length ? "some" : "", onclick: () => (due.length === 1 ? openTicket(due[0].id) : go("calendar")), "aria-label": `${name} ${date.getDate()}: ${due.length} due`, "data-tip": due.length ? due.map((ticket) => ticket.title).join("\n") : "Nothing due" },
+      h("span.small", i ? name : "Today"), h("b.num", String(date.getDate())), cells(inOrder(due).slice(0, 4), 0));
+  })));
+}
 
 const trend = (all, n) => box("Raised and finished", n, h("span.small.soft", "last 8 weeks"), scope(all));
 
@@ -349,13 +349,12 @@ function everything() {
   const urgent = [...new Set([...outer(every.filter((ticket) => !ticket.owner)), ...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || ticket.priority === "P0"))])].filter((ticket) => !ready(ticket)).slice(0, 5);
   const desk = openOnes(data.first).filter((ticket) => !ready(ticket) && !urgent.includes(ticket)).slice(0, 5);
   const part = (title, lines, name = "") => lines.length > 0 && h("section.part", { class: name }, h("h3", title), lines);
-  return [hero(inWords(sums)), tiles(sums),
+  return [deck(sums),
     h(".two",
-      box("Next up", 2, h("a.small", { href: "#/list" }, "All tickets"),
+      h(".stack", box("Next up", 2, h("a.small", { href: "#/list" }, "All tickets"),
         part("Ready to close", finish.map((ticket) => h(".closing", ticketLine(ticket), closing(ticket))), "ready"), part("Needs attention", urgent.map(ticketLine)), part("On my desk", desk.map(ticketLine)),
-        !finish.length && !urgent.length && !desk.length && h("p.soft", "Nothing is late, blocked or waiting for you.")),
-      h(".stack", box("Workload", 3, h("a.small", { href: "#/people" }, "Everyone"), workloadRows(busiest().slice(0, 6)), legend()), trend(all, 4))),
-    corner(all)];
+        !finish.length && !urgent.length && !desk.length && h("p.soft", "Nothing is late, blocked or waiting for you.")), trend(all, 5)),
+      h(".stack", box("Workload", 3, h("a.small", { href: "#/people" }, "Everyone"), workloadRows(busiest().slice(0, 6)), legend()), corner(all)))];
 }
 
 let tab = "programs"; // which of the three is open in the corner
@@ -363,7 +362,7 @@ let tab = "programs"; // which of the three is open in the corner
 /** What is good to know but asks for nothing, one at a time. */
 function corner(all) {
   const tabs = { programs: ["Programs", () => programs(all)], today: ["Today", dayRows], news: ["Activity", () => (data.recent.length ? h(".feed", activity(6)) : h("p.soft", "Nothing has happened yet."))] };
-  return h("section.box.rise", { style: { "--n": 5 }, "aria-label": "More" }, h("header", h(".pick", { role: "group", "aria-label": "Show" }, Object.entries(tabs).map(([key, [name]]) =>
+  return h("section.box.rise", { style: { "--n": 4 }, "aria-label": "More" }, h("header", h(".pick", { role: "group", "aria-label": "Show" }, Object.entries(tabs).map(([key, [name]]) =>
     h("button", { "aria-pressed": String(tab === key), "data-id": `tab-${key}`, onclick: () => { tab = key; draw(); } }, name)))), tabs[tab][1]());
 }
 
@@ -371,27 +370,25 @@ function corner(all) {
 function myRequests() {
   const sums = totals(), week = new Set(sums.thisWeek), shown = sums.all.filter((ticket) => isOpen(ticket) || week.has(ticket));
   const codes = [...new Set(shown.map((ticket) => ticket.project))].sort((a, b) => !a - !b || a.localeCompare(b));
-  return [hero(inWords(sums)), tiles(sums),
+  return [deck(sums),
     h(".two", h(".stack", !shown.length && h("section.box.rise", h("p.soft", "You have nothing open. Send the bot a voice note, or tap New ticket.")), codes.map((code, n) => {
       const mine = shown.filter((ticket) => ticket.project === code).sort((a, b) => isOpen(b) - isOpen(a) || byUrgency(a, b));
       return box(code || "No program", 2 + n, h("span.small.soft", `${mine.filter(isOpen).length} open`), mine.map(ticketLine));
-    })), h(".stack", trend(sums.all, 3), data.recent.length > 0 && box("Latest activity", 4, null, activity(5))))];
+    })), h(".stack", ahead(3), data.recent.length > 0 && box("Latest activity", 4, null, activity(5))))];
 }
 
 /** Engineer: only their own tickets, in the order the bot's morning message has too, each with its next step. */
 function myWork() {
   const sums = totals(), first = openOnes(data.first), waits = sums.open.filter((ticket) => !data.first.includes(ticket.id));
   const news = activity(4, (line, ticket) => line.who !== data.me.id && isOpen(ticket));
-  return [hero(inWords(sums)),
-    h("section", { "aria-label": "What to do, the most important first" },
-      box("Do these in this order", 1, h("span.small.soft", `${sums.thisWeek.length} finished this week`), [...first, ...waits].map(job),
-        !sums.open.length && h("p.soft", "Nothing is waiting for you. New tickets show up here and in Telegram."))),
-    news.length > 0 && box("What others did", 2, null, news)];
+  return [deck(sums),
+    h(".two", box("Do these in this order", 2, null, [...first, ...waits].map(job), !sums.open.length && h("p.soft", "Nothing is waiting for you. New tickets show up here and in Telegram.")),
+      h(".stack", ahead(3), news.length > 0 && box("What others did", 4, null, news)))];
 }
 
 function job(ticket, n) {
   const [step, next] = { assigned: ["Start", "in_progress"], in_progress: ["Done", "done"], blocked: ["Go on", "in_progress"] }[ticket.status];
-  return h("article.job", h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
+  return h("article.job", { class: n ? "" : "now" }, h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
     h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, h("b", ticket.title),
       h("span.row.small.soft", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), h("span", ticket.self ? "Added by you" : `From ${nameOf(ticket.requester)}`), progress(ticket), newMark(ticket.id)),
       ticket.status === "blocked" && h("span.small.stuck", ticket.reason || "No reason given yet")),
@@ -419,9 +416,9 @@ function dayRows() {
 /** One ticket in one line. The same facts stand in the same place in every row. */
 function ticketLine(ticket) {
   return h("button.item", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
-    h("span.cut.wraps", ticket.title, " ", idOf(ticket)),
-    h("span.facts.small", progress(ticket), ticket.self && selfMark(ticket), tag(ticket) || h("span.tag"), ticket.owner || !isOpen(ticket) ? statusChip(ticket.status, ticket.reason) : statusChip("new"), dueChip(ticket) || h("span.chip.when")),
-    face(ticket.owner));
+    tag(ticket) || h("span.tag", { "data-tip": "No priority yet" }, "–"),
+    h("span.name", h("span.cut", ticket.title), h("span.sub.small", idOf(ticket), ticket.self && selfMark(ticket), progress(ticket), ticket.status === "blocked" && h("span.cut.stuck", ticket.reason || "No reason given yet"))),
+    ticket.owner || !isOpen(ticket) ? statusChip(ticket.status) : statusChip("new"), dueChip(ticket) || h("span.chip.when", "No due date"), face(ticket.owner));
 }
 
 /** Each program: what is open, and how much is finished. */
@@ -570,7 +567,7 @@ async function changeStatus(ticket, status, from) {
 function burst(box) {
   if (!box || calm.matches) return;
   for (let i = 0; i < 26; i++) {
-    const angle = Math.random() * 2 * Math.PI, far = 60 + Math.random() * 110, dot = h("i.spark", { style: { left: `${box.left + box.width / 2}px`, top: `${box.top + box.height / 2}px`, "--tone": ["var(--done)", "var(--stuck)", "var(--mark)"][i % 3] } });
+    const angle = Math.random() * 2 * Math.PI, far = 60 + Math.random() * 110, dot = h("i.spark", { style: { left: `${box.left + box.width / 2}px`, top: `${box.top + box.height / 2}px`, "--tone": ["var(--power)", "var(--stuck)", "var(--late)"][i % 3] } });
     (document.querySelector("dialog[open]") || document.body).append(dot);
     dot.animate([{ translate: "0 0", scale: 1 }, { translate: `${far * Math.cos(angle)}px ${far * Math.sin(angle)}px`, scale: 1, opacity: 1, offset: 0.6 }, { translate: `${far * 1.1 * Math.cos(angle)}px ${far * Math.sin(angle) + 50}px`, scale: 0, opacity: 0 }],
       { duration: 700 + Math.random() * 300, easing: "cubic-bezier(.1,.8,.3,1)" }).onfinish = () => dot.remove();
@@ -649,12 +646,7 @@ function busiest() {
 
 const legend = () => h(".legend", ["assigned", "in_progress", "blocked"].map((status) => h("span", { style: { "--tone": TONES[status] } }, LABELS[status])));
 
-function loadBar(someone, most) {
-  return h(".load", { style: { width: `${(100 * someone.open.length) / most}%` } }, ["assigned", "in_progress", "blocked"].map((status) => {
-    const count = someone.open.filter((ticket) => ticket.status === status).length;
-    return count > 0 && h("i", { style: { flex: count, "--tone": TONES[status] } });
-  }));
-}
+const loadBar = (someone, most) => cells(inOrder(someone.open), most);
 
 /** `team` comes busiest first. */
 function workloadRows(team) {
@@ -1144,7 +1136,7 @@ function openFind() {
 
 // --- look: light or dark and the colours, kept on this device ---------------
 
-const SCHEMES = { pine: ["Pine", "#3c6e5d"], petrol: ["Petrol", "#3f6880"], plum: ["Plum", "#7c4c67"], cocoa: ["Cocoa", "#7b5843"] };
+const SCHEMES = { radar: ["Radar", "#35f0a1"], trace: ["Trace", "#ffe03d"], waterfall: ["Waterfall", "#5b93ff"], ice: ["Ice", "#22dcf2"] };
 
 function openMore() {
   const light = (name, text) => h("button", { "aria-pressed": String(document.documentElement.dataset.theme === name), onclick: () => (keepTheme(name), openMore()) }, text);
@@ -1155,7 +1147,7 @@ function openMore() {
     h(".row", h(".pick", { role: "group", "aria-label": "Light or dark" }, light("light", "Light"), light("dark", "Dark")), h("span.grow"), h("button.btn", { onclick: signOut }, icon("out"), "Sign out"))));
 }
 
-const setScheme = (name) => (document.documentElement.dataset.scheme = SCHEMES[name] ? name : "pine");
+const setScheme = (name) => (document.documentElement.dataset.scheme = SCHEMES[name] ? name : "radar");
 const keepScheme = (name) => setScheme((localStorage.scheme = name));
 const keepTheme = (name) => setTheme((localStorage.theme = name));
 setScheme(localStorage.scheme);
@@ -1212,8 +1204,21 @@ function glide(card, old) {
   if (Math.abs(x) + Math.abs(y) > 1) card.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], { duration: 420, easing: "cubic-bezier(.2,.8,.2,1)" });
 }
 
+/** A page's title settles letter by letter when the page opens. */
+function settle(title) {
+  const text = title.textContent, start = performance.now(), any = () => "01<>/=+#"[Math.floor(Math.random() * 8)];
+  title.setAttribute("aria-label", text);
+  const step = (now) => {
+    const known = Math.floor((now - start) / 16);
+    title.textContent = text.slice(0, known) + (known < text.length ? any() + any() : "");
+    if (known < text.length && title.isConnected) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
 function countUp(root) {
   if (calm.matches) return;
+  root.querySelectorAll("h1").forEach(settle);
   root.querySelectorAll("[data-count]").forEach((element) => {
     const goal = Number(element.dataset.count), whole = Number.isInteger(goal), start = performance.now();
     const step = (now) => {
@@ -1390,6 +1395,12 @@ function showTip(event) {
 addEventListener("pointerover", showTip);
 addEventListener("focusin", showTip);
 addEventListener("scroll", hideTip, true);
+
+/** The edge of the card under the mouse lights up where the mouse is. */
+document.addEventListener("pointermove", ({ target, clientX, clientY }) => {
+  const card = target.closest?.(".box, .tile, .ticket"), at = card?.getBoundingClientRect();
+  if (at) card.style.setProperty("--x", `${clientX - at.left}px`), card.style.setProperty("--y", `${clientY - at.top}px`);
+}, { passive: true });
 for (const dialog of document.querySelectorAll("dialog")) {
   // a click beside it closes a ticket, but never a form that may hold something typed
   dialog.addEventListener("click", (event) => event.target === dialog && !dialog.querySelector("form:not(.composer)") && dialog.close());
