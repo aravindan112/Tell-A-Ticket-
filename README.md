@@ -41,7 +41,7 @@ Speech recognition and ticket writing run on your own PC. No cloud AI is used.
 
 ## Start it
 
-You need a Windows PC with an NVIDIA graphics card (built on an RTX 3060, 12 GB), [uv](https://docs.astral.sh/uv/) and [Ollama](https://ollama.com/download).
+You need a Windows PC, [uv](https://docs.astral.sh/uv/) and [Ollama](https://ollama.com/download).
 
 1. Get the writing model: `ollama pull qwen3:8b`
 2. Make a bot with **@BotFather** in Telegram and copy its token.
