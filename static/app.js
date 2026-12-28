@@ -256,14 +256,15 @@ const FAR = 14; // days from today to the rim
     The sweep lights each one up as it passes. The lists say the same in words, so screen readers and the Tab key skip it. */
 function radar(open) {
   const out = (days) => 0.2 + 0.8 * Math.sqrt(Math.min(days, FAR) / FAR);
-  return h("figure.radar", { "aria-hidden": "true", style: { "--turn": `${TURN}s` } },
-    [0, 3, 7].map((days) => h("i.ring", { style: { "--r": out(days) } }, days === 7 && h("span", "1 week"))),
-    h("i.sweep"),
-    open.filter((ticket) => ticket.due).sort(byUrgency).slice(0, 60).map((ticket) => {
-      const angle = (ticket.id * 137.5) % 360, far = isLate(ticket) ? 0.1 : Math.min(out(-daysSince(ticket.due)), 0.96), turn = (angle * Math.PI) / 180;
-      return h("button.blip", { class: ticket.priority === "P0" ? "big" : "", tabindex: -1, onclick: () => openTicket(ticket.id), "data-tip": `${ticket.title}\n${dueText(ticket)}, ${ticket.owner ? nameOf(ticket.owner) : "nobody yet"}`,
-        style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status], left: `${50 + 50 * far * Math.sin(turn)}%`, top: `${50 - 50 * far * Math.cos(turn)}%`, "animation-delay": `${(angle / 360) * TURN - TURN}s` } });
-    }), h("figcaption", "Centre: due today. Rim: two weeks or more."));
+  return h("figure.radar", { "aria-hidden": "true", style: { "--turn": `${TURN}s` } }, h("i.wave"),
+    h(".screen.night", { "data-tip": "Every open ticket with a date.\nThe closer to the centre, the sooner it is due." },
+      Object.entries({ 0: "", 3: "3 days", 7: "1 week", [FAR]: "2 weeks" }).map(([days, name]) => h("i.ring", { style: { "--r": out(days) } }, name && h("span", name))),
+      h("i.sweep"),
+      open.filter((ticket) => ticket.due).sort(byUrgency).slice(0, 60).map((ticket) => {
+        const angle = (ticket.id * 137.5) % 360, far = isLate(ticket) ? 0.1 : Math.min(out(-daysSince(ticket.due)), 0.96), turn = (angle * Math.PI) / 180;
+        return h("button.blip", { class: ticket.priority === "P0" ? "big" : "", tabindex: -1, "data-aim": ticket.id, onclick: () => openTicket(ticket.id), "data-tip": `${ticket.title}\n${dueText(ticket)}, ${ticket.owner ? nameOf(ticket.owner) : "nobody yet"}`,
+          style: { "--tone": isLate(ticket) ? "var(--late)" : TONES[ticket.status], left: `${50 + 50 * far * Math.sin(turn)}%`, top: `${50 - 50 * far * Math.cos(turn)}%`, "animation-delay": `${(angle / 360) * TURN - TURN}s` } });
+      })));
 }
 
 /** A smooth line through the points that never swings past them, so it shows no number that isn't there. */
@@ -287,7 +288,7 @@ function scope(all) {
   };
   const now = weeks[7], dot = (key, tone) => h("i.dot", { style: { left: `${across(7)}%`, top: `${high(now[key])}%`, "--tone": tone } });
   return h(".scope",
-    h(".glass", { "aria-hidden": "true" }, drawing("0 0 100 100", "", [...line("raised", "var(--todo)"), ...line("finished", "var(--power)", true)]), dot("raised", "var(--todo)"), dot("finished", "var(--power)"),
+    h(".glass.night", { "aria-hidden": "true" }, drawing("0 0 100 100", "", [...line("raised", "var(--todo)"), ...line("finished", "var(--power)", true)]), dot("raised", "var(--todo)"), dot("finished", "var(--power)"),
       weeks.map((week, i) => h(".week", { style: { left: `${across(i)}%` }, "data-tip": `${i === 7 ? "This week so far" : `Week of ${week.name}`}\nRaised: ${week.raised}\nFinished: ${week.finished}` }))),
     h(".legend", h("span", { style: { "--tone": "var(--todo)" } }, `${now.raised} raised`), h("span", { style: { "--tone": "var(--power)" } }, `${now.finished} finished this week`)),
     h("table.unseen", h("caption", "Raised and finished each week"), h("tr", h("th", "Week of"), h("th", "Raised"), h("th", "Finished")), weeks.map((week) => h("tr", h("td", week.name), h("td", String(week.raised)), h("td", String(week.finished))))));
@@ -388,7 +389,7 @@ function myWork() {
 
 function job(ticket, n) {
   const [step, next] = { assigned: ["Start", "in_progress"], in_progress: ["Done", "done"], blocked: ["Go on", "in_progress"] }[ticket.status];
-  return h("article.job", { class: n ? "" : "now" }, h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
+  return h("article.job", { class: n ? "" : "now", "data-aim": ticket.parent || ticket.id }, h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
     h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, h("b", ticket.title),
       h("span.row.small.soft", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), h("span", ticket.self ? "Added by you" : `From ${nameOf(ticket.requester)}`), progress(ticket), newMark(ticket.id)),
       ticket.status === "blocked" && h("span.small.stuck", ticket.reason || "No reason given yet")),
@@ -415,7 +416,7 @@ function dayRows() {
 
 /** One ticket in one line. The same facts stand in the same place in every row. */
 function ticketLine(ticket) {
-  return h("button.item", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
+  return h("button.item", { "data-id": ticket.id, "data-aim": ticket.parent || ticket.id, onclick: () => openTicket(ticket.id) },
     tag(ticket) || h("span.tag", { "data-tip": "No priority yet" }, "–"),
     h("span.name", h("span.cut", ticket.title), h("span.sub.small", idOf(ticket), ticket.self && selfMark(ticket), progress(ticket), ticket.status === "blocked" && h("span.cut.stuck", ticket.reason || "No reason given yet"))),
     ticket.owner || !isOpen(ticket) ? statusChip(ticket.status) : statusChip("new"), dueChip(ticket) || h("span.chip.when", "No due date"), face(ticket.owner));
@@ -651,7 +652,7 @@ const loadBar = (someone, most) => cells(inOrder(someone.open), most);
 /** `team` comes busiest first. */
 function workloadRows(team) {
   const most = team[0]?.open.length || 1;
-  return team.map((someone) => h("button.person", { "data-id": `person-${someone.id}`, onclick: () => go("board", { owner: someone.id }), "data-tip": loadText(someone) },
+  return team.map((someone) => h("button.person", { "data-id": `person-${someone.id}`, "data-aim": someone.open.map((ticket) => ticket.parent || ticket.id).join(" "), onclick: () => go("board", { owner: someone.id }), "data-tip": loadText(someone) },
     h("span.row", face(someone.id), h("span.cut", someone.name)), loadBar(someone, most), busyChip(someone)));
 }
 
@@ -1077,7 +1078,7 @@ function sideBar(view) {
   const waiting = data.asking > 0 && h("span.chip.count.num", { "data-tip": "Waiting for approval" }, String(data.asking));
   $("side").replaceChildren(...[
     h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),
-    h("button.btn.new", { "data-id": "new", "aria-label": "New ticket", onclick: () => openForm() }, icon("plus"), h("span", "New ticket")),
+    h("button.btn.main.new", { "data-id": "new", "aria-label": "New ticket", onclick: () => openForm() }, icon("plus"), h("span", "New ticket")),
     h("button.seek", { "data-id": "seek", "aria-label": "Find anything", onclick: openFind }, icon("search"), h("span", "Find anything"), h("kbd", "Ctrl K")),
     h("nav", { "aria-label": "Pages" }, pages().map((key) =>
       h("button.nav", { class: underThumb().includes(key) ? "" : "extra", "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": viewName(key) + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", viewName(key)), h("span.short", viewName(key, true)), key === "board" && h("span.count.num", String(open)), key === "team" && waiting)),
@@ -1151,7 +1152,7 @@ const setScheme = (name) => (document.documentElement.dataset.scheme = SCHEMES[n
 const keepScheme = (name) => setScheme((localStorage.scheme = name));
 const keepTheme = (name) => setTheme((localStorage.theme = name));
 setScheme(localStorage.scheme);
-const setTheme = (name) => (document.querySelector("[name=theme-color]").content = (document.documentElement.dataset.theme = name) === "dark" ? "#000000" : "#ffffff");
+const setTheme = (name) => (document.documentElement.dataset.theme = name);
 setTheme(localStorage.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
 
 /** What a person is on, so the redrawn page can put them back there. */
@@ -1395,6 +1396,14 @@ function showTip(event) {
 }
 addEventListener("pointerover", showTip);
 addEventListener("focusin", showTip);
+
+/** Point at a ticket or a person in a list, and the radar shows where that is. */
+function aim(event) {
+  const ids = event.target.closest?.("[data-aim]")?.dataset.aim.split(" ") || [];
+  document.querySelectorAll(".blip").forEach((blip) => blip.classList.toggle("aimed", ids.includes(blip.dataset.aim)));
+}
+addEventListener("pointerover", aim);
+addEventListener("focusin", aim);
 addEventListener("scroll", hideTip, true);
 
 /** The edge of the card under the mouse lights up where the mouse is. */
