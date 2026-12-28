@@ -1879,6 +1879,7 @@ def watch(app: Application) -> None:
     silent = 0
     while silent < HANGS:
         time.sleep(30)
+        shorten_log()
         alive = time.monotonic() - app.bot_data.get("pulse", time.monotonic()) < 60  # no pulse yet: still starting
         try:
             answer = httpx.get(f"http://127.0.0.1:{web.PORT}/static/icon.svg", timeout=10)
@@ -1912,9 +1913,14 @@ async def after_connect(app: Application) -> None:
 
 def log_to_file() -> None:
     """autostart.ps1 starts the bot without a window, so what it prints goes to bot.log."""
-    file = store.HERE / "bot.log"
-    too_big = file.exists() and file.stat().st_size > 5_000_000
-    sys.stdout = sys.stderr = file.open("w" if too_big else "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = (store.HERE / "bot.log").open("a", encoding="utf-8", buffering=1)
+    shorten_log()
+
+
+def shorten_log() -> None:
+    """Strangers can make the web server complain, and that must never fill the disk the tickets are on."""
+    if os.fstat(sys.stdout.fileno()).st_size > 5_000_000:
+        sys.stdout.truncate(0)
 
 
 def already_running() -> bool:

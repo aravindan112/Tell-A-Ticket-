@@ -2272,8 +2272,24 @@ def test_the_bot_restarts_itself_only_when_it_hangs(monkeypatch):
     monkeypatch.setattr(bot, "time", NS(sleep=lambda _: None, monotonic=lambda: 100.0))
     monkeypatch.setattr(bot.httpx, "get", get)
     monkeypatch.setattr(bot.os, "_exit", ended.append)
+    monkeypatch.setattr(bot, "shorten_log", lambda: None)
     bot.watch(NS(bot_data={"pulse": 90.0}))
     assert ended == [1] and answers == []
+
+
+def test_the_log_never_fills_the_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot.store, "HERE", tmp_path)
+    monkeypatch.setattr(bot.sys, "stdout", None)  # put back after the test, like the next one
+    monkeypatch.setattr(bot.sys, "stderr", None)
+    bot.log_to_file()
+    with bot.sys.stdout as log:
+        print("kept")
+        bot.shorten_log()
+        assert (tmp_path / "bot.log").read_text() == "kept\n"
+        print("x" * 5_000_001)
+        bot.shorten_log()
+        print("after")
+        assert (tmp_path / "bot.log").read_text() == "after\n"
 
 
 def test_news_does_not_wait_for_hundreds_of_old_messages(sent, monkeypatch):
