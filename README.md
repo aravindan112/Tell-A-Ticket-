@@ -47,7 +47,8 @@ flowchart LR
     C --> S{You check<br>and send}
     S --> O[Owner's Telegram]
     S --> D[Dashboard]
-    O <--> D
+    O & D ~~~ room[" "]
+    style room fill:none,stroke:none
 ```
 
 - **It hears technical speech.** It knows about 170 electronics terms and your team's names, and learns new ones from a text file. Names are matched by sound, so "Laxmi" finds Lakshmi. If a name fits two people, it asks which one.
