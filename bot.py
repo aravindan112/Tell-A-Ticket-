@@ -899,7 +899,7 @@ async def send_link(context: Context, person: sqlite3.Row) -> None:
     where = "" if web.https() else ", on the office network"
     text = (
         f"Your dashboard link{where}:\n{web.login_link(person)}\n\n"
-        f"It's yours only. Open it within 10 minutes. After that, this device stays signed in for 30 days at {web.base_url()}"
+        f"It's yours only, and works once, on one device, within 10 minutes. That device then stays signed in for 30 days at {web.base_url()}"
     )
     sent = await say(context, person["telegram_id"], text, link_preview_options=LinkPreviewOptions(is_disabled=True))
 

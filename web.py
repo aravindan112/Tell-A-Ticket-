@@ -146,7 +146,7 @@ def base_url() -> str:
 
 
 def login_link(person: sqlite3.Row) -> str:
-    return f"{base_url()}/login?t={_signer('link').dumps([person['id'], person['session']])}"
+    return f"{base_url()}/login?t={_signer('link').dumps([person['id'], person['session'], secrets.token_hex(8)])}"
 
 
 def ticket_page(ticket_id: int) -> str | None:
@@ -165,15 +165,21 @@ def database():
 
 
 def _person(db, purpose: str, text: str, seconds: int) -> sqlite3.Row:
-    """Who a link or cookie was made for, checked against the people list every time. Raises 401 if it no longer counts."""
+    """Who a link or cookie was made for, checked against the people list every time. Raises 401 if it no longer counts.
+    A link also has a number, and counts only for the first device that opens it."""
     try:
-        person_id, session = _signer(purpose).loads(text, max_age=seconds)
+        person_id, session, *number = _signer(purpose).loads(text, max_age=seconds)
     except (BadSignature, TypeError, ValueError):  # the last two: made by an older version
         raise HTTPException(401)
     person = store.person(db, person_id)
     if not person or person["session"] != session or person["telegram_id"] is None:  # signed out, or a lost phone cut off
         raise HTTPException(401)
+    if number and _opened.setdefault(number[0], this_time := object()) is not this_time:
+        raise HTTPException(401)
     return person
+
+
+_opened = {}  # sign-in links, by number. In memory, because they are only good for ten minutes, and a few a day take no room
 
 
 def signed_in(request: Request, db=Depends(database)):
@@ -228,7 +234,7 @@ def login(request: Request, t: str = "", to: str = "", db=Depends(database)):
         try:
             signed_in(request, db)  # an old link, on a device that doesn't need one
         except HTTPException:
-            return _message(request, f"This link has expired. {SIGN_IN}")
+            return _message(request, f"This link was already used, or is too old. {SIGN_IN}")
         person = None
     reply = RedirectResponse(to if re.fullmatch(FILE_PAGES, to) else "/", status_code=303)
     return _keep_signed_in(reply, person) if person else reply

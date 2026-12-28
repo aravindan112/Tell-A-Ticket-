@@ -348,7 +348,7 @@ def test_a_file_opens_in_the_phones_browser_and_nothing_else_does(db):
     assert TestClient(web.app).get(link).content == b"%PDF"
     for to in ("https://evil.example", "//evil.example", "/api/file/1@evil", "/api/file/1\n", "/logout", ""):
         assert ben.post("/api/elsewhere", json={"to": to}).status_code == 422
-        answer = TestClient(web.app, follow_redirects=False).get(link.split("&to=")[0], params={"t": re.search("t=([^&]+)", link)[1], "to": to})
+        answer = TestClient(web.app, follow_redirects=False).get("/login", params={"t": web.login_link(who(db, "Ben")).split("t=")[1], "to": to})
         assert answer.headers["location"] == "/", to
 
 
@@ -1172,7 +1172,7 @@ def test_an_old_link_still_opens_the_dashboard_on_a_device_that_is_signed_in(db,
     answer = ben.get(old)
     assert (answer.url.path, answer.status_code) == ("/", 200) and ben.get("/api/board").json()["me"]["name"] == "Ben", "never as someone else"
     stranger = TestClient(web.app, headers=BOARD)
-    assert "expired" in stranger.get(old).text and stranger.get("/api/board").status_code == 401
+    assert "too old" in stranger.get(old).text and stranger.get("/api/board").status_code == 401
 
 
 def test_an_open_page_hears_that_the_dashboard_itself_changed(db, monkeypatch):
@@ -1424,6 +1424,24 @@ def test_a_draft_that_was_dropped_stays_private(db):
     assert asha.get(f"/api/ticket/{sent}").status_code == 200
     for person in (asha, browser(db, "Ben")):
         assert person.get(f"/api/ticket/{dropped}").status_code == 404
+
+
+def test_a_sign_in_link_lets_in_one_device(db):
+    """Whoever else gets hold of it, by a forwarded message or over somebody's shoulder, stays outside."""
+    mine, address = TestClient(web.app, headers=BOARD), link(db, "Ben")
+    assert mine.get(address).status_code == 200 and mine.get("/api/board").status_code == 200
+    for again in (address, address[:-1] + chr(ord(address[-1]) ^ 1)):  # the last letter of a signature has room for more than one spelling
+        other = TestClient(web.app, headers=BOARD)
+        assert "already used" in other.get(again).text and other.get("/api/board").status_code == 401
+    assert "already used" not in mine.get(address).text, "a tap on it again, on the same device"
+    assert browser(db, "Ben").get("/api/board").status_code == 200, "a new link for the laptop"
+    address, inside = link(db, "Ben"), []
+    tries = [threading.Thread(target=lambda: inside.append(TestClient(web.app, follow_redirects=False).get(address).status_code)) for _ in range(8)]
+    for one in tries:
+        one.start()
+    for one in tries:
+        one.join()
+    assert sorted(inside) == [303] + [401] * 7
 
 
 def test_strangers_cannot_write_errors_into_the_log(db, door, caplog):

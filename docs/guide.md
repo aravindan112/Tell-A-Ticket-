@@ -24,7 +24,7 @@ The details behind the [README](../README.md).
 
 **Do a ticket.** Tap how far it is under the ticket, or say it: "12 is done" or "ORION 12 is done", or reply to the ticket with "this is done". For **Blocked** the bot asks what you are waiting for. To ask something, reply to the message by text, voice, photo or file.
 
-**Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works for 10 minutes; that phone or computer then stays signed in for 30 days. **Sign out** ends your sign-in on all your devices.
+**Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works once, within 10 minutes; that phone or computer then stays signed in for 30 days. Send `/dashboard` again for another device. **Sign out** ends your sign-in on all your devices.
 
 **Add people.** Send everyone the same link, the one at the top of the Team page. They open it and press **Start**, and an admin approves them there. **Approve all as engineers** lets a crowd in at once; whoever is on the list as an admin or project manager, or has tickets waiting already, is approved one by one, because anybody can call themselves anything in Telegram. Everyone is known by their own Telegram account number, not by the link, so sharing one link causes no mix-ups. They keep their Telegram name until you change it, so write each name on the Team page the way you say it out loud; voice notes are matched to it. The admins get one message, not one per person. If someone is on the list already, the page suggests who it is. To prepare a whole team, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
 
@@ -161,7 +161,7 @@ The bot then gets a **Dashboard** button next to the message box. It opens the d
 
 To switch it off, run `tailscale funnel reset` and empty `DASHBOARD_URL`.
 
-What a stranger who finds the address can see: a page that says to open the dashboard from Telegram. No name, no ticket, not even whether a page exists. There is no password to guess: sign-in links are signed by this PC and end after 10 minutes, and the button is signed by Telegram for that one person.
+What a stranger who finds the address can see: a page that says to open the dashboard from Telegram. No name, no ticket, not even whether a page exists. There is no password to guess: sign-in links are signed by this PC, let in one device and end after 10 minutes, and the button is signed by Telegram for that one person.
 
 ## Settings in `.env`
 
