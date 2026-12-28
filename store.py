@@ -332,7 +332,12 @@ def join(db: sqlite3.Connection, code: str, telegram_id: int, telegram_name: str
 
 
 def words(db: sqlite3.Connection) -> Words:
-    return load_words((person["name"], person["also_called"]) for person in people(db))
+    """Names, the vocabulary files and the programs of all tickets that were sent. A draft's program may be misheard."""
+    found = load_words((person["name"], person["also_called"]) for person in people(db))
+    used = db.execute("SELECT DISTINCT json_extract(ticket, '$.project_code') FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != '' ORDER BY id")
+    known = {code.lower() for code in found.projects}
+    found.projects.extend(code for (code,) in used if code and code.lower() not in known)
+    return found
 
 
 def match(everyone: list[sqlite3.Row], spoken: str | None) -> sqlite3.Row | None:
@@ -516,6 +521,32 @@ def _can_be_due(day: date | None) -> None:
         raise NotAllowed(f"{why}. Please change the due date.")
 
 
+def after_main(day: date | None, main: Ticket, main_number: str) -> str:
+    """Why a subticket can't be due on this day, or nothing if it can. A main ticket that is late already sets no limit, or nothing could be added to it."""
+    last = main.due_date
+    if not day or not last or not date.fromisoformat(now()[:10]) <= last < day:
+        return ""
+    return f"The main ticket {main_number} is due {last:%a} {last.day} {last:%b}, so a subticket can't be due later. Change one of the two dates."
+
+
+def _in_time(db: sqlite3.Connection, row: sqlite3.Row, day: date | None) -> None:
+    main = get(db, row["parent_id"])
+    if main and (why := after_main(day, Ticket.model_validate_json(main["ticket"]), number(main))):
+        raise NotAllowed(why)
+
+
+def due_after(db: sqlite3.Connection, main_id: int, day: date | None) -> list[str]:
+    """The open subtickets that are due later than this day, when their main ticket is moved to it."""
+    parts = db.execute(f"SELECT * FROM tickets WHERE parent_id = ? AND status IN {OPEN} ORDER BY id", (main_id,)).fetchall() if day else []
+    return [number(part) for part in parts if (due := Ticket.model_validate_json(part["ticket"]).due_date) and due > day]
+
+
+def _same_program(db: sqlite3.Connection, row: sqlite3.Row, ticket: Ticket) -> Ticket:
+    """A subticket always belongs to the program of its main ticket."""
+    main = get(db, row["parent_id"])
+    return ticket.model_copy(update={"project_code": Ticket.model_validate_json(main["ticket"]).project_code}) if main else ticket
+
+
 @whole
 def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
     """Turn a draft into a ticket. False if it already was one, so a double tap sends nothing twice."""
@@ -524,17 +555,16 @@ def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
     if row["status"] != "draft":
         return False
     _decent(row["ticket"], row["source"])
-    _can_be_due(Ticket.model_validate_json(row["ticket"]).due_date)
+    due = Ticket.model_validate_json(row["ticket"]).due_date
+    _can_be_due(due)
+    _in_time(db, row, due)
     _main_follows(db, row, "new", by)
     with db:
         done = db.execute("UPDATE tickets SET status = 'new' WHERE id = ? AND status = 'draft'", (ticket_id,)).rowcount
     if done:
         log(db, ticket_id, by, "raised", "raised the ticket")
     if done and main:
-        ticket = Ticket.model_validate_json(row["ticket"])
-        if not ticket.project_code:
-            ticket.project_code = Ticket.model_validate_json(main["ticket"]).project_code
-            update(db, ticket_id, ticket=ticket.model_dump_json())
+        update(db, ticket_id, ticket=_same_program(db, row, Ticket.model_validate_json(row["ticket"])).model_dump_json())
         log(db, main["id"], by, "subtickets", f"added subticket {number(get(db, ticket_id))}")  # no title: a project manager reads this too
         tell(db, main["owner_id"], main["id"], by)
     return bool(done)
@@ -581,14 +611,20 @@ def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) 
     row = get(db, ticket_id)
     if not may_give(db, person(db, by), owner):
         raise NotAllowed(NOT_THEM)
+    other = row["owner_id"] and row["owner_id"] != owner["id"]
+    if other and row["status"] == "done":
+        raise NotAllowed(f"Ticket {number(row)} is finished. Reopen it first, then give it to {owner['name']}.")
     if row["status"] == "cancelled":
         _main_follows(db, row, "assigned", by)
     ticket = Ticket.model_validate_json(row["ticket"])
     ticket.owner = owner["name"]
-    status = "assigned" if row["status"] in ("new", "cancelled") else row["status"]
-    update(db, ticket_id, status=status, owner_id=owner["id"], ticket=ticket.model_dump_json(), assigned_at=now())
-    log(db, ticket_id, by, "assigned", f"assigned it to {owner['name']}")
-    if row["owner_id"] and row["owner_id"] != owner["id"]:
+    # whoever takes over has not started yet, but a main ticket is as far as its subtickets are
+    again = other and row["status"] == "in_progress" and ticket_id not in progress(db)
+    status = "assigned" if again or row["status"] in ("new", "cancelled") else row["status"]
+    started = None if again else row["started_at"]
+    update(db, ticket_id, status=status, owner_id=owner["id"], ticket=ticket.model_dump_json(), assigned_at=now(), started_at=started)
+    log(db, ticket_id, by, "assigned", f"assigned it to {owner['name']}" + (f", back to {LABELS['assigned']}" if again else ""))
+    if other:
         tell(db, row["owner_id"], ticket_id, by, f"➡️ Ticket {number(row)} moved to {owner['name']}. You don't need to do it: {ticket.title}")
     tell(db, owner["id"], ticket_id, by)
 
@@ -599,6 +635,8 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     if row["status"] == status:
         return False
     _decent(reason)
+    if status not in ("new", "cancelled") and not row["owner_id"]:
+        raise NotAllowed("Choose who should do it first.")
     if status in OPEN and row["owner_id"] and not person(db, row["owner_id"]):
         _refuse(db, by, f"{name(db, row['owner_id'])} has left. Choose a new owner first.")
     parts = progress(db).get(ticket_id)
@@ -683,19 +721,29 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
     before = Ticket.model_validate_json(row["ticket"])
     if after.due_date != before.due_date:  # one that is late already can still be changed
         _can_be_due(after.due_date)
+        _in_time(db, row, after.due_date)
     chosen, owner = owner, owner or match(people(db), after.owner)
     moved = owner and owner["id"] != row["owner_id"]
     if moved and not may_give(db, person(db, by), owner):
         if chosen:
             raise NotAllowed(NOT_THEM)
         moved = False
-    after = after.model_copy(update={"owner": before.owner})  # assign() changes the name together with the owner
+    after = _same_program(db, row, after).model_copy(update={"owner": before.owner})  # assign() changes the name together with the owner
     different = changes(before, after)
+    if different and row["status"] == "cancelled" and not moved:
+        raise NotAllowed(f"Ticket {number(row)} was cancelled. Reopen it first.")
     if different:
         # what was typed or said joins the record, so later checks don't call it invented
         source = f"{row['source']}\nCorrection: {said or f'{after.title}. {after.details}'}"
         update(db, ticket_id, ticket=after.model_dump_json(), source=source)
         log(db, ticket_id, by, "edited", "; ".join(different))
+    if after.project_code != before.project_code:  # its subtickets go along, finished ones too, or their numbers would differ
+        for part in db.execute("SELECT * FROM tickets WHERE parent_id = ?", (ticket_id,)).fetchall():
+            old = Ticket.model_validate_json(part["ticket"])
+            new = old.model_copy(update={"project_code": after.project_code})
+            if new != old:
+                update(db, part["id"], ticket=new.model_dump_json())
+                log(db, part["id"], by, "edited", "; ".join(changes(old, new)))
     if moved:
         assign(db, ticket_id, owner, by)
         different.append(f"Owner: {before.owner or 'none'} → {owner['name']}")

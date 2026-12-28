@@ -142,6 +142,9 @@ def _each_run(size: int, text: str, change: Callable[[re.Match], str]) -> str:
     return text
 
 
+_SUBTICKET_HEARD = r"\bsubt[aeiou]+[ck]\w*"  # "Subtica 2", "Subtacate two". Not a word to listen for, or "ticket" would be heard as it too
+
+
 def tidy(text: str, words: Words) -> tuple[str, list[str]]:
     """Spell names and terms the company way. Also returns each real change, so the lead can check it."""
     changed = []
@@ -175,6 +178,7 @@ def tidy(text: str, words: Words) -> tuple[str, list[str]]:
         starts = len(first) > 3 and best and best[0][1].lower().startswith(first.lower()) and not any(known) and _respell(second, first_names) == second
         return fix(m[0], best[0][1]) if best and best[0][0] >= (0.75 if starts else 0.9) and not all(known) else m[0]
 
+    text = re.sub(_SUBTICKET_HEARD, lambda m: fix(m[0], "subticket" + "s" * m[0].endswith("s")), text, flags=re.I)
     text = _each_run(2, text, one_name)
     pieces, end = [], 0
     for m in re.finditer(rf"(?<![\w-])(?:{exact.pattern})(?!\w)", text):
@@ -363,7 +367,16 @@ def write_ticket(source: str, words: Words, today: date, speaker: str, before: T
     if ticket.project_code and ticket.project_code in set(words.terms) - set(words.projects):
         ticket.project_code = None
     ticket = only_said(f"Correction: {correction}" if before else source, ticket, today, speaker, before)
-    return in_their_words(source, ticket, words, today, before, correction)
+    ticket = in_their_words(source, ticket, words, today, before, correction)
+    if before and only_details(correction, words):  # not a word about the work, so its text stays as it is
+        days, levels = spoken_dates(correction, today), spoken_priorities(correction) or _levels(correction, MAYBE)
+        ticket.title, ticket.details = before.title, before.details
+        ticket.due_date = min(days) if len(days) == 1 and not not_a_deadline(min(days), today) else ticket.due_date
+        ticket.priority = min(levels) if len(levels) == 1 else ticket.priority
+    # "Test the FIFO by Friday" would be wrong as soon as the date moves
+    if (m := _ENDS_WITH_DATE.fullmatch(ticket.title)) and ticket.due_date and ticket.due_date in spoken_dates(f"by {m['date']}", today):
+        ticket.title = m["work"]
+    return ticket
 
 
 # --- priority and dates -----------------------------------------------------
@@ -417,14 +430,17 @@ DATE_PHRASES = re.compile(
     rf"|\b(?<!last )(?<!past )(?P<next>next )?(?P<weekday>{_DAY})\b(?: (?P<week_after>next week))?"
     rf"|\b(?:in|within) (?P<count>{_COUNT}) (?P<unit>days?|weeks?|months?)\b"
     rf"|(?P<end_week>end of (?:the|this) week)|(?P<next_week>next week)|(?P<end_month>end of (?:the|this) month|\bmonth[- ]end\b(?![ -](?:report|review|build|release|audit|meeting|summary)s?\b))"
-    rf"|\b(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?: of)? (?P<month>{_MONTH})\b{_YEAR.format('')}"
+    rf"|\b(?:the )?(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?: of)? (?P<month>{_MONTH})\b{_YEAR.format('')}"  # with "the", or "the 8th" alone would match below
     rf"|\b(?P<month2>{_MONTH})\.? (?P<day2>\d{{1,2}})(?:st|nd|rd|th)?\b{_YEAR.format(2)}"
     # only a deadline: "on the 2nd channel" and "the 3rd stage" are hardware
     rf"|(?:(?<=\bby )|(?<=\bon )|(?<=\bbefore )|(?<=\buntil )|(?<=\btill )|(?<=\bthan )|(?<=\bpush it to )|(?<=\bmove it to )|(?<=\bchange it to )"
-    rf"|(?<=\bdeadline is )|(?<=\bdate is )|(?<=\bdate )|(?<=\bdeadline )|(?<=\bmake it )|(?<=\bdue ))the (?P<day3>\d{{1,2}})(?:st|nd|rd|th)\b"
+    rf"|(?<=\bdeadline is )|(?<=\bdate is )|(?<=\bdate )|(?<=\bdeadline )|(?<=\bmake it )|(?<=\bdue ))the (?P<day3>\d{{1,2}})(?:st|nd|rd|th)\b(?: of (?P<which>this|next) month\b)?"
     rf"(?![ -](?:channel|stage|pipeline|pin|port|connector|board|card|chip|core|unit|bit|byte|register|revision|rev|layer|lane|bank|slot|clock|edge|cycle|pulse|harmonic|order|tap|interrupt|FPGA|ADC|DAC|DDR|one)s?\b)",
     re.I,
 )
+
+
+_ENDS_WITH_DATE = re.compile(rf"(?P<work>.*\w)[\s,–—-]+(?:due |to be done )?(?:by|before|until|on|due) (?P<date>(?:the )?(?:{DATE_PHRASES.pattern}))\.?", re.I)
 
 
 def _coming(today: date, day: int, month: int | None, year: str = "") -> date | None:
@@ -508,8 +524,12 @@ def spoken_dates(said: str, today: date) -> set[date]:
         elif m["end_month"]:
             dates.add((today.replace(day=1) + timedelta(32)).replace(day=1) - timedelta(1))
         else:
-            month = m["month"] or m["month2"]
-            dates.add(_coming(today, int(m["day"] or m["day2"] or m["day3"]), MONTH_NUMBER[month.lower()] if month else None, m["year"] or m["year2"] or ""))
+            name, month = m["month"] or m["month2"], None
+            if name:
+                month = MONTH_NUMBER[name.lower()]
+            elif m["which"]:
+                month = today.month if m["which"].lower() == "this" else today.month % 12 + 1
+            dates.add(_coming(today, int(m["day"] or m["day2"] or m["day3"]), month, m["year"] or m["year2"] or ""))
     return dates - {None}
 
 
@@ -569,19 +589,19 @@ def settle(ticket: Ticket, today: date) -> str:
 SUBTICKET = r"sub[- ]?(?:ticket|task)s?"
 _THINGS = rf"(?:{SUBTICKET}|tickets?|tasks?|parts?|pieces?)"
 _SPLIT_IT = r"\b(?:split|divide|break) (?:it|this|them|(?:this|the) (?:ticket|task|work|job))\b"
-_NTH = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth".split()
-_ANY_NTH = rf"(?:{'|'.join(_NTH)}|last)"
+NTH = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth".split()
+_ANYNTH = rf"(?:{'|'.join(NTH)}|last)"
 _SEVERAL = r"\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|some|several|a few|a couple of"
 # "the third one", "number 3", "subticket three": one that is in the list already
 _POINTER = re.compile(
-    rf"\b(?:the )?(?P<nth>{_ANY_NTH}) (?:one\b|{_THINGS}\b|(?=(?:is|should|must|will|needs?|goes)\b))"
+    rf"\b(?:the )?(?P<nth>{_ANYNTH}) (?:one\b|{_THINGS}\b|(?=(?:is|should|must|will|needs?|goes)\b))"
     rf"|\b(?:number|{SUBTICKET}|ticket) (?:number )?(?P<n>\d+|{'|'.join(name for name in COUNT if len(name) > 1)})\b",
     re.I,
 )
 # what only introduces a subticket: "The first one is for", "Add one more for", "Subticket for"
 _OPENING = re.compile(
-    rf"^(?:(?:please|also|now|okay|and|then) )*(?:(?:create|make|add|give) )?(?:(?:the|an?|one) )?(?:(?:{_ANY_NTH}|next|other|another|new|separate|more)\b ?)?"
-    rf"(?:one more|one|another(?= for\b)|{_THINGS})\b,? ?(?:(?:is|goes|will be|should be) )?(?:(?:for|to) )?[,:]? ?|^(?:{_ANY_NTH}|next|then)(?:ly)?\b[,:]? ?",
+    rf"^(?:(?:please|also|now|okay|and|then) )*(?:(?:create|make|add|give) )?(?:(?:the|an?|one) )?(?:(?:{_ANYNTH}|next|other|another|new|separate|more)\b ?)?"
+    rf"(?:one more|one|another(?= for\b)|{_THINGS})\b,? ?(?:(?:is|goes|will be|should be) )?(?:(?:for|to) )?[,:]? ?|^(?:{_ANYNTH}|next|then)(?:ly)?\b[,:]? ?",
     re.I,
 )
 # asking for subtickets, inside a line about the main ticket: "... with four subtickets"
@@ -640,7 +660,7 @@ def may_divide(said: str, words: Words, sent: bool) -> bool:
 
 def spoken_lines(said: str, words: Words) -> list[str]:
     """Sentences, cut again wherever someone else or the next subticket begins. Cutting too often does no harm."""
-    start = rf"(?:{_first_names(words)})\b|(?:the |a )?(?:{_ANY_NTH}|next|another|one more) (?:one|{_THINGS})\b|(?:the |a )?{_ANY_NTH} (?:is|should|must|will)\b|one (?:is )?(?:for|to)\b|(?:a )?{SUBTICKET}\b"
+    start = rf"(?:{_first_names(words)})\b|(?:the |a )?(?:{_ANYNTH}|next|another|one more) (?:one|{_THINGS})\b|(?:the |a )?{_ANYNTH} (?:is|should|must|will)\b|one (?:is )?(?:for|to)\b|(?:a )?{SUBTICKET}\b"
     cut = re.compile(rf"(?:[,;:]|\b(?:and|then|while|but)\b)[\s,]*(?:(?:and|then|also|while) )*(?={start})", re.I)
     lines = []
     for sentence in _sentences(said):
@@ -685,6 +705,11 @@ Subtickets:
 {parts}"""
 
 
+# "Anand writes the report", said after Meera's work: his own work. What only helps with hers is left to the model
+_HELPS = r"(?:know|help|give|bring|have|get|send|lend|show|tell|explain|join|support|need|provide|hand|want|say|think|like|be|ask|complain|leave|sit|return|come|arrive|call|expect|wait|own|keep|see|use|agree|work|go)(?:e?s)?"
+_WORKS = re.compile(rf",? (?:(?:should|must|will|has to|needs to) (?!{_HELPS}\b)\w+|(?!(?:{_HELPS}|has|is|was|always|this|his)\b)\w+s)\b", re.I)
+
+
 def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
     """For each line the number of its subticket, or "all", "main", "talk" or "unclear"."""
     known: dict[int, str] = {}
@@ -700,7 +725,7 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
             known[i] = "new"
         elif m := _POINTER.search(line):
             said = (m["nth"] or m["n"]).lower()
-            n = len(parts) if said == "last" else _NTH.index(said) + 1 if said in _NTH else _count(said)
+            n = len(parts) if said == "last" else NTH.index(said) + 1 if said in NTH else _count(said)
             known[i] = str(n) if 0 < n <= len(parts) else "unclear"
         elif re.search(_MAIN, line, re.I):
             known[i] = "main"
@@ -709,6 +734,8 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
             theirs = [n for n, part in enumerate(parts, 1) if (part.ticket.owner or "").lower().split()[:1] == [named]]
             if len(theirs) == 1:
                 known[i] = str(theirs[0])
+        elif i == 0 and about_nobody(line, words):  # "high priority, by Friday": the model would pick one
+            known[i] = "unclear"
         if i not in known and not re.search(_EVERY, line, re.I):  # "give the driver to Asha": the one whose work is the driver
             about = {word for word in _content(re.sub(rf"\b(?:{_first_names(words)})\b|{FIELD_WORDS}|{FILLER}", "", line, flags=re.I))}
             shared = [len(about & {*_content(f"{part.ticket.title} {part.ticket.details}")}) for part in parts]
@@ -740,6 +767,9 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
             answer = at
             if (m := begins.match(line)) and re.search(r"\b(?:also|after that|too|as well)\b", line, re.I):
                 answer = theirs.get(m[1].split()[0].lower(), at)  # "after that Nikhil also ...", said while Meera's was the last
+            elif m and not parts and m[1].split()[0].lower() not in theirs and _WORKS.match(line, m.end()):
+                last += 1
+                answer = str(last)
         if answer.isdigit() and (m := begins.match(_OPENING.sub("", line, count=1))):
             theirs.setdefault(m[1].split()[0].lower(), answer)
         if answer.isdigit() or answer in ("main", "unclear"):
@@ -799,7 +829,10 @@ def divide(said: str, words: Words, today: date, speaker: str, before: list[Part
             continue
         parts.append(old if old and not own and not everyone else written(own, old))
     main = " ".join(told("main"))
-    if not before:
+    if before:  # "The main ticket is due Friday" -> "It is due Friday"
+        main = re.sub(rf"^(?:(?:for|in|on|and|also) )*(?:the )?{_MAIN}(?: (?:ticket|task|one|job))?(?:'s)?(?: ?[,:] ?)", "", main, flags=re.I)
+        main = _capital(re.sub(rf"\b(?:the )?{_MAIN} (?:ticket|task|one|job)\b", "it", main, flags=re.I))
+    else:
         main = re.sub(r"\s+([.,])", r"\1", _ASKED.sub("", main)) if parts else ""
         main = _capital(re.sub(r"^(?:please )?(?:create|make|raise|open|write) (?:an?|the|one)(?: new| main)? ticket (?:for|to|about) ", "", main, flags=re.I))
         named = {part.ticket.owner for part in parts} - {None}
@@ -982,6 +1015,51 @@ FIELD_WORDS = (  # what people say around a priority, a date or a name
 # the model may leave these out, but only the model: "the receiver, no sorry, the transmitter" needs its "no sorry"
 FILLER = r"\b(?:one|see|basically|actually|like|just|mean|well|right|sorry|yeah|yes|no|also|then|i|we|guess|think|thing|alright|want)\b"
 _clauses = lambda sentence: re.split(r"(?<=,)\s+", sentence)
+
+
+_AROUND_FIELDS = (
+    r"\b(?:tickets?|tasks?|program(?:me)?|project|person|engineer|from|until|before|latest|morning|noon|afternoon|evening|add|update|goes|there|can|could|has|have|would|say|said|forgot|missed|not|instead"
+    r"|last|yesterday|previous|earlier|later|sooner|more|extra|another|extend|push|postpone|delay|prepone|bring|forward|back|days?|weeks?|send|him|her|them|he|she|they)\b"
+    r"|\b\d{1,2}(?::\d\d)? ?(?:am|pm|o'clock)\b"
+)
+
+
+# a program we have never heard of: "for Garuda", "the Garuda project", "GARUDA, high priority"
+UNKNOWN_PROGRAM = re.compile(
+    r"\b(?:[Ff]or|[Pp]rogram(?:me)?|[Pp]roject)(?: name)?(?: is)?(?: the)? (?P<a>[A-Z][\w-]+(?: [A-Z0-9][\w-]*)?)(?= [Pp]ro|\s*[,.;]|\s*$| (?:with|and|by|high|low|medium|urgent)\b)"
+    r"|\b(?!(?:The|This|That|My|Our|Your|And|For|Its?)\b)(?P<b>[A-Z][\w-]+)(?= (?:[Pp]rogram(?:me)?|[Pp]roject)\b)|^\W*(?P<c>[A-Z][A-Z0-9-]{2,})(?=,)")
+
+
+def only_details(said: str, words: Words, programs: Iterable[str] = ()) -> bool:
+    """They named a person, a program, a priority or a date, and no work: "high priority, for Meera, by Friday"."""
+    names = "|".join(map(_spellings, sorted({*programs, *words.projects}, key=len, reverse=True))) or "(?!)"
+    left = re.sub(rf"\b(?:{_first_names(words)})(?:['’]s)?\b|(?<!\w)(?:{names})(?!\w)", " ", said, flags=re.I)
+    if program := UNKNOWN_PROGRAM.search(left):
+        left = left.replace(program[program.lastgroup], " ", 1)
+    over = re.sub(rf"\b(?:yesterday|(?:last|past) (?:{_DAY}|week|month))\b|(?<=\w)['’]s\b", " ", left, flags=re.I)  # a date that is over is one too
+    left = re.sub(rf"\b(?:{_COUNT}) (?:more |extra )?(?=(?:days?|weeks?|months?)\b)", " ", DATE_PHRASES.sub(" ", over), flags=re.I)
+    left = re.sub("|".join([*map(_spoken_as, PRIORITIES), rf"\b(?:{_ANY_LEVEL})\b(?! (?:side|speed|voltage|current|power|frequency|pass|level)\b)"]), " ", left, flags=re.I)
+    return left != said and not re.search(r"\w", re.sub(f"{_AROUND_FIELDS}|{FIELD_WORDS}|{FILLER}", "", left, flags=re.I))
+
+
+SUBTICKET_FIRST = re.compile(rf"\W*(?:(?:and|also|please|ok|okay|for|in|on|to|give|make|change|now)\W+)*(?:{_POINTER.pattern})", re.I)
+
+
+def without_main(said: str) -> str:
+    """"The main ticket is critical" -> "It is critical", or nothing if they don't name the main ticket."""
+    rest = re.sub(rf"^(?:(?:for|in|on|and|also) )*(?:the )?{_MAIN} (?:ticket|task|one|job)(?:'s)? ?[,:] ?", "", said, flags=re.I)
+    rest = re.sub(rf"\b(?:the )?{_MAIN} (?:ticket|task|one|job)\b", "it", rest, flags=re.I)
+    return _capital(rest) if rest != said else ""
+
+
+def without_pointer(said: str) -> str:
+    """What is said about "the second one", or nothing if none is meant."""
+    return _POINTER.sub("it", said) if _POINTER.search(said) else ""
+
+
+def about_nobody(said: str, words: Words, programs: Iterable[str] = ()) -> bool:
+    """Only details, and no word on which subticket: "high priority, by Friday"."""
+    return only_details(said, words, programs) and not re.search(rf"\b(?:{_first_names(words)})\b|{_EVERY}|{_MAIN}", said, re.I)
 
 
 def _only_fields(said: str, ticket: Ticket, today: date) -> bool:

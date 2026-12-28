@@ -568,7 +568,8 @@ def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(
     if (after.title, after.details, after.project_code) != (before.title, before.details, before.project_code):
         _for_work(after.title, after.details, after.project_code)
     store.edit(db, ticket_id, after, viewer["id"], owner=owner)
-    return {"number": store.number(store.get(db, ticket_id))}
+    later = store.due_after(db, ticket_id, after.due_date) if after.due_date != before.due_date else []
+    return {"number": store.number(store.get(db, ticket_id)), "later": later}
 
 
 @app.post("/api/ticket/{ticket_id}/status")
@@ -576,8 +577,6 @@ def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signe
     row = _find(db, viewer, ticket_id)
     if not store.may_move(viewer, row, new.status):
         raise HTTPException(403, "Only the person who does this ticket, or an admin, can change that. Write them a message instead.")
-    if not row["owner_id"] and new.status != "cancelled":
-        raise HTTPException(409, "Choose who should do it first.")
     if new.reason.strip():
         _for_work(new.reason)
     store.set_status(db, ticket_id, new.status, viewer["id"], new.reason.strip() or None)

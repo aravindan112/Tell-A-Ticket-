@@ -1,5 +1,6 @@
 import json
 from datetime import date, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -573,6 +574,7 @@ MONDAY = date(2026, 12, 28)
     [
         ("by 20 December", date(2026, 12, 20), "20 December 2026 is already over"), ("by December 20", date(2026, 12, 20), "20 December 2026 is already over"), ("by 20 December 2025", date(2025, 12, 20), "20 December 2025 is already over"),
         ("by yesterday", None, "“yesterday” is already over"), ("by last Friday", None, "“last Friday” is already over"), ("by 30 February", None, "There is no 30 February"), ("change the date to 20 December", date(2026, 12, 20), "20 December 2026 is already over"),
+        ("by the 8th of March", date(2027, 3, 8), ""), ("due on the 20th February", date(2027, 2, 20), ""), ("by the 15th of next month", date(2027, 1, 15), ""), ("by the 30th of this month", date(2026, 12, 30), ""),
         ("by 20 December 2027", date(2027, 12, 20), ""), ("by 20 December next year", date(2027, 12, 20), ""), ("by 5 January", date(2027, 1, 5), ""), ("by the 20th", date(2027, 1, 20), ""), ("by 15 August", date(2027, 8, 15), ""), ("by today", MONDAY, ""),
         ("by 20 December 2045", date(2045, 12, 20), "20 December 2045 is more than five years away"), ("in 99999999999 days", None, ""),
         ("It failed last Friday, fix it by Wednesday", date(2026, 12, 30), ""), ("It worked until yesterday", None, ""), ("Go back to yesterday's build", None, ""), ("Compare it to last week", None, ""), ("by the last week of January", None, ""),
@@ -587,6 +589,40 @@ def test_a_deadline_that_is_over_stays_out_of_the_ticket_and_in_the_text(monkeyp
     monkeypatch.setattr(tk, "_written", lambda messages: make(title="Check the fan", details=said, owner=None, project_code=None, priority=None, due_date=date(2026, 12, 20)))
     ticket = tk.write_ticket(said, Words([], [], [], [], {}), MONDAY, "Asha")
     assert ticket.due_date is None and "20 December" in ticket.details
+
+
+@pytest.mark.parametrize(("correction", "day", "level"), [
+    ("It is critical by Friday.", date(2027, 1, 1), "P0"), ("High priority, by Friday, for Senthil", date(2027, 1, 1), "P1"), ("Low priority", date(2027, 1, 5), "P3"), ("By yesterday, and urgent", date(2027, 1, 5), "P1"),
+])  # fmt: skip
+def test_details_alone_never_touch_the_text_of_a_ticket(monkeypatch, correction, day, level):
+    """The model once left the date as it was and wrote "It is critical by Friday." into the details."""
+    before = make(title="Check the fan", details="Check the fan.", owner=None, project_code=None, priority="P2", due_date=date(2027, 1, 5))
+    monkeypatch.setattr(tk, "_written", lambda messages: before.model_copy(update={"title": "Check the fan now", "details": f"Check the fan. {correction}"}))
+    after = tk.write_ticket("Check the fan.", Words(["Senthil"], [], [], [], {}), MONDAY, "Asha", before, correction)
+    assert (after.title, after.details, after.due_date, after.priority) == ("Check the fan", "Check the fan.", day, level)
+
+
+@pytest.mark.parametrize(("title", "right"), [
+    ("Test the FIFO by the 8th of January", "Test the FIFO"), ("Test the FIFO, due 8 January", "Test the FIFO"), ("Test the FIFO by 9 January", "Test the FIFO by 9 January"), ("Prepare the 8 January review", "Prepare the 8 January review"),
+])  # fmt: skip
+def test_a_title_does_not_end_with_the_due_date(monkeypatch, title, right):
+    said = f"{title}. It is due on 8 January."
+    monkeypatch.setattr(tk, "_written", lambda messages: make(title=title, details=f"{title}.", owner=None, project_code=None, priority=None, due_date=date(2027, 1, 8)))
+    assert tk.write_ticket(said, Words([], [], [], [], {}), MONDAY, "Asha").title == right
+
+
+@pytest.mark.parametrize(("heard", "right"), [("Subtica 2, high priority", "subticket 2, high priority"), ("Make two subtacates", "Make two subtickets"), ("Subtitle 2 and subtask 3", "Subtitle 2 and subtask 3"), ("two subtickets", "two subtickets")])
+def test_the_word_subticket_is_heard_in_many_ways(heard, right):
+    assert tidy(heard, Words([], [], [], [], {}))[0] == right
+
+
+@pytest.mark.parametrize(("line", "where"), [
+    ("Rohith writes the test report.", "2"), ("Rohith should write the test report.", "2"), ("Rohith has the board.", "1"), ("Rohith will help with that.", "1"), ("Rohith needs it by Friday.", "1"), ("Meera checks the clock.", "1"),
+])  # fmt: skip
+def test_the_next_engineers_work_is_a_subticket_even_if_the_model_says_same(monkeypatch, line, where):
+    answer = {"1": "main", "2": "new", "3": "same"}
+    monkeypatch.setattr(tk, "_ask_model", lambda *_, **__: SimpleNamespace(json=lambda: {"message": {"content": json.dumps(answer)}}))
+    assert tk._sorted(["Bring up the board with subtickets.", "Meera tests the LDO.", line], [], TEAM) == ["main", "1", where]
 
 
 @pytest.mark.parametrize("correction", ["Change the date to 20 December.", "Make it two weeks earlier.", "The due date is yesterday."])

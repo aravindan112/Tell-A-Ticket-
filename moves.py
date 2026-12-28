@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterable
 from typing import NamedTuple
 
-from ticket import _plain, _spellings
+from ticket import _MONTH, MEASURES, TENS, UNITS, _capital, _plain, _spellings
 
 
 class Move(NamedTuple):
@@ -52,6 +52,70 @@ _NOTHING = re.compile(r"(?:(?:hi|hello|hey|ok|okay|yes|yeah|so|please|thanks?|th
 # said along with "done", these mean it may not be
 _DOUBT = re.compile(r"\b(?:but|except|still|not|only|remaining|pending|left|fail(?:s|ed|ing)?|almost|nearly|half|until|once|when|if|after|however|though|no|never|yet|need(?:s|ed)?|wrong)\b|n't\b", re.I)
 
+
+# --- a ticket called by its number ------------------------------------------
+
+
+class Named(NamedTuple):
+    """A ticket called the way the bot writes it: "ATLAS-19", or "ticket 19"."""
+
+    id: int
+    program: str  # in capitals. Empty if they said only the number
+    alone: bool  # just "19" or "number 19", which can also be a line in a list of subtickets
+    start: int
+    end: int
+    sure: bool  # it opens the sentence, so the rest is for that ticket: "ATLAS-19, by Friday" and not "the same as on ATLAS-19"
+
+
+_COUNTED = rf"\d{{1,9}}|(?:{'|'.join(TENS)})(?:[ -](?:{'|'.join(UNITS[1:10])}))?|{'|'.join(sorted(UNITS[2:], key=len, reverse=True))}"
+# "ATLAS 19 V" and "ATLAS 15 boards" are no tickets
+_NUMBER_ENDS = (
+    rf"(?![\w%]|-\w|[.,:/]\d| ?(?:{MEASURES})\b| (?:of )?(?:{_MONTH})\b"
+    r"| (?:more |new |other )?(?:days?|weeks?|months?|hours?|times?|boards|units|cards|modules|pieces|pcs|pins|channels|samples|connectors|tickets|tasks|people|things|points)\b)"
+)
+_LEAD_IN = re.compile(
+    r"\W*(?:(?:hi|hello|hey|ok|okay|yes|so|and|also|now|please|sir|for|in|into|on|to|about|regarding|update|change|edit|correct|correction|add|put|this|that|it|is|the|my|main|ticket)\b\W*)*", re.I)
+_LINK = re.compile(
+    r"\s*(?:[,.:;!–—-]|$)|\s+(?:is|are|it|its|should|must|needs?|has|have|will|can|goes|for|to|by|with|at|as|on|due|also|and|not|make|set|change|move|add|remove|the|p ?[0-3]"
+    r"|high|highest|low|lowest|medium|normal|critical|urgent|top|priority|deadline|today|tomorrow|next|please|give|assign|subtickets?|sub[ -]tickets?)\b", re.I)
+
+
+def named(words: str, programs: Iterable[str] = ()) -> list[Named]:
+    """Every ticket they call by its number, in order. `programs`: what can stand before one."""
+    ways = [(program, rf"(?<!\w)(?:{_spellings(program)})[\s-]*(?:(?:ticket|task|number|no\.?)\s*)*#?\s*(?P<n>{_COUNTED}){_NUMBER_ENDS}") for program in sorted(programs, key=len, reverse=True)]
+    ways.append(("", rf"(?<!\w)(?<!sub[ -])(?:(?:ticket|task)\s*(?:(?:number|no\.?)\s*)?#?|#)\s*(?P<n>{_COUNTED}|one(?=\W*$|[,:]| is\b)){_NUMBER_ENDS}"))
+    ways.append((None, rf"^{_LEAD_IN.pattern}(?P<all>(?:(?:number|no\.?)\s*)?(?P<n>{_COUNTED})){_NUMBER_ENDS}(?={_LINK.pattern})"))
+    found: list[Named] = []
+    for program, way in ways:
+        for m in re.finditer(way, words, re.I):
+            start, end = m.span("all") if program is None else m.span()
+            if not any(start < one.end and one.start < end for one in found):
+                ticket_id = 1 if m["n"].lower() == "one" else int(_plain(m["n"]))
+                sure = bool(_LEAD_IN.fullmatch(words[:start]) and _LINK.match(words, end))
+                found.append(Named(ticket_id, (program or "").upper(), program is None, start, end, sure))
+    return sorted(found, key=lambda one: one.start)
+
+
+def without(words: str, one: Named, instead: str = "") -> str:
+    """What they said about that ticket, without its number: "ATLAS-19 is for Meera" -> "It is for Meera"."""
+    before, after = words[: one.start], words[one.end :]
+    if not _LEAD_IN.fullmatch(before):
+        return _capital(f"{before}{instead or 'it'}{after}")
+    after = re.sub(r"^[\s,.:;!–—-]+", "", after)
+    if instead:
+        return f"{instead}, {after}" if after else instead
+    return _capital(f"It {after}" if re.match(r"(?:is|are|should|must|needs?|has|have|will|can|goes)\b", after, re.I) else after)
+
+
+LAST_ONE = re.compile(r"\b(?:the|that|my) (?:last|previous|same|earlier) (?:ticket|task|one)\b", re.I)
+# it may go on about the ticket before: "also check the supply", "sorry, pin 40", "pin 40, not 14"
+GOES_ON = re.compile(
+    r"^\W*(?:(?:ok|okay|oh|and|so|please|wait|hi|hello)\W+)*(?:also|and|plus|sorry|no(?=[,.])|actually|wait|instead|i (?:also )?(?:meant?|forgot)|correction|one more thing|in addition|add (?:that|it|this))\b"
+    r"|,\s*not\s|\b(?:to|in|for|with|on) (?:it|that|the same)\W*$|\b(?:this|that) (?:ticket|task)\b", re.I)
+ONLY_BUTTONS = re.compile(r"\W*(?:(?:please|ok|okay|now|yes|and|just|can you|go ahead)\W+)*(?:(?:send|confirm|cancel|delete|discard|save|open|show)(?: me)?(?: (?:it|that|this|the (?:last |same )?(?:ticket|one)))?(?: now| please| to \w+)*)?\W*", re.I)
+
+
+# --- a new ticket -----------------------------------------------------------
 
 _AGAIN = r"(?:new|sudden|quick|urgent|small|extra|separate|own)"
 _NEW = re.compile(

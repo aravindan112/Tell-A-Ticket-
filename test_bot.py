@@ -127,6 +127,7 @@ def chat(monkeypatch, tmp_path):
     """The bot with a fake Telegram; `chat.ticket` is what the model will write next."""
     monkeypatch.setattr(bot, "SENDING", asyncio.Lock())  # a lock belongs to the event loop that first waited for it
     monkeypatch.setattr(bot, "WRITING", defaultdict(asyncio.Lock))
+    monkeypatch.setattr(bot, "HEARING", defaultdict(asyncio.Lock))
     monkeypatch.setattr(store, "HERE", tmp_path)
     db = store.open_db(":memory:")
     team = tmp_path / "people.csv"
@@ -378,7 +379,7 @@ def test_unspoken_priority_is_asked_and_reply_corrects_the_ticket(chat):
     chat.ticket.priority = None
     chat.voice()
     card = chat.last(LEAD)
-    assert "You didn't say:\n• how urgent it is\nReply with just that, for example “high priority”, or send it as it is." in card.text and len(chat.sent) == 1
+    assert "You didn't say:\n• how urgent it is\nJust say “K7-1, high priority”, or send it as it is." in card.text and len(chat.sent) == 1
     chat.ticket.priority = "P2"
     reply = chat.text("P2", card)
     assert chat.asked[-1][2] == "P2" and "🔵 P2 Medium" in card.text and "Missing" not in card.text
@@ -521,7 +522,7 @@ def test_buttons_work_even_if_telegram_never_confirmed_showing_them(chat):
 def test_note_without_a_task_is_asked_about(chat):
     chat.ticket.title = "No task heard"
     chat.voice()
-    assert "You didn't say:\n• what has to be done\nReply with just that, for example “check the clock on the new board”." in chat.last(LEAD).text
+    assert "You didn't say:\n• what has to be done\nJust say “K7-1, check the clock on the new board”." in chat.last(LEAD).text
 
 
 def test_cancel_keeps_the_voice_note_and_removes_the_draft(chat):
@@ -724,6 +725,174 @@ def test_words_that_reply_to_nothing_answer_the_comment_at_the_bottom(sent):
 def test_words_that_reply_to_nothing_get_help_when_nothing_is_waiting(sent):
     sent.text("hello", who=MEERA)
     assert "reply to its message" in sent.last(MEERA).text and sent.row()["status"] == "assigned"
+
+
+# --- a ticket called by its number, or by what it lacks ----------------------
+
+
+def says(chat, words, who=LEAD, typed=False):
+    """A message that replies to nothing."""
+    chat.heard = words
+    return chat.text(words, who=who) if typed else chat.voice(who=who)
+
+
+def draft_of(chat, words=SPOKEN, who=LEAD, **fields):
+    """One more ticket that is written and not sent."""
+    before, chat.ticket = chat.ticket, chat.ticket.model_copy(update=fields)
+    says(chat, words, who)
+    chat.ticket = before
+    return chat.bot.visible(who)[-1]
+
+
+def corrected(chat):
+    """What the model was last asked to change, and in which ticket."""
+    _, before, correction = chat.asked[-1]
+    return before and before.title, correction
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize(("words", "told"), [
+    ("K7-1, high priority, by Friday", "High priority, by Friday"), ("K7 one hundred", None), ("Ticket 1 is for Meera", "It is for Meera"), ("Change the priority of K7-1 to critical", "Change the priority of it to critical"),
+    ("K7-1: also check the clock", "Also check the clock"), ("1 is high priority", "It is high priority"),
+])  # fmt: skip
+def test_the_number_of_a_ticket_says_which_one_is_meant(chat, words, told, typed):
+    draft_of(chat)
+    draft_of(chat, title="Close timing")
+    says(chat, words, typed=typed)
+    if told:
+        assert corrected(chat) == ("Check pin 14", told) and chat.row(3) is None
+        assert chat.last(LEAD).text.startswith("Ticket K7-1") and "K7-1, " not in chat.row()["source"]
+    else:
+        assert corrected(chat)[0] != "Check pin 14"  # not one of our numbers
+
+
+def test_details_without_a_number_go_into_the_ticket_that_waits(chat):
+    draft_of(chat, priority=None, due_date=None)
+    says(chat, "High priority, by Friday")
+    assert corrected(chat) == ("Check pin 14", "High priority, by Friday") and chat.row(2) is None
+    [card] = chat.bot.visible(LEAD)
+    assert "Ticket K7-1" in card.text and "Send to Meera" in card.buttons
+    says(chat, "Anand, write the report by Friday")  # this is work
+    assert chat.row(2)["status"] == "draft" and corrected(chat)[0] is None
+
+
+@pytest.mark.parametrize("words", ["For Garuda, high priority, by Friday", "High priority, by Friday, for Garuda.", "The program is Garuda", "Garuda project, by Friday", "GARUDA, high priority"])
+def test_a_program_the_bot_never_heard_of_is_a_detail_too(chat, words):
+    draft_of(chat, title="Write the ICD", project_code=None)
+    draft_of(chat)
+    says(chat, words)
+    assert corrected(chat) == ("Write the ICD", words) and chat.row(3) is None
+
+
+def test_the_program_finds_the_ticket_and_the_bot_asks_when_two_fit(chat):
+    draft_of(chat, title="Check the ORION clock", project_code="ORION")
+    draft_of(chat, title="Close timing")
+    before, chat.ticket = chat.ticket, chat.ticket.model_copy(update={"title": "Check the ORION clock", "project_code": "ORION"})
+    says(chat, "The Orion one is high priority")
+    assert corrected(chat)[0] == "Check the ORION clock"
+    chat.ticket = before
+    draft_of(chat, title="Write the ICD", project_code=None)
+    asked = len(chat.asked)
+    says(chat, "Orion, by Friday")  # the ORION ticket, or the one without a program
+    question = chat.last(LEAD)
+    assert len(chat.asked) == asked and chat.row(4) is None and "Which ticket is this for?" in question.text
+    assert list(question.buttons) == ["Add to ORION-1: Check the ORION clock", "Add to #3: Write the ICD", "Something else"]
+    pick(chat, "Add to #3: Write the ICD", question, LEAD)
+    assert corrected(chat) == ("Write the ICD", "Orion, by Friday") and question.message.message_id not in chat.bot.chats[LEAD]
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_what_may_be_an_addition_or_new_work_is_asked_with_two_buttons(chat, typed):
+    draft_of(chat)
+    says(chat, "Meera, write the test report for K7-1", typed=typed)
+    question = chat.last(LEAD)
+    assert chat.row(2) is None and list(question.buttons) == ["Add to K7-1: Check pin 14", "➕ New ticket"]
+    pick(chat, "➕ New ticket", question, LEAD)
+    assert chat.row(2)["status"] == "draft"
+    says(chat, "Meera, write the test report for K7-1", typed=typed)
+    pick(chat, "Add to K7-1: Check pin 14", chat.last(LEAD), LEAD)
+    assert corrected(chat) == ("Check pin 14", "Meera, write the test report for it") and chat.row(3) is None
+
+
+@pytest.mark.parametrize(("words", "asks"), [
+    ("Also check the power supply", True), ("Sorry, pin 40, not 14", True), ("Also, Anand writes the report", False), ("Anand, write the report", False), ("Write the report on the clock", False),
+])  # fmt: skip
+def test_only_words_that_go_on_about_the_last_ticket_are_asked_about(chat, words, asks):
+    draft_of(chat)
+    says(chat, words)
+    assert (chat.row(2) is None) == asks and ("➕ New ticket" in chat.last(LEAD).buttons) == asks
+
+
+def test_a_sent_ticket_can_be_changed_by_its_number_and_waits_for_save(sent):
+    sent.ticket.priority = "P0"
+    says(sent, "K7-1 is critical")
+    card = sent.last(LEAD)
+    assert "Changed, not saved yet" in card.text and list(card.buttons) == ["Save changes", "Edit more", "Discard"] and sent.row(2) is None
+    assert sent.now().priority == "P1" and len(sent.to(MEERA)) == 1
+    sent.tap("Save changes", card)
+    assert sent.now().priority == "P0" and first_line(sent.last(MEERA)).startswith("✏️ Lead changed it")
+
+
+@pytest.mark.parametrize(("words", "why"), [
+    ("K7-9, high priority", "I can't find a ticket K7-9 of yours, so I changed nothing."), ("Ticket 9, by Friday", "I can't find a ticket #9 of yours"),
+    ("ORION 1, by Friday", "I can't find a ticket ORION-1 of yours, so I changed nothing. Number 1 is K7-1: “Check pin 14”."),
+    ("K7-1 and K7-2 are high priority", "more than one ticket"), ("High priority, by Friday", "There is no task in that, so I made no ticket."), ("The second one is for Meera", "Subtickets that are sent have their own numbers"),
+])  # fmt: skip
+def test_a_number_that_does_not_fit_changes_nothing_and_makes_no_ticket(sent, words, why):
+    old = store.add_draft(sent.db, 1, "Check the clock", 0)  # so that ORION is a program we know
+    store.update(sent.db, old, ticket=sent.ticket.model_copy(update={"project_code": "ORION"}).model_dump_json(), status="cancelled")
+    asked = len(sent.asked)
+    says(sent, words)
+    assert why in sent.last(LEAD).text and len(sent.asked) == asked and sent.row(old + 1) is None and sent.row()["revision"] is None
+
+
+def test_a_closed_ticket_is_not_changed_by_its_number(sent):
+    store.set_status(sent.db, 1, "done", 2)
+    says(sent, "K7-1, by Friday")
+    assert "Ticket K7-1 is done, so I changed nothing." in sent.last(LEAD).text and sent.row()["revision"] is None and sent.row(2) is None
+
+
+def test_new_ticket_and_a_status_still_mean_what_they_say(sent):
+    says(sent, "New ticket, the same as K7-1 for the second board")
+    assert sent.row(2)["status"] == "draft"
+    says(sent, "K7-1 is done")
+    assert sent.row()["status"] == "done"
+
+
+@pytest.mark.parametrize("words", ["Send it", "K7-1", "Cancel K7-1"])
+def test_words_for_a_button_bring_the_ticket_down_with_its_buttons(chat, words):
+    draft_of(chat)
+    note = says(chat, words)
+    [card] = chat.bot.visible(LEAD)
+    assert card.message.message_id > note.message_id and list(card.buttons) == ["Send to Meera", "Edit", "Cancel"] and chat.row()["status"] == "draft" and chat.row(2) is None
+
+
+def test_an_engineer_can_only_change_their_own_by_number(sent):
+    says(sent, "K7-1, by Friday", MEERA)
+    assert sent.row()["revision"] is None and sent.row(2) is None
+    says(sent, "New ticket, check the clock", MEERA)
+    says(sent, "K7-2, by Friday", MEERA)
+    assert corrected(sent)[1] == "By Friday" and sent.row(3) is None
+
+
+def test_a_project_manager_changes_only_what_they_raised(office):
+    office.voice()  # Lead's own ticket, sent
+    office.tap("Send to Meera", office.last(LEAD))
+    says(office, "K7-1, by Friday", MOHAN)
+    assert office.row()["revision"] is None and ("isn't yours to change" in office.last(MOHAN).text or "can't find" in office.last(MOHAN).text)
+
+
+def test_two_notes_in_a_row_are_taken_in_order(chat, monkeypatch):
+    """The second is about the first, which is still being written when it comes."""
+    notes, heard = [chat.note(LEAD), chat.note(LEAD)], [SPOKEN, "High priority, by Friday"]
+    monkeypatch.setattr(bot.tk, "transcribe", lambda audio, words: (time.sleep(.05), (heard.pop(0), [], ""))[1])
+
+    async def both():
+        monkeypatch.setattr(bot, "MODELS", asyncio.Lock())
+        await asyncio.gather(*(bot.on_voice(NS(effective_message=note, effective_user=NS(id=LEAD)), chat.context) for note in notes))
+
+    asyncio.run(both())
+    assert corrected(chat) == ("Check pin 14", "High priority, by Friday") and chat.row(2) is None
 
 
 # --- a change that is waiting to be saved -----------------------------------
@@ -1525,6 +1694,100 @@ def test_the_list_can_be_changed_before_it_is_sent(dividing):
     assert dividing.toast == "Sent 2 of 2 subtickets"
 
 
+def heard_by_the_list(chat):
+    return chat.divided[-1][0]
+
+
+@pytest.mark.parametrize(("words", "told"), [
+    ("The second one is for Meera", "The second one is for Meera"), ("Subticket 2, by Friday", "Subticket 2, by Friday"), ("K7-1, the second one is for Meera", "The second one is for Meera"),
+    ("2 is for Meera", "number 2 is for Meera"), ("Ticket 2 is for Meera", "number 2 is for Meera"),  # there is no ticket #2 yet
+    ("K7-1, high priority, by Friday", "The main ticket: High priority, by Friday"), ("The main ticket is critical by Friday", "The main ticket is critical by Friday"), ("K7-1, Anand needs it by Friday", "Anand needs it by Friday"),
+])  # fmt: skip
+def test_a_line_in_the_list_is_never_taken_for_a_ticket_number(dividing, words, told):
+    say_who(dividing)
+    says(dividing, words, LATA)
+    assert heard_by_the_list(dividing) == told and dividing.divided[-1][1] and dividing.row(2) is None
+
+
+def test_a_real_ticket_number_wins_over_a_line_in_the_list(dividing):
+    says(dividing, "Check the clock", LATA)  # ticket 2
+    dividing.tap("Edit", next(card for card in dividing.bot.visible(LATA) if card.text.split("\n")[1].startswith("Ticket K7-1") or "Ticket K7-1" in card.text), LATA)
+    dividing.text(WHO_DOES_WHAT, dividing.last(LATA), LATA)
+    asked = len(dividing.divided)
+    says(dividing, "K7-2, by Friday", LATA)
+    assert len(dividing.divided) == asked and corrected(dividing)[1] == "By Friday"
+
+
+def test_a_subticket_has_the_program_of_its_main_ticket(dividing):
+    dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Meera", project_code="k7"), part("Write the driver", "Anand", project_code="ORION")], [])
+    card = say_who(dividing)
+    assert card.text.count("same program as its main ticket") == 1 and "so it stays K7 and not ORION" in card.text.split("2. Write the driver")[1]
+    dividing.tap("Send 2 subtickets", card, LATA)
+    assert [store.number(row) for row in subtickets(dividing)] == ["K7-2", "K7-3"]
+    dividing.ticket = Ticket.model_validate_json(dividing.row(3)["ticket"]).model_copy(update={"project_code": "ORION"})
+    says(dividing, "K7-3 is for the Orion program", LATA)
+    assert "so it stays K7 and not ORION" in dividing.last(LATA).text and dividing.row(3)["revision"] is None
+    dividing.ticket.priority = "P3"
+    says(dividing, "K7-3 is for the Orion program and low priority", LATA)
+    card = dividing.last(LATA)
+    assert "so it stays K7 and not ORION" in card.text and "Changed, not saved yet:\n• Priority" in card.text and "Heard, but not" not in card.text
+    dividing.tap("Save changes", card, LATA)
+    assert store.number(dividing.row(3)) == "K7-3" and Ticket.model_validate_json(dividing.row(3)["ticket"]).priority == "P3"
+
+
+def test_a_subticket_that_is_due_too_late_is_not_sent(dividing):
+    today = datetime.now(bot.tk.IST).date()
+    store.update(dividing.db, 1, ticket=dividing.now().model_copy(update={"due_date": today + timedelta(3)}).model_dump_json())
+    dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Meera"), part("Write the driver", "Anand", due_date=today + timedelta(4))], [])
+    card = say_who(dividing)
+    assert "⚠️ The main ticket K7-1 is due" in card.text.split("2. Write the driver")[1] and card.text.count("The main ticket K7-1 is due") == 1
+    assert "❓ No due date for subticket 1. Just say “the first one by Friday”, or send it as it is." in card.text
+    dividing.tap("Send 2 subtickets", card, LATA)
+    assert "can't be due later" in dividing.toast and len(dividing.toast) <= 200 and subtickets(dividing) == []  # not the first one either
+    dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Meera", due_date=today), part("Write the driver", "Anand", due_date=today + timedelta(3))], [])
+    says(dividing, "The second one a day earlier", LATA)
+    assert "No due date" not in dividing.last(LATA).text
+    dividing.tap("Send 2 subtickets", dividing.last(LATA), LATA)
+    assert len(subtickets(dividing)) == 2
+    dividing.ticket = Ticket.model_validate_json(dividing.row(3)["ticket"]).model_copy(update={"due_date": today + timedelta(4)})
+    says(dividing, "K7-3 a day later, by then", LATA)
+    assert "⚠️ The main ticket K7-1 is due" in dividing.last(LATA).text
+    dividing.ticket = dividing.now().model_copy(update={"due_date": today + timedelta(1)})
+    says(dividing, "K7-1, by tomorrow", LATA)
+    assert "⚠️ Still due after that: K7-3. Change their dates too." in dividing.last(LATA).text
+
+
+def test_the_main_ticket_without_a_list_is_the_one_that_waits(chat):
+    says(chat, "The main ticket is critical")
+    assert "There is no task in that, so I made no ticket." in chat.last(LEAD).text and chat.row(1) is None
+    draft_of(chat)
+    says(chat, "The main ticket is critical by Friday")
+    assert corrected(chat) == ("Check pin 14", "It is critical by Friday") and chat.row(2) is None
+
+
+def test_a_ticket_said_twice_is_pointed_out(chat):
+    draft_of(chat)
+    assert "looks the same" not in chat.last(LEAD).text
+    assert "⚠️ K7-1 looks the same and was not sent yet. Cancel this one if you only said it twice." in draft_of(chat, title="Check the Pin 14.").text
+    assert "looks the same" not in draft_of(chat, title="Check pin 15").text and "looks the same" not in draft_of(chat, project_code="ORION").text
+
+
+def test_a_list_for_a_main_ticket_without_a_program_says_where_to_add_it(dividing):
+    store.update(dividing.db, 1, ticket=dividing.now().model_copy(update={"project_code": None}).model_dump_json())
+    dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Meera", project_code="ORION")], [])
+    assert "which has none yet. Say “Ticket 1, for ORION” and all of them get it." in say_who(dividing).text
+
+
+def test_sent_subtickets_go_by_their_own_numbers(dividing):
+    dividing.tap("Send 2 subtickets", say_who(dividing), LATA)
+    for words in ("K7-1, the second one is for Meera", "K7-1, subticket 2 is critical"):
+        says(dividing, words, LATA)
+        assert "The subtickets of K7-1 have their own numbers now" in dividing.last(LATA).text and "K7-3 Write the driver (Anand)" in dividing.last(LATA).text
+    assert dividing.row()["revision"] is None and dividing.row(4) is None
+    says(dividing, "Ticket 3 is for Meera", LATA)
+    assert corrected(dividing) == ("Write the driver", "It is for Meera") and dividing.row(3)["revision"] and dividing.row(4) is None
+
+
 def test_a_discarded_list_leaves_the_ticket_as_it_was(dividing):
     before, told = dividing.row()["ticket"], len(dividing.to(MEERA))
     say_who(dividing)
@@ -2043,7 +2306,7 @@ def test_where_telegram_refuses_to_edit_a_new_card_takes_the_old_ones_place(sent
 def test_a_deadline_that_is_over_is_said_on_the_card_and_asked_for(chat):
     chat.heard, chat.ticket = "Meera, check pin 14 on the K7 by yesterday, high priority.", chat.ticket.model_copy(update={"due_date": None})
     chat.voice()
-    assert "⚠️ “yesterday” is already over, so there is no due date yet. Reply with a new one" in chat.last(LEAD).text
+    assert "⚠️ “yesterday” is already over, so there is no due date yet. Say a new one: “K7-1, by Friday”." in chat.last(LEAD).text
     assert "You didn't say" not in chat.last(LEAD).text  # they did
 
 

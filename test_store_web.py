@@ -11,7 +11,7 @@ import socket
 import sqlite3
 import threading
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -738,9 +738,58 @@ def test_a_ticket_is_called_by_its_program_and_its_own_number(office):
     lata, change = browser(office, "Lata"), lambda ticket_id, project: lata.put(f"/api/ticket/{ticket_id}", json=FIELDS | {"owner": who(office, "Ben")["id"], "project": project})
     assert [(t["number"], t["main"]) for t in map(board(office, "Lata").get, (main, part))] == [(f"K7-{main}", None), (f"K7-{part}", f"K7-{main}")]
     assert board(office, "Ben")[part]["main"] is None  # Ben may not know of it
-    assert change(part, "Orion").json()["number"] == f"ORION-{part}" and change(other, "").json()["number"] == f"#{other}"
+    assert change(part, "Orion").json()["number"] == f"K7-{part}" and change(other, "").json()["number"] == f"K7-{other}"  # always the main ticket's program
+    single = raise_it(office, "Lata", project="Orion")
+    assert change(single, "").json()["number"] == f"#{single}"
     rows = lata.get("/export.csv").text.splitlines()
-    assert {row.split(",")[0] for row in rows[1:]} == {f"K7-{main}", f"ORION-{part}", f"#{other}"} and f",K7-{main}," in rows[1] + rows[2] + rows[3]
+    assert {row.split(",")[0] for row in rows[1:]} == {f"K7-{main}", f"K7-{part}", f"K7-{other}", f"#{single}"} and f",K7-{main}," in "".join(rows[1:])
+
+
+def test_a_subticket_is_never_due_after_its_main_ticket(office):
+    day, lata = lambda n: (date.today() + timedelta(n)).isoformat(), browser(office, "Lata")
+    main = raise_it(office, "Lata", due=day(5))
+    late = lata.post("/api/ticket", json=FIELDS | {"parent": main, "due": day(6)})
+    assert late.status_code == 409 and f"The main ticket K7-{main} is due" in late.json()["detail"] and not store.progress(office)  # nothing was made
+    part, change = raise_it(office, "Lata", "Ben", parent=main, due=day(5)), lambda i, due, **more: lata.put(f"/api/ticket/{i}", json=FIELDS | {"due": due} | more)
+    assert change(part, day(6)).status_code == 409 and change(part, None).status_code == 200 and change(part, day(4)).json()["later"] == []
+    assert change(main, day(2)).json()["later"] == [f"K7-{part}"]  # the main ticket may move, and it says what is late then
+    assert change(part, day(4), title="Another title").status_code == 200  # its date didn't change
+    ticket = Ticket.model_validate_json(store.get(office, main)["ticket"])
+    store.update(office, main, ticket=ticket.model_copy(update={"due_date": date.today() - timedelta(1)}).model_dump_json())
+    assert change(part, day(9)).status_code == 200  # a main ticket that is late already sets no limit
+
+
+def test_a_program_of_a_sent_ticket_is_known_from_then_on(office):
+    raise_it(office, "Lata", project="Garuda")
+    draft = store.add_draft(office, 1, "Check it", 0)
+    store.update(office, draft, ticket=Ticket(title="Check it", details="", owner=None, project_code="Misheard", priority=None, due_date=None).model_dump_json())
+    assert "Garuda" in store.words(office).projects and "Misheard" not in store.words(office).projects
+
+
+def test_who_takes_over_work_starts_at_to_do(office):
+    ticket_id = raise_it(office, "Lata", "Ben")
+    now = lambda i: (store.get(office, i)["status"], bool(store.get(office, i)["started_at"]))
+    move(office, "Ben", ticket_id, "in_progress")
+    assert give(office, "Lata", ticket_id, "Ben") == 200 and now(ticket_id) == ("in_progress", True)
+    assert give(office, "Lata", ticket_id, "Chitra") == 200 and now(ticket_id) == ("assigned", False)
+    assert "assigned it to Chitra, back to To do" in [line["text"] for line in office.execute("SELECT text FROM history WHERE ticket_id = ?", (ticket_id,))]
+    browser(office, "Chitra").post(f"/api/ticket/{ticket_id}/status", json={"status": "blocked", "reason": "The board is missing"})
+    assert give(office, "Lata", ticket_id, "Ben") == 200 and store.get(office, ticket_id)["blocked_reason"] == "The board is missing"  # still true for the next one
+    main, part = split(office, "Ben")
+    move(office, "Ben", part, "in_progress")
+    assert give(office, "Hema", main, "Asha") == 200 and now(main)[0] == "in_progress"  # its subtickets have started
+
+
+def test_a_closed_ticket_is_opened_again_before_it_is_changed(office):
+    ticket_id, lata = raise_it(office, "Lata", "Ben"), browser(office, "Lata")
+    move(office, "Ben", ticket_id, "done")
+    assert give(office, "Lata", ticket_id, "Chitra") == 409 and store.get(office, ticket_id)["owner_id"] == who(office, "Ben")["id"]
+    move(office, "Lata", ticket_id, "cancelled")
+    renamed = lata.put(f"/api/ticket/{ticket_id}", json=FIELDS | {"title": "Another title", "owner": who(office, "Ben")["id"]})
+    assert renamed.status_code == 409 and "was cancelled" in renamed.json()["detail"]
+    nobody = raise_it(office, "Lata")
+    with pytest.raises(store.NotAllowed, match="Choose who"):
+        store.set_status(office, nobody, "done", who(office, "Lata")["id"])
 
 
 def test_a_managers_ticket_goes_to_the_head_and_to_nobody_else(office):
@@ -772,6 +821,7 @@ def test_an_engineer_adds_work_to_their_own_list_and_everyone_can_see_that(offic
         assert {t["id"]: t["self"] for t in board(office, name).values()} == {own: True, given: False}, name
     assert board(office, "Chitra") == {}
     assert give(office, "Ben", own, "Chitra") == 409 and move(office, "Ben", own, "done").status_code == 200
+    assert give(office, "Asha", own, "Chitra") == 409 and move(office, "Asha", own, "assigned").status_code == 200  # what is finished is first opened again
     assert give(office, "Asha", own, "Chitra") == 200 and not board(office, "Asha")[own]["self"]  # it came from an admin then
 
 
@@ -958,6 +1008,21 @@ def test_a_subticket_has_no_subtickets_and_takes_the_program_of_the_main_one(off
     part = raise_it(office, "Lata", "Ben", parent=main, project="")
     assert Ticket.model_validate_json(store.get(office, part)["ticket"]).project_code == "K7"
     assert "Part of" in browser(office, "Lata").get("/export.csv").text
+
+
+def test_a_subticket_never_has_another_program_than_its_main_ticket(office):
+    lata, code = browser(office, "Lata"), lambda i: Ticket.model_validate_json(store.get(office, i)["ticket"]).project_code
+    main, _ = split(office, "Ben")
+    part = raise_it(office, "Lata", "Ben", parent=main, project="ORION")
+    assert code(part) == "K7"
+    told = office.execute("SELECT count(*) FROM outbox").fetchone()[0]
+    assert lata.put(f"/api/ticket/{part}", json=FIELDS | {"owner": who(office, "Ben")["id"], "project": "ORION"}).status_code == 200  # an old page
+    assert code(part) == "K7" and office.execute("SELECT count(*) FROM outbox").fetchone()[0] == told
+    main_fields = lata.get(f"/api/ticket/{main}").json()
+    answer = lata.put(f"/api/ticket/{main}", json={key: main_fields[key] for key in FIELDS} | {"project": "ORION"})
+    assert answer.json()["number"] == f"ORION-{main}" and store.number(store.get(office, part)) == f"ORION-{part}"
+    assert office.execute("SELECT text FROM history WHERE ticket_id = ? ORDER BY id DESC", (part,)).fetchone()[0] == "Program: K7 → ORION"
+    assert not office.execute("SELECT 1 FROM outbox WHERE ticket_id = ? AND sent_at IS NULL AND id > ?", (part, told)).fetchone()  # their message changes silently
 
 
 # --- work only --------------------------------------------------------------

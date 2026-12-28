@@ -8,11 +8,13 @@ The details behind the [README](../README.md).
 
 **Due dates.** A day that is already over can't be a due date. If you say "by 20 December" on the 28th, the bot tells you and asks for a new day, and the dashboard refuses it. For a day next year, say the year too. A ticket that is late already can still be changed and finished.
 
-**Change a ticket after sending.** Tap **Edit** under the bot's message and say or type the change. Or open it on the dashboard, where the owner, priority and date can be changed with one tap. The owner is told what changed.
+**Add what was missing.** No button is needed. Say it in the next message, with the number the bot wrote: "ATLAS-19, high priority, by Friday". The same ticket is updated and no new one is made. While a ticket is not sent yet, the details alone are enough. If the bot can't tell whether something is an addition or new work, it asks with two buttons.
+
+**Change a ticket after sending.** Say its number and the change, then tap **Save changes**. **Edit** under the bot's message works too. Or open it on the dashboard, where the owner, priority and date can be changed with one tap. The owner is told what changed.
 
 **Ticket numbers.** A ticket is called by its program and its own number, such as ORION-12, or #12 without a program. There is only one 12, so the number alone is enough when you speak. If the program is corrected later, ORION changes and 12 stays.
 
-**Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by number ("the second one is for Ravi"), then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
+**Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by its line ("the second one is for Ravi"), or say "the main ticket is critical", then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
 
 **Work that came without a ticket.** An engineer who is told directly to do something says or types "new ticket, Ravi asked me to check the clock", or taps **New ticket** on the dashboard. It goes on their own list and nobody is messaged. Admins and project managers see it marked **Self-added**, can filter for these, and it is in the admins' recap.
 
@@ -92,9 +94,18 @@ A finished ticket stays on the board for 7 days. After that it is on the **Finis
 
 ![Finished tickets by program, with who did each one, when, and how long it took](images/finished.png)
 
+## What the bot refuses
+
+- A due date that is over, or a subticket that is due after its main ticket.
+- Finishing a main ticket while a subticket is open, or a ticket that nobody has.
+- Giving a finished ticket to someone else, or changing a cancelled one. Reopen it first.
+- Changing a ticket that isn't yours, or two tickets in one message.
+
+It also points out a new ticket with the same title as an open one. When work in progress is given to someone else, it starts at **To do** for them.
+
 ## Subtickets
 
-An admin can split a ticket: open it on the dashboard and use **Add** under Subtickets. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked, and whoever handles it hears about each finished part and what is left. It can be marked done only after all of them; until then its message in Telegram has no **Done** button, and its owner gets one when the last part is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
+An admin can split a ticket: open it on the dashboard and use **Add** under Subtickets. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked, and whoever handles it hears about each finished part and what is left. It can be marked done only after all of them; until then its message in Telegram has no **Done** button, and its owner gets one when the last part is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. A subticket always has the program of its main ticket, and moves along if that changes. It can't be due after its main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
 
 ## Only work
 

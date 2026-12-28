@@ -985,6 +985,7 @@ function openForm(ticket, main) {
     if (!saved) return;
     form.close();
     say(`${ticket ? "Saved" : "Raised"} ${saved.number}`);
+    saved.later?.length && say(`Still due after it: ${saved.later.join(", ")}. Change their dates too.`, true);
   } },
     h("h1", heading), main && h("p.soft", main.title),
     !ticket && !data.me.raises && h("p.soft", "For work somebody gave you directly. It goes on your own list, and admins and project managers can see it there. Say in the details who asked for it."),
@@ -995,7 +996,7 @@ function openForm(ticket, main) {
       field("Priority", h("select", { name: "priority" }, priorityOptions(ticket || main)))),
     h(".pair",
       field("Due", h("input", { name: "due", type: "date", min: firstDue(ticket), value: ticket?.due || "" })),
-      field("Program", programField((ticket || main)?.project || ""))),
+      field("Program", ticket?.parent || main ? h("input", { name: "project", readonly: true, value: (ticket || main).project || "", placeholder: "None yet", "data-tip": "The same as the main ticket.\nChange it there, and all its subtickets follow." }) : programField(ticket?.project || ""))),
     h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", ticket ? "Save changes" : main ? "Add subticket" : data.me.raises ? "Raise ticket" : "Add to my list")))));
   const first = read();
   form.querySelector(ticket && !ticket.owner ? "[name=owner]" : "[name=title]").focus();
