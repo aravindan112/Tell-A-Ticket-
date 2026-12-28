@@ -73,33 +73,31 @@ function bessel(n, x) {
   return sum / 60;
 }
 
-/** The banner: a drumhead vibrating in two ways at once, teal where it rises and copper where it dips. */
+/** Behind the greeting: a drumhead vibrating in two ways at once, drawn in the text colour of its place. */
 function membrane(canvas) {
-  const RINGS = 34, SPOKES = 72, REACH = 17;
+  const RINGS = 26, SPOKES = 72, REACH = 17;
   const still = Array.from({ length: RINGS }, (_, i) => bessel(0, ((i + 0.6) / RINGS) * REACH)), tilted = still.map((_, i) => bessel(1, ((i + 0.6) / RINGS) * REACH));
   const pen = canvas.getContext("2d");
   let last = 0;
   const paint = (now) => {
     if (!canvas.isConnected) return;
     if (!calm.matches) requestAnimationFrame(paint);
-    if (now - last < 32 || document.hidden) return; // 30 frames a second is plenty
+    if (now - last < 32 || document.hidden || !canvas.clientWidth) return; // 30 frames a second is plenty; phones hide it
     last = now;
-    const scale = Math.min(devicePixelRatio, 2), width = canvas.clientWidth, height = canvas.clientHeight, time = now / 1000;
+    const scale = Math.min(devicePixelRatio, 2), width = canvas.clientWidth, height = canvas.clientHeight, time = now / 2400;
     if (canvas.width !== Math.round(width * scale)) (canvas.width = width * scale), (canvas.height = height * scale);
     pen.setTransform(scale, 0, 0, scale, 0, 0);
     pen.clearRect(0, 0, width, height);
-    const middle = width * 0.6, floor = height * 0.6, size = Math.min(width * 0.62, height * 2.3), lift = height * 0.36;
+    pen.strokeStyle = getComputedStyle(canvas).color;
+    const middle = width * 0.55, floor = height * 0.58, size = width * 0.55, lift = height * 0.3;
     for (let ring = RINGS - 1; ring >= 0; ring--) {
-      const radius = ((ring + 1) / RINGS) * size;
-      const rise = still[ring] * Math.cos(time * 1.5);
+      const radius = ((ring + 1) / RINGS) * size, rise = still[ring] * Math.cos(time * 1.5);
+      pen.globalAlpha = 0.9 * (1 - ring / RINGS);
       pen.beginPath();
       for (let spoke = 0; spoke <= SPOKES; spoke++) {
         const angle = (spoke / SPOKES) * 2 * Math.PI, up = rise + 0.55 * tilted[ring] * Math.cos(angle - time * 0.7);
-        pen.lineTo(middle + radius * Math.cos(angle), floor + radius * 0.36 * Math.sin(angle) - lift * up);
+        pen.lineTo(middle + radius * Math.cos(angle), floor + radius * 0.3 * Math.sin(angle) - lift * up);
       }
-      const warm = Math.max(0, Math.min(1, 0.5 - rise * 1.5)), blend = (cool, hot) => Math.round(cool + (hot - cool) * warm);
-      pen.strokeStyle = `rgba(${blend(64, 240)},${blend(222, 146)},${blend(190, 84)},${(0.95 * (1 - ring / RINGS) ** 0.8 + 0.05).toFixed(2)})`;
-      pen.lineWidth = 1.2;
       pen.stroke();
     }
   };
@@ -144,7 +142,7 @@ function progress(ticket) {
   if (!ticket.parts) return null;
   const { total, done, blocked } = ticket.parts;
   return h(".parts", { class: ready(ticket) ? "ready" : "" }, h("span.blocks", { "aria-hidden": "true" }, Array.from({ length: total }, (_, i) => h("i", { class: i < done ? "done" : i < done + blocked ? "blocked" : "" }))),
-    h("span", ready(ticket) ? (total > 1 ? `All ${total} subtickets done` : "Its subticket is done") : `${done} of ${total} done`), blocked > 0 && h("span.stuck", icon("stop"), `${blocked} blocked`));
+    h("span", ready(ticket) ? (total > 1 ? `All ${total} subtickets done` : "Its subticket is done") : `${done} of ${total} done`), blocked > 0 && h("span.stuck", `${blocked} blocked`));
 }
 
 function dueText(ticket) {
@@ -166,22 +164,20 @@ function ago(iso) {
 /** "5 min ago", kept right by the clock at the end of this file. */
 const since = (iso) => h("time", { "data-at": iso }, ago(iso));
 
-const TINTS = ["#00796a", "#2f5fd0", "#b04a12", "#1f7396", "#7d4fb0", "#4f6f1f"];
-
 const initials = (name) => name.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase();
 /** One person in a menu. The face is drawn by the style sheet, so a phone's own list shows only the words. */
-const personOption = ({ id, name }, selected, more = "") => h("option", { value: id, selected, "data-face": initials(name), style: { "--tone": TINTS[id % TINTS.length] } }, name + more);
+const personOption = ({ id, name }, selected, more = "") => h("option", { value: id, selected, "data-face": initials(name) }, name + more);
 
 function face(id, className = "") {
   if (!id) return h("span.face.none", { class: className, "data-tip": "Nobody yet" }, "?");
   const name = nameOf(id);
-  return h("span.face", { class: className, style: { "--tone": TINTS[id % TINTS.length] }, "data-tip": name, "aria-label": name, role: "img" }, initials(name));
+  return h("span.face", { class: className, "data-tip": name, "aria-label": name, role: "img" }, initials(name));
 }
 
-const tag = ({ priority }) => priority && h("span.tag", { "data-tip": `${PRIORITY[priority]} priority` }, h("span", { class: priority }, `${priority} ${PRIORITY[priority]}`));
+const tag = ({ priority }) => priority && h("span.tag", { class: priority, "data-tip": `${PRIORITY[priority]} priority`, "aria-label": `${priority}, ${PRIORITY[priority]} priority`, role: "img" }, priority);
 
-const statusChip = (status) => h("span.chip", { class: status }, status === "blocked" ? icon("stop") : status === "done" ? icon("check") : null, LABELS[status]);
-const dueChip = (ticket) => ticket.due && h("span.chip", { class: isLate(ticket) ? "late" : "" }, icon("clock"), dueText(ticket));
+const statusChip = (status, why) => h("span.chip.state", { class: status, style: { "--tone": TONES[status] }, "data-tip": why }, LABELS[status]);
+const dueChip = (ticket) => ticket.due && h("span.chip.when", { class: isLate(ticket) ? "late" : "" }, dueText(ticket));
 
 // --- where we are: kept in the address, so Back and bookmarks work ----------
 
@@ -264,10 +260,10 @@ function filterBar(log = false) {
   const choose = (key, all, options) =>
     h("select", { name: key, "aria-label": all, class: now[key] ? "on" : "", onchange: (event) => setFilter({ [key]: event.target.value }) },
       h("option", { value: "" }, all), options.map((one) => (one.name ? personOption(one, now[key] === String(one.id)) : h("option", { value: one[0], selected: now[key] === one[0] }, one[1]))));
-  const chosen = ["owner", "project", "priority", "due", "raised", "when"].filter((key) => now[key]).length, active = chosen || now.q;
+  const active = ["owner", "project", "priority", "due", "raised", "when", "q"].some((key) => now[key]);
   return [viewSwitch(), h(".filters", { class: unfolded ? "open" : "" },
     h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Search tickets", "aria-label": "Search tickets", value: now.q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
-    h("button.btn.fold", { "aria-expanded": String(unfolded), "aria-label": "Filters", onclick: () => { unfolded = !unfolded; draw(); } }, icon("filter"), chosen > 0 && h("span.chip.done.num", String(chosen))),
+    h("button.btn.fold", { "aria-expanded": String(unfolded), "aria-label": "Filters", onclick: () => { unfolded = !unfolded; draw(); } }, icon("filter"), h("span", "Filter")),
     (data.me.admin || now.all) && choose("owner", "Anyone", [["none", "No owner"], ...data.people]),
     choose("project", "Any program", [...data.projects.map((code) => [code, code]), ["none", "No program"]]),
     log && choose("when", "Any time", [["week", "This week"], ["month", "This month"], ["year", "This year"]]),
@@ -287,13 +283,12 @@ function overview() {
   return data.me.admin ? everything() : !data.me.raises ? myWork() : [viewSwitch(), ...(place().all ? everything() : myRequests())];
 }
 
-/** `all`: the tickets to draw week by week. An engineer's banner has the drumhead instead. */
-function hero(summary, all) {
-  const hour = new Date().getHours(), surface = all ? null : h("canvas", { "aria-hidden": "true" });
-  if (surface) membrane(surface);
-  return h("header.hero.rise", { class: all ? "" : "slim" }, surface, h("div",
-    h("p.date", today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })),
-    h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`), h("p", summary)), all && scope(all));
+/** The greeting, and the day in one sentence. */
+function hero(summary) {
+  const hour = new Date().getHours(), surface = h("canvas", { "aria-hidden": "true" });
+  membrane(surface);
+  return h("header.hero.rise", surface, h("h1", `Good ${hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"}, ${data.me.name.split(" ")[0]}`),
+    h("p.soft", `${today().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}. ${summary}`));
 }
 
 /** A smooth line through the points that never swings past them, so it shows no number that isn't there. */
@@ -312,14 +307,14 @@ function scope(all) {
   const most = Math.max(...weeks.flatMap((week) => [week.raised, week.finished]), 4), high = (value) => 92 - (80 * value) / most, across = (i) => 6.25 + i * 12.5;
   const line = (key, tone, fill) => {
     const points = weeks.map((week, i) => [across(i), high(week[key])]), parts = curve(points), start = `M${points[0]}`, last = points[6];
-    return [fill && ["path", { d: `${start}${parts.slice(0, 6).join("")}V100H${points[0][0]}Z`, style: `fill:color-mix(in srgb,${tone} 20%,transparent)` }],
+    return [fill && ["path", { d: `${start}${parts.slice(0, 6).join("")}V100H${points[0][0]}Z`, style: `fill:color-mix(in srgb,${tone} 12%,transparent)` }],
       ["path", { d: start + parts.slice(0, 6).join(""), style: `stroke:${tone}` }], ["path", { class: "now", d: `M${last}${parts[6]}`, style: `stroke:${tone}` }]].filter(Boolean);
   };
   const now = weeks[7], dot = (key, tone) => h("i.dot", { style: { left: `${across(7)}%`, top: `${high(now[key])}%`, "--tone": tone } });
-  return h(".scope", h(".keys", h("span", { style: { "--tone": "var(--second)" } }, `${now.raised} raised this week`), h("span", { style: { "--tone": "var(--mark)" } }, `${now.finished} finished`)),
-    h(".glass", { "aria-hidden": "true" }, drawing("0 0 100 100", "", [...line("finished", "var(--mark)", true), ...line("raised", "var(--second)")]), h("span.most", String(most)), dot("raised", "var(--second)"), dot("finished", "var(--mark)"),
+  return h(".scope",
+    h(".glass", { "aria-hidden": "true" }, drawing("0 0 100 100", "", [...line("raised", "var(--todo)"), ...line("finished", "var(--power)", true)]), dot("raised", "var(--todo)"), dot("finished", "var(--power)"),
       weeks.map((week, i) => h(".week", { style: { left: `${across(i)}%` }, "data-tip": `${i === 7 ? "This week so far" : `Week of ${week.name}`}\nRaised: ${week.raised}\nFinished: ${week.finished}` }))),
-    h(".dates", { "aria-hidden": "true" }, weeks.map((week, i) => h("span", { style: { left: `${across(i)}%` } }, week.name))),
+    h(".legend", h("span", { style: { "--tone": "var(--todo)" } }, `${now.raised} raised`), h("span", { style: { "--tone": "var(--power)" } }, `${now.finished} finished this week`)),
     h("table.unseen", h("caption", "Raised and finished each week"), h("tr", h("th", "Week of"), h("th", "Raised"), h("th", "Finished")), weeks.map((week) => h("tr", h("td", week.name), h("td", String(week.raised)), h("td", String(week.finished))))));
 }
 
@@ -338,109 +333,110 @@ function inWords({ open, late, blocked }) {
   return blocked.length ? `Nothing is overdue. ${plural(blocked.length, "ticket")} blocked.` : `${plural(open.length, "ticket")} open, none late or blocked.`;
 }
 
-const tile = (n, status, symbol, label, value, note, click) =>
-  h("button.tile.rise", { class: status === "late" && value ? "hot" : "", style: { "--n": n, "--tone": `var(--${status})` }, onclick: click },
-    h("span.badge", icon(symbol)), h("b.num", { "data-count": value }, String(value)), h("span.name", label), h("span.small.soft.cut", note));
+const tile = (label, value, tone, click) => h("button.tile", { class: value ? tone : "", onclick: click }, h("b.num", { "data-count": value }, String(value)), h("span", label));
 
-function tiles({ all, open, late, blocked, thisWeek }) {
-  const going = open.filter((ticket) => ticket.status === "in_progress"), busy = new Set(going.map((ticket) => ticket.owner)).size, waiting = open.filter((ticket) => ["new", "assigned"].includes(ticket.status)).length;
-  const from = isoDay(addDays(monday(today()), -7)), to = isoDay(monday(today())), before = all.filter((ticket) => ticket.status === "done" && ticket.done >= from && ticket.done < to).length;
-  return h("section.tiles", { "aria-label": "Totals" },
-    tile(1, "todo", "inbox", "Open", open.length, waiting ? `${waiting} not started` : "All started", () => go("board")),
-    tile(2, "doing", "pulse", "In progress", going.length, busy ? `${busy} ${busy === 1 ? "person" : "people"} on it` : "Nobody has started", () => go("board")),
-    tile(3, "stuck", "stop", "Blocked", blocked.length, blocked.length ? blocked[0].reason || blocked[0].title : "Nothing is stuck", () => go("board")),
-    tile(4, "late", "clock", "Overdue", late.length, late.length ? `Oldest ${plural(Math.max(...late.map((ticket) => daysSince(ticket.due))), "day")} late` : "All on time", () => go("list", { due: "late" })),
-    tile(5, "done", "check", "Finished this week", thisWeek.length, `${before} last week`, () => go("finished", { when: "week" })));
+/** One quiet line. Only what is blocked or late has a colour. */
+const tiles = ({ open, late, blocked, thisWeek }) => h("section.tiles.rise", { "aria-label": "Totals", style: { "--n": 1 } },
+  tile("Open", open.length, "", () => go("board")), tile("In progress", open.filter((ticket) => ticket.status === "in_progress").length, "", () => go("board")),
+  tile("Blocked", blocked.length, "blocked", () => go("board")), tile("Overdue", late.length, "late", () => go("list", { due: "late" })),
+  tile("Done this week", thisWeek.length, "", () => go("finished", { when: "week" })));
+
+const trend = (all, n) => box("Raised and finished", n, h("span.small.soft", "last 8 weeks"), scope(all));
+
+/** Admin: what needs a decision first, who has how much, and the rest one tap away. */
+function everything() {
+  const sums = totals(), { all, every, late, blocked } = sums, finish = every.filter(ready).sort(byUrgency);
+  const urgent = [...new Set([...outer(every.filter((ticket) => !ticket.owner)), ...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || ticket.priority === "P0"))])].filter((ticket) => !ready(ticket)).slice(0, 5);
+  const desk = openOnes(data.first).filter((ticket) => !ready(ticket) && !urgent.includes(ticket)).slice(0, 5);
+  const part = (title, lines, name = "") => lines.length > 0 && h("section.part", { class: name }, h("h3", title), lines);
+  return [hero(inWords(sums)), tiles(sums),
+    h(".two",
+      box("Next up", 2, h("a.small", { href: "#/list" }, "All tickets"),
+        part("Ready to close", finish.map((ticket) => h(".closing", ticketLine(ticket), closing(ticket))), "ready"), part("Needs attention", urgent.map(ticketLine)), part("On my desk", desk.map(ticketLine)),
+        !finish.length && !urgent.length && !desk.length && h("p.soft", "Nothing is late, blocked or waiting for you.")),
+      h(".stack", box("Workload", 3, h("a.small", { href: "#/people" }, "Everyone"), workloadRows(busiest().slice(0, 6)), legend()), trend(all, 4))),
+    corner(all)];
 }
 
-/** Admin: everything, what needs a decision first. */
-function everything() {
-  const sums = totals(), { all, every, late, blocked } = sums, finish = every.filter(ready).sort(byUrgency), desk = openOnes(data.first).filter((ticket) => !ready(ticket));
-  const urgent = [...new Set([...outer(every.filter((ticket) => !ticket.owner)), ...late, ...blocked, ...outer(every.filter((ticket) => ticket.due === data.today || ticket.priority === "P0"))])].filter((ticket) => !ready(ticket)).slice(0, 8);
-  return [hero(inWords(sums), sums.all), tiles(sums),
-    h(".two",
-      h(".stack",
-        finish.length > 0 && h("section.box.rise.ready", { "aria-label": "Ready to close", style: { "--n": 3 } }, h("header", icon("flag"), h("h2", "Ready to close"), h("span.small", "every subticket is done")),
-          finish.map((ticket) => h(".closing", ticketLine(ticket), closing(ticket)))),
-        desk.length > 0 && box("On my desk", 4, h("span.small.soft", "yours to do or to hand on"), desk.slice(0, 5).map((ticket) => ticketLine(ticket, true))),
-        box("Needs attention", 5, null, urgent.length ? urgent.map((ticket) => ticketLine(ticket)) : h("p.soft", "Nothing late, blocked or due today."))),
-      h(".stack", todayBox(),
-        box("Workload", 6, h("a.small", { href: "#/people" }, "Everyone"), legend(), workloadRows(busiest().slice(0, 8))),
-        projectBox(all))),
-    data.recent.length > 0 && box("Latest activity", 8, null, h(".feed", activity(6)))];
+let tab = "programs"; // which of the three is open in the corner
+
+/** What is good to know but asks for nothing, one at a time. */
+function corner(all) {
+  const tabs = { programs: ["Programs", () => programs(all)], today: ["Today", dayRows], news: ["Activity", () => (data.recent.length ? h(".feed", activity(6)) : h("p.soft", "Nothing has happened yet."))] };
+  return h("section.box.rise", { style: { "--n": 5 }, "aria-label": "More" }, h("header", h(".pick", { role: "group", "aria-label": "Show" }, Object.entries(tabs).map(([key, [name]]) =>
+    h("button", { "aria-pressed": String(tab === key), "data-id": `tab-${key}`, onclick: () => { tab = key; draw(); } }, name)))), tabs[tab][1]());
 }
 
 /** Project manager: what they asked for, by program, and how far it is. */
 function myRequests() {
   const sums = totals(), week = new Set(sums.thisWeek), shown = sums.all.filter((ticket) => isOpen(ticket) || week.has(ticket));
   const codes = [...new Set(shown.map((ticket) => ticket.project))].sort((a, b) => !a - !b || a.localeCompare(b));
-  return [hero(inWords(sums), sums.all), tiles(sums),
-    !shown.length && h("section.box.rise", h("p.soft", "You have nothing open. Send the bot a voice note, or tap New ticket.")),
-    h(".two", codes.map((code, n) => {
+  return [hero(inWords(sums)), tiles(sums),
+    h(".two", h(".stack", !shown.length && h("section.box.rise", h("p.soft", "You have nothing open. Send the bot a voice note, or tap New ticket.")), codes.map((code, n) => {
       const mine = shown.filter((ticket) => ticket.project === code).sort((a, b) => isOpen(b) - isOpen(a) || byUrgency(a, b));
-      return box(code || "No program", 5 + n, h("span.small.soft", `${mine.filter(isOpen).length} open`), mine.map((ticket) => ticketLine(ticket, true)));
-    }), data.recent.length > 0 && box("Latest activity", 8, null, activity(6)))];
+      return box(code || "No program", 2 + n, h("span.small.soft", `${mine.filter(isOpen).length} open`), mine.map(ticketLine));
+    })), h(".stack", trend(sums.all, 3), data.recent.length > 0 && box("Latest activity", 4, null, activity(5))))];
 }
 
 /** Engineer: only their own tickets, in the order the bot's morning message has too, each with its next step. */
 function myWork() {
   const sums = totals(), first = openOnes(data.first), waits = sums.open.filter((ticket) => !data.first.includes(ticket.id));
+  const news = activity(4, (line, ticket) => line.who !== data.me.id && isOpen(ticket));
   return [hero(inWords(sums)),
     h("section", { "aria-label": "What to do, the most important first" },
-      h(".top", h("h2", "Do these in this order"), h("span.small.soft", `${sums.thisWeek.length} finished this week`)),
-      h(".jobs", [...first, ...waits].map(job)),
-      !sums.open.length && h("section.box.rise", h("p.soft", "Nothing is waiting for you. New tickets show up here and in Telegram."))),
-    data.recent.length > 0 && box("Latest activity", 8, null, activity(5))];
+      box("Do these in this order", 1, h("span.small.soft", `${sums.thisWeek.length} finished this week`), [...first, ...waits].map(job),
+        !sums.open.length && h("p.soft", "Nothing is waiting for you. New tickets show up here and in Telegram."))),
+    news.length > 0 && box("What others did", 2, null, news)];
 }
 
 function job(ticket, n) {
   const [step, next] = { assigned: ["Start", "in_progress"], in_progress: ["Done", "done"], blocked: ["Go on", "in_progress"] }[ticket.status];
-  return h("article.job.rise", { class: `${ticket.status}${isLate(ticket) ? " late" : ""}`, style: { "--n": Math.min(n + 1, 8) } },
-    h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
-    h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
-      h("span.row", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), newMark(ticket.id)), h("b", ticket.title),
-      h("span.small.soft", ticket.self ? "Added by you" : `From ${nameOf(ticket.requester)}`, ticket.status === "blocked" && `, waiting on: ${ticket.reason || "no reason given yet"}`), progress(ticket)),
-    h(".act", h("button.btn", { class: next === "done" ? "go" : "main", "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, icon(next === "done" ? "check" : "pulse"), step),
-      ticket.status !== "blocked" && h("button.btn.stop", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, icon("stop"), "Blocked")));
+  return h("article.job", h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
+    h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, h("b", ticket.title),
+      h("span.row.small.soft", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), h("span", ticket.self ? "Added by you" : `From ${nameOf(ticket.requester)}`), progress(ticket), newMark(ticket.id)),
+      ticket.status === "blocked" && h("span.small.stuck", ticket.reason || "No reason given yet")),
+    h(".act", h("button.btn", { class: n ? "" : "main", "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, step),
+      ticket.status !== "blocked" && h("button.btn.quiet", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, "Blocked")));
 }
 
 /** Without what was finished on this page a moment ago, before the server's next answer. */
 const openOnes = (ids) => ids.map((id) => data.tickets.find((ticket) => ticket.id === id)).filter((ticket) => ticket && isOpen(ticket));
-const SIGNS = { "On my desk": "inbox", "Needs attention": "alert", Today: "sun", Workload: "people", "Latest activity": "pulse" }; // the rest are programs
-const box = (title, n, extra, ...inside) => h("section.box.rise", { style: { "--n": n } }, h("header", icon(SIGNS[title] || "layers"), h("h2", title), extra), inside);
-const activity = (most) => data.recent.filter((line) => inView().some((ticket) => ticket.id === line.ticket)).slice(0, most).map((line) => h("button.item", { onclick: () => openTicket(line.ticket) }, face(line.who),
+const box = (title, n, extra, ...inside) => h("section.box.rise", { style: { "--n": n } }, h("header", h("h2", title), extra), inside);
+const activity = (most, wanted = () => true) => data.recent.filter((line) => inView().some((ticket) => ticket.id === line.ticket && wanted(line, ticket))).slice(0, most).map((line) => h("button.event", { onclick: () => openTicket(line.ticket) }, face(line.who),
   h("span.grow", h(".cut", h("b", nameOf(line.who)), " ", line.kind === "comment" ? `said: ${line.text}` : line.text), h("span.small.soft", `${numberOf(line.ticket)}, `, since(line.at)))));
 
 /** The day so far, the same facts as the bot's evening recap. */
-function todayBox() {
+function dayRows() {
   const on = (iso) => iso?.slice(0, 10) === data.today, live = data.tickets.filter((ticket) => ticket.status !== "cancelled");
-  const groups = [["Finished", "done", live.filter((ticket) => ticket.status === "done" && on(ticket.done))], ["Started", "in_progress", live.filter((ticket) => ticket.status !== "done" && on(ticket.started))],
-    ["New", "assigned", live.filter((ticket) => on(ticket.created) && !on(ticket.started) && ticket.status !== "done")]].filter(([, , tickets]) => tickets.length);
-  return box("Today", 4, null, !groups.length && h("p.soft", "Nothing has moved yet today."), groups.map(([label, tone, tickets]) => h(".today-row", h("span.chip.num", { class: tone }, `${tickets.length} ${label.toLowerCase()}`),
-    h(".grow", tickets.slice(0, 4).map((ticket) => h("button.cut", { "data-id": `today-${ticket.id}`, onclick: () => openTicket(ticket.id) }, h("span.soft", ticket.owner ? `${nameOf(ticket.owner).split(" ")[0]}: ` : ""), ticket.title)),
-      tickets.length > 4 && h("span.small.soft", `and ${tickets.length - 4} more`)))));
+  const groups = [["finished", live.filter((ticket) => ticket.status === "done" && on(ticket.done))], ["started", live.filter((ticket) => ticket.status !== "done" && on(ticket.started))],
+    ["new", live.filter((ticket) => on(ticket.created) && !on(ticket.started) && ticket.status !== "done")]].filter(([, tickets]) => tickets.length);
+  if (!groups.length) return h("p.soft", "Nothing has moved yet today.");
+  return h(".lately", groups.map(([label, tickets]) => h("div", h("h3", `${tickets.length} ${label}`),
+    tickets.slice(0, 4).map((ticket) => h("button.cut", { "data-id": `today-${ticket.id}`, onclick: () => openTicket(ticket.id) }, ticket.title, h("span.soft", ticket.owner ? `, ${nameOf(ticket.owner).split(" ")[0]}` : ""))),
+    tickets.length > 4 && h("span.small.soft", `and ${tickets.length - 4} more`))));
 }
 
-function ticketLine(ticket, status = false) {
-  return h("button.item", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, face(ticket.owner),
-    h("span.grow", h(".cut.wraps", ticket.title), h("span.row.small.soft", idOf(ticket), tag(ticket), ticket.status === "blocked" ? h("span.cut", ticket.reason || "No reason given yet") : progress(ticket))),
-    h("span.chips", selfMark(ticket), (status || ticket.status === "blocked") && statusChip(ticket.status), !status && !ticket.owner && h("span.chip", "No owner"), dueChip(ticket)));
+/** One ticket in one line. The same facts stand in the same place in every row. */
+function ticketLine(ticket) {
+  return h("button.item", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) },
+    h("span.cut.wraps", ticket.title, " ", idOf(ticket)),
+    h("span.facts.small", progress(ticket), ticket.self && selfMark(ticket), tag(ticket) || h("span.tag"), ticket.owner || !isOpen(ticket) ? statusChip(ticket.status, ticket.reason) : statusChip("new"), dueChip(ticket) || h("span.chip.when")),
+    face(ticket.owner));
 }
 
-/** Each program with its open tickets by priority, and how much is finished. */
-function projectBox(all) {
+/** Each program: what is open, and how much is finished. */
+function programs(all) {
   const live = all.filter((ticket) => ticket.status !== "cancelled"), codes = [...new Set([...live.map((ticket) => ticket.project), ...Object.keys(data.older)])].filter(Boolean);
-  if (!codes.length) return null;
   const rows = codes.map((code) => {
     const mine = live.filter((ticket) => ticket.project === code), open = mine.filter(isOpen).sort(byUrgency), total = mine.length + (data.older[code] || 0);
     return { code, open, done: total - open.length, all: total, first: `${open[0]?.priority || "P9"}${code}`, over: !open.length && mine.every((ticket) => daysSince(ticket.done) >= QUIET) };
   }).sort((a, b) => a.first.localeCompare(b.first)), over = rows.filter((row) => row.over).length;
-  return box("Programs", 7, h("span.small.soft", "open tickets by priority"), rows.filter((row) => !row.over).map(({ code, open, done, all }) =>
-    h("button.person.code", { onclick: () => go("board", { project: code }), "data-tip": `${open.length} open, ${done} of ${all} finished` },
-      h("span.chip.code", code),
-      h("span.levels", [...Object.keys(PRIORITY), null].map((level) => { const count = open.filter((ticket) => (ticket.priority || null) === level).length; return count > 0 && h("span.tag", h("span", { class: level || "" }, `${level || "Not set"} × ${count}`)); }), !open.length && h("span.small.soft", "All finished")),
-      h("span.num.small", `${done} of ${all} done`, h("span.meter", { "aria-hidden": "true" }, h("i", { style: { width: `${(100 * done) / all}%` } }))))),
-    over > 0 && h("a.small.last", { href: `#/finished${place().all ? "?all=1" : ""}` }, plural(over, "finished program")));
+  if (!rows.length) return h("p.soft", "No program has a ticket yet.");
+  return [h(".programs", rows.filter((row) => !row.over).map(({ code, open, done, all }) => {
+    const critical = open.filter((ticket) => ticket.priority === "P0").length;
+    return h("button.program", { onclick: () => go("board", { project: code }) }, h("b", code), h("span.small.soft", open.length ? `${open.length} open` : "All finished", critical > 0 && h("span.chip.late", `, ${critical} critical`)),
+      h("span.meter", { "aria-hidden": "true" }, h("i", { style: { width: `${(100 * done) / all}%` } })), h("span.small.soft", `${done} of ${all} done`));
+  })), over > 0 && h("a.small.last", { href: `#/finished${place().all ? "?all=1" : ""}` }, plural(over, "finished program"))];
 }
 
 // --- board ------------------------------------------------------------------
@@ -481,11 +477,11 @@ function card(ticket, n) {
     onkeydown: press(() => openTicket(ticket.id)),
   },
     h(".row", idOf(ticket), h("span.grow"), tag(ticket)),
-    h("h3", ticket.title), ticket.self && h(".row", selfMark(ticket)),
+    h("h3", ticket.title),
     progress(ticket), closing(ticket),
-    ticket.status === "blocked" && h("p.why", icon("stop"), ticket.reason || "No reason given yet"),
+    ticket.status === "blocked" && h("p.why", ticket.reason || "No reason given yet"),
     newMark(ticket.id),
-    h(".row", dueChip(ticket) || h("span.small.soft", ticket.status === "done" ? "" : "No due date"), h("span.grow"), yours(ticket), face(ticket.owner)));
+    h(".row", dueChip(ticket) || h("span.chip", ticket.status === "done" ? "" : "No due date"), selfMark(ticket), h("span.grow"), yours(ticket), face(ticket.owner)));
 }
 
 /** Marks what a project manager raised, wherever everyone's tickets are on show. */
@@ -611,7 +607,7 @@ function list() {
         h("button", { onclick: () => { sort = { by: key, down: sort.by === key && !sort.down }; draw(); } }, label, sort.by === key ? (sort.down ? " ↓" : " ↑") : ""))))),
       h("tbody", tickets.map((ticket) => h("tr", { "data-id": ticket.id, tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
         h("td.a-id", idOf(ticket)), h("td.a-title", newMark(ticket.id), yours(ticket), ticket.title, " ", selfMark(ticket), progress(ticket)), h("td", statusChip(ticket.status)), h("td", tag({ priority: ticket.priority }) || h("span.soft.wide", "Not set")),
-        h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td.wide", ticket.project && h("span.chip.code", ticket.project)),
+        h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td.wide", ticket.project && h("span.code", ticket.project)),
         h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
       all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
       !tickets.length && h("p.empty", { style: { padding: "20px" } }, "No ticket matches these filters.")), olderNote()];
@@ -633,8 +629,8 @@ function finished() {
       codes.map((code) => {
         const mine = top.filter((ticket) => ticket.project === code), left = data.tickets.filter((ticket) => ticket.project === code && isOpen(ticket) && !ticket.parent).length;
         const visible = mine.slice(0, whole ? mine.length : project ? LIST_SHOWN : 10);
-        return h("tbody", h("tr.group", h("td", { colspan: 5 }, h(".row", code ? h("span.chip.code", code) : h("b", "No program"), h("span.small.soft", `${mine.length} finished${left ? `, ${left} still open` : ""}`),
-          code && !left && h("span.chip.done", icon("check"), "Program finished")))),
+        return h("tbody", h("tr.group", h("td", { colspan: 5 }, h(".row", h("b", code || "No program"), h("span.small.soft", `${mine.length} finished${left ? `, ${left} still open` : ""}`),
+          code && !left && h("span.chip.state.done", { style: { "--tone": TONES.done } }, "Program finished")))),
           visible.map((ticket) => [row(ticket), done.filter((part) => part.parent === ticket.id).map(row)]),
           mine.length > visible.length && h("tr.group", h("td", { colspan: 5 }, h("button.btn", { "data-id": `more-${code}`, onclick: () => (project ? ((whole = true), draw()) : setFilter({ project: code || "none" })) }, `Show all ${mine.length}`))));
       })), !done.length && h("p.empty", { style: { padding: "20px" } }, "Nothing finished matches this yet.")), olderNote(),
@@ -651,7 +647,7 @@ function busiest() {
   }).sort((a, b) => b.open.length - a.open.length || b.late - a.late || a.name.localeCompare(b.name));
 }
 
-const legend = () => h(".legend", { style: { "margin-bottom": "10px" } }, ["assigned", "in_progress", "blocked"].map((status) => h("span", { style: { "--tone": TONES[status] } }, LABELS[status])));
+const legend = () => h(".legend", ["assigned", "in_progress", "blocked"].map((status) => h("span", { style: { "--tone": TONES[status] } }, LABELS[status])));
 
 function loadBar(someone, most) {
   return h(".load", { style: { width: `${(100 * someone.open.length) / most}%` } }, ["assigned", "in_progress", "blocked"].map((status) => {
@@ -669,7 +665,7 @@ function workloadRows(team) {
 
 /** How full someone's plate is, as a number with a word in the tooltip and a colour. */
 function busyChip(someone) {
-  const count = someone.open.length, [tone, word] = count >= data.overloaded ? ["late", "Overloaded"] : count >= data.busy ? ["blocked", "Busy"] : ["done", count ? "Has room" : "Free"];
+  const count = someone.open.length, [tone, word] = count >= data.overloaded ? ["late", "Overloaded"] : count >= data.busy ? ["blocked", "Busy"] : ["", count ? "Has room" : "Free"];
   return h("span.chip.num", { class: tone, "data-tip": `${word}: ${count} open` }, String(count));
 }
 
@@ -686,13 +682,13 @@ function people() {
     h(".filters", h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Find a person", "aria-label": "Find a person", value: q, oninput: (event) => setFilter({ q: event.target.value }, true) })),
       teams.length > 0 && h("select", { name: "team", "aria-label": "Team", class: team ? "on" : "", onchange: (event) => setFilter({ team: event.target.value }) }, h("option", { value: "" }, "All teams"), teams.map((name) => h("option", { selected: name === team }, name))),
       h("button.btn", { "aria-pressed": String(!!free), class: free ? "main" : "", onclick: () => setFilter({ free: free ? "" : "1" }) }, "Free now")),
-    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Open work", "Open", "Overdue", "Blocked", "Finished in 30 days"].map((label, i) => h("th", { style: { padding: "12px 10px", width: i === 1 ? "38%" : "" } }, label)))),
+    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Open work", "Open", "Overdue", "Blocked", "Finished in 30 days"].map((label, i) => h("th", { style: { width: i === 1 ? "34%" : "" } }, label)))),
       h("tbody", some.map((someone) => h("tr", { "data-id": `person-${someone.id}`, tabindex: 0, onclick: () => go("board", { owner: someone.id, ...seeing }), onkeydown: press(() => go("board", { owner: someone.id, ...seeing })) },
-        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", [someone.team, someone.role && ROLES[someone.role], !someone.joined && "Not on the bot yet"].filter(Boolean).join(", "))))),
+        h("td.a-name", h(".row", face(someone.id), h("span", someone.name, h(".small.soft", [someone.team, someone.role && ROLES[someone.role], !someone.joined && "Not on the bot yet"].filter(Boolean).join(", "))))),
         h("td.a-bar", { "data-tip": loadText(someone) }, someone.open.length ? loadBar(someone, most) : h("span.soft", "Free")),
         h("td.a-count", h("span.row", busyChip(someone), h("span.small.soft", someone.open.length >= data.overloaded ? "Overloaded" : someone.open.length >= data.busy ? "Busy" : ""))),
-        h("td", someone.late ? h("span.chip.late", icon("clock"), String(someone.late)) : h("span.soft.wide", "0")),
-        h("td", someone.blocked ? h("span.chip.blocked", icon("stop"), String(someone.blocked)) : h("span.soft.wide", "0")), h("td.num.wide", String(someone.finished))))))),
+        h("td", someone.late ? h("span.chip.late", String(someone.late)) : h("span.soft.wide", "0")),
+        h("td", someone.blocked ? h("span.chip.blocked", String(someone.blocked)) : h("span.soft.wide", "0")), h("td.num.wide.soft", String(someone.finished))))))),
     h(".row", { style: { "margin-top": "14px" } }, legend())];
 }
 
@@ -763,9 +759,9 @@ function team() {
   const free = crew.people.filter((someone) => !someone.joined), admins = crew.people.filter((someone) => someone.role === "admin");
   return [heading("Team", h("button.btn", { onclick: () => openPerson() }, icon("plus"), "Add person")),
     crew.invite && h("section.box.rise.invite", h(".grow", h("h2", "One link for everyone"), h("p.soft", "Send it to the whole team. They open it and press Start, then you let them in here.")),
-      h("code", crew.invite.replace("https://", "")), h("button.btn.main", { onclick: () => copy(crew.invite, "everyone") }, "Copy link")),
+      h("code", crew.invite.replace("https://", "")), h("button.btn", { onclick: () => copy(crew.invite, "everyone") }, "Copy link")),
     crew.asking.length > 0 && h("section.box.rise", { style: { "margin-bottom": "16px" } }, h("header", h("h2", `Asking to join (${crew.asking.length})`), h("span.small.soft", "Only approve people you recognise"),
-      crowd().length > 1 && h("button.btn.main", { onclick: approveAll }, "Approve all as engineers")),
+      crowd().length > 1 && h("button.btn", { onclick: approveAll }, "Approve all as engineers")),
       crew.asking.map((stranger) => {
         const now = typedFor(stranger);
         return h("form.asking", {
@@ -785,7 +781,7 @@ function team() {
       h("option", { value: "" }, "the admin they choose"), admins.map((someone) => personOption(someone, someone.id === crew.requests_to))))),
     h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Level", "Also called", "Telegram", ""].map((label) => h("th", { style: { padding: "12px 10px" } }, label)))),
       h("tbody.plain", crew.people.filter((someone) => `${someone.name} ${someone.team} ${someone.also_called}`.toLowerCase().includes((place().q || "").toLowerCase())).map((someone) => h("tr",
-        h("td.a-name", h(".row", face(someone.id, "big"), h("span", someone.name, h(".small.soft", someone.team)))),
+        h("td.a-name", h(".row", face(someone.id), h("span", someone.name, h(".small.soft", someone.team)))),
         h("td", roleSelect(someone.role, async ({ target }) => {
           const before = someone.role;
           someone.role = target.value; // at once, or a redraw before the server's answer shows the old one
@@ -793,7 +789,7 @@ function team() {
           else someone.role = before, draw();
           target.blur();
         }, `Role of ${someone.name}`)),
-        h("td.wide", someone.also_called || h("span.soft", "None")),
+        h("td.wide.soft", someone.also_called),
         h("td", someone.joined ? h("span.chip.done", icon("check"), "Connected") : h("span.soft", "Not joined yet")),
         h("td", h("button.btn", { onclick: () => openPerson(someone) }, icon("edit"), "Edit"))))))),
     h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "Admins see and change everything, split tickets and give them to anyone. Project managers raise main tickets and can read all the others. Engineers see only their own tickets, and can add one for themselves when somebody gives them work directly. Under “Also called”, list nicknames and the ways a name gets misheard.")];
@@ -865,7 +861,7 @@ async function openTicket(id) {
     h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, partOf(ticket)) : idOf(ticket), !ticket.may_write && h("span.chip", "Read only"), !quick && tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
       ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"), h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
     h("h1", ticket.title),
-    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": `var(--lamp-${status})` },
+    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": TONES[status] },
       onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status])))),
     ready(ticket) && h("p.note.good", "Every subticket is done.", mayMove(ticket, "done") ? " Have a look, then move it to Done." : ""),
     ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
@@ -874,7 +870,7 @@ async function openTicket(id) {
     h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), quick ? h("select", { name: "owner", "aria-label": "Owner", onchange: set("owner", Number) }, !ticket.owner && h("option", { value: "" }, "Choose who does it"), ownerOptions(ticket)) : ticket.owner ? nameOf(ticket.owner) : "Nobody yet"),
       h("dt", "Priority"), h("dd", quick ? h("select", { name: "priority", "aria-label": "Priority", class: ticket.priority || "", onchange: set("priority") }, priorityOptions(ticket)) : tag({ priority: ticket.priority }) || h("span.soft", "Not set")),
       h("dt", "Due"), h("dd.row", quick && h("input", { name: "due", type: "date", "aria-label": "Due", value: ticket.due || "", onchange: set("due") }), quick ? isLate(ticket) && dueChip(ticket) : dueChip(ticket) || h("span.soft", "Not set")),
-      h("dt", "Program"), h("dd", (ticket.project && h("span.chip.code", ticket.project)) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)), selfMark(ticket))),
+      h("dt", "Program"), h("dd", (ticket.project && h("span.code", ticket.project)) || h("span.soft", "Not set")), h("dt", "Raised by"), h("dd.row", face(ticket.requester), nameOf(ticket.requester), h("span.small.soft", since(ticket.created)), selfMark(ticket))),
     (ticket.parts || ticket.may_split) && h("section", h(".row", h("h2", "Subtickets"), progress(ticket), h("span.grow"),
       ticket.may_split && h("button.btn", { onclick: () => openForm(null, ticket) }, icon("plus"), "Add")),
       ticket.subtickets.length > 0 && h(".inner", ticket.subtickets.map((part) => ticketLine({ ...part, parent: null }, true)))),
@@ -1086,12 +1082,8 @@ const viewName = (view, short) => (view === "overview" && !data.me.raises ? (sho
 
 function sideBar(view) {
   const open = outer(data.tickets.filter((ticket) => isOpen(ticket) && (!reader() || own(ticket)))).length;
-  const lines = [30, 62, 94, 158, 194].map((x, i) => `M${x} 400V${200 + i * 26}l${i % 2 ? -26 : 26} -30V${40 + i * 22}`);
-  const traces = [...lines.map((d) => ["path", { d }]), ...lines.slice(1, 4).map((d, i) => ["path", { d, class: "signal", style: `--n:${i}` }])];
-  const pads = [30, 62, 94, 158, 194].map((x, i) => ["circle", { cx: x + (i % 2 ? -26 : 26), cy: 36 + i * 22, r: 5 }]);
   const waiting = data.asking > 0 && h("span.chip.count.num", { "data-tip": "Waiting for approval" }, String(data.asking));
   $("side").replaceChildren(...[
-    drawing("0 0 248 400", "traces", [...traces, ...pads]),
     h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),
     h("button.btn.new", { "data-id": "new", "aria-label": "New ticket", onclick: () => openForm() }, icon("plus"), h("span", "New ticket")),
     h("button.seek", { "data-id": "seek", "aria-label": "Find anything", onclick: openFind }, icon("search"), h("span", "Find anything"), h("kbd", "Ctrl K")),
@@ -1099,10 +1091,7 @@ function sideBar(view) {
       h("button.nav", { class: underThumb().includes(key) ? "" : "extra", "data-id": `nav-${key}`, "aria-current": view === key ? "page" : undefined, "aria-label": viewName(key) + (key === "board" ? `, ${open} open` : key === "team" && data.asking ? `, ${data.asking} waiting` : ""), onclick: () => go(key) }, icon(key), h("span.wide", viewName(key)), h("span.short", viewName(key, true)), key === "board" && h("span.count.num", String(open)), key === "team" && waiting)),
       h("button.btn.float", { "data-id": "plus", "aria-label": "New ticket", onclick: () => openForm() }, icon("plus")),
       h("button.nav.menu", { "data-id": "nav-more", "aria-haspopup": "dialog", "aria-current": underThumb().includes(view) ? undefined : "true", onclick: openMore }, icon("more"), h("span.short", "More"), waiting && waiting.cloneNode(true))),
-    h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", ROLES[data.me.role])), h(".tools",
-      h("button", { "data-id": "colours", onclick: openMore, "aria-label": "Colours", "data-tip": "Colours" }, icon("colours")),
-      h("button", { "data-id": "theme", onclick: turnLight, "aria-label": "Switch between light and dark", "data-tip": "Light or dark" }, icon("theme")),
-      h("button", { "data-id": "out", onclick: signOut, "aria-label": "Sign out", "data-tip": "Sign out" }, icon("out"))))]);
+    h(".who", face(data.me.id), h("div.grow", h(".cut", data.me.name), h("small", ROLES[data.me.role])), h("button", { "data-id": "colours", onclick: openMore, "aria-label": "Colours, light or dark, sign out", "data-tip": "Colours, sign out" }, icon("more")))]);
 }
 
 const pages = () => Object.keys(VIEWS).filter(mayOpen);
@@ -1155,21 +1144,20 @@ function openFind() {
 
 // --- look: light or dark and the colours, kept on this device ---------------
 
-const SCHEMES = { teal: ["Teal", "#0b1c19", "#2fd6b8"], cobalt: ["Cobalt", "#0f1735", "#93acff"], plum: ["Plum", "#26101d", "#ff9fce"], graphite: ["Graphite", "#15181b", "#f3f5f4"] };
+const SCHEMES = { pine: ["Pine", "#3c6e5d"], petrol: ["Petrol", "#3f6880"], plum: ["Plum", "#7c4c67"], cocoa: ["Cocoa", "#7b5843"] };
 
 function openMore() {
   const light = (name, text) => h("button", { "aria-pressed": String(document.documentElement.dataset.theme === name), onclick: () => (keepTheme(name), openMore()) }, text);
   present($("more"), "More", h(".inside", h(".row", h("h1.grow", matchMedia("(max-width:860px)").matches ? "More" : "Look and feel"), h("button.btn.icon", { "aria-label": "Close", onclick: () => $("more").close() }, icon("close"))),
     h(".pages", pages().filter((key) => !underThumb().includes(key)).map((key) => h("button.btn", { "data-id": `go-${key}`, onclick: () => ($("more").close(), go(key)) }, icon(key), viewName(key), key === "team" && data.asking > 0 && h("span.chip.blocked", String(data.asking))))),
-    h(".swatches", { role: "group", "aria-label": "Colours" }, Object.entries(SCHEMES).map(([key, [name, dark, bright]]) =>
-      h("button.swatch", { "aria-pressed": String((localStorage.scheme || "teal") === key), style: { "--a": dark, "--b": bright }, onclick: () => (keepScheme(key), openMore()) }, h("i"), name))),
+    h(".swatches", { role: "group", "aria-label": "Colours" }, Object.entries(SCHEMES).map(([key, [name, colour]]) =>
+      h("button.swatch", { "aria-pressed": String(document.documentElement.dataset.scheme === key), style: { "--tone": colour }, onclick: () => (keepScheme(key), openMore()) }, h("i"), name))),
     h(".row", h(".pick", { role: "group", "aria-label": "Light or dark" }, light("light", "Light"), light("dark", "Dark")), h("span.grow"), h("button.btn", { onclick: signOut }, icon("out"), "Sign out"))));
 }
 
-const setScheme = (name) => (document.documentElement.dataset.scheme = SCHEMES[name] ? name : "teal");
+const setScheme = (name) => (document.documentElement.dataset.scheme = SCHEMES[name] ? name : "pine");
 const keepScheme = (name) => setScheme((localStorage.scheme = name));
 const keepTheme = (name) => setTheme((localStorage.theme = name));
-const turnLight = () => keepTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 setScheme(localStorage.scheme);
 const setTheme = (name) => (document.documentElement.dataset.theme = name);
 setTheme(localStorage.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
