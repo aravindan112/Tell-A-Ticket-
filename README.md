@@ -1,14 +1,22 @@
 # Tel-a-Ticket
 
-Say a task into Telegram. Get back a properly written ticket, check it, and send it to the person who will do it. A live dashboard shows who is working on what, on a phone or a computer.
+Say a task into Telegram. A properly written ticket comes back, you check it, and one tap sends it to the person who will do it. A live dashboard shows who is working on what, on a phone or a computer.
 
 Speech recognition and ticket writing run on your own PC. No cloud AI service is used.
 
-![Dashboard overview with open, blocked and overdue tickets, and each person's workload](docs/images/overview.png)
+![The overview in dark mode: a radar with every open ticket, five totals, what to do next, and each person's workload](docs/images/overview.png)
 
-## An example
+## What was built
 
-You send a voice note:
+- **A Telegram bot** that turns a voice note into a ticket with an owner, a priority, a due date and a program. It also takes corrections, progress, subtickets, comments, photos and files.
+- **A live dashboard** with seven pages. A change made in Telegram shows up there within seconds, and the other way round.
+- **Checks in ordinary code** around the AI model, so nothing is added to what you said and nothing gets lost unnoticed.
+- **Three levels of access**: admin, project manager and engineer, each with its own start page.
+- **A daily rhythm**: what to do first in the morning, "how far are these?" in the evening, and a recap for those who lead.
+
+## From voice note to ticket
+
+You say:
 
 > "Meera, on the ORION board J3 pin 14 is not giving any output at 3.3 volts. Please check it and update the self-test script by Thursday, high priority."
 
@@ -28,50 +36,83 @@ What I heard: (tap to open)
 [Edit]  [Cancel]
 ```
 
-Tap **Send** and Meera gets it privately, with four buttons: **To do**, **In progress**, **Blocked** and **Done**. She taps one, or just says "move ticket 12 to in progress". To change something first, tap **Edit** and say it: "pin 40, not 14", or "give it to Ravi". Everything else is on the dashboard.
+Tap **Send** and Meera gets it privately, with four buttons: **To do**, **In progress**, **Blocked** and **Done**. To change something first, tap **Edit** and say it: "pin 40, not 14", or "give it to Ravi".
 
-## What it does
+```mermaid
+flowchart LR
+    V[Voice note] --> W[Whisper<br>speech to text]
+    W --> N[Fix names<br>and terms]
+    N --> Q[Qwen3 8B<br>writes the ticket]
+    Q --> C[Code sets dates and priority,<br>flags what was lost or added]
+    C --> S{You check<br>and send}
+    S --> O[Owner's Telegram]
+    S --> D[Dashboard]
+    O <--> D
+```
 
-- **Hears technical speech.** It knows about 170 electronics terms and your team's names, and learns new ones from a text file. Names are matched by sound, so "Laxmi" finds Lakshmi.
-- **Never adds anything.** Every value and every word in the ticket has to be in what you said; only small grammar words may be added. If the AI model changes or invents something, ordinary code puts your own words back. If you didn't say a priority (P0 to P3) or a clear due date, it stays empty and the bot asks. If a name fits two people, it asks which one.
-- **Checks itself.** Ordinary code, not the AI model, works out dates and priorities and compares the ticket with what you said. A number, name or "not" that got lost is flagged with ⚠️ before you send.
-- **Listens for progress too.** "12 is done, 14 is blocked because the board is missing" moves both tickets, by voice or by text. If it could mean two tickets, or the sound was poor, the bot asks and changes nothing. "Almost done" or "is 12 done?" moves nothing either.
-- **Says what is wrong.** If a voice note has no sound, is too short or is mostly noise, the bot tells you which. If the owner, the priority or the date is missing from a new ticket, it lists what you didn't say.
-- **Keeps the chat short.** Each ticket is one message in your chat, however much happens to it. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
-- **Keeps everyone informed.** Status changes, comments, photos and files travel between Telegram and the dashboard within seconds. A comment reaches the person who raised the ticket, its owner, and anyone else who joined the conversation. When a subticket is finished, whoever handles the main ticket gets the list of its subtickets and what is left; once all are done, the main ticket stands out and closes with one tap. The dashboard has a bell with what you haven't seen yet.
-- **Survives bad connections.** Every tap is saved before anything is sent, and unsent messages are retried until they arrive.
+- **It hears technical speech.** It knows about 170 electronics terms and your team's names, and learns new ones from a text file. Names are matched by sound, so "Laxmi" finds Lakshmi. If a name fits two people, it asks which one.
+- **It never adds anything.** Every value and every word in the ticket has to be in what you said; only small grammar words may be added. If the AI model changes or invents something, ordinary code puts your own words back. Without a priority (P0 to P3) or a clear due date, the field stays empty and the bot asks.
+- **It checks itself.** Code, not the AI model, works out dates and priorities and compares the ticket with what you said. A number, name or "not" that got lost is flagged with ⚠️ before you send.
+- **It says what is wrong.** If a voice note has no sound, is too short or is mostly noise, the bot tells you which.
 
-| Board | Ticket and discussion |
+## The dashboard
+
+### The radar
+
+Every open ticket with a due date is a blip on the radar. The centre is today and the rim is two weeks away or more, so whatever drifts to the middle needs attention. In the standard colours red is late and amber is blocked; a bigger blip is critical (P0). The sweep lights up each one as it passes. Point at a blip to read what it is and click it to open the ticket.
+
+The bars under the numbers work the same way: one cell for each ticket, not a percentage.
+
+### The pages
+
+| Page | What it shows |
 |---|---|
-| ![Board with one column for each status, dark theme](docs/images/board.png) | ![One ticket with status buttons, details and a chat](docs/images/ticket.png) |
+| **Overview** | The radar, five totals, what to do next, workload, programs, and eight weeks of raised and finished tickets |
+| **Board** | A column for each status. Drag a card to move it; moving it to **Blocked** asks what you are waiting for |
+| **All tickets** | A list to search and filter, with an export for Excel |
+| **Finished** | Everything that was ever finished, by program, with who did it and how long it took |
+| **Workload** | What each person has open, late, blocked and finished in the last 30 days, and who is free now |
+| **Calendar** | What is due on which day |
+| **Team** | Join requests, levels, names and nicknames. Admins only |
+
+`Ctrl K` finds any ticket, person, program or page. `C` starts a new ticket. A bell collects what you haven't seen yet.
+
+| Board | A ticket with its subtickets and messages |
+|---|---|
+| ![Board with one column for each status](docs/images/board.png) | ![A ticket with status buttons, subtickets, details and messages](docs/images/ticket.png) |
+| **Workload** | **Calendar** |
+| ![A table with each person's open, overdue, blocked and finished tickets](docs/images/workload.png) | ![A month with the tickets due on each day](docs/images/calendar.png) |
+
+### A start page for each level
+
+Admins see what needs a decision (the picture at the top), project managers how far their requests are, and engineers what to do first.
+
+| Project manager | Engineer |
+|---|---|
+| ![A project manager's own requests by program, with the next seven days](docs/images/manager.png) | ![An engineer's three tickets in the order to do them](docs/images/engineer.png) |
+
+### Light, dark and four colours
+
+Everyone picks their own look, and it stays on that device. Dark mode is black in every colour; the colour is only on what moves or can be pressed.
+
+| The overview in light mode | Radar, Trace, Waterfall and Ice |
+|---|---|
+| ![The overview in light mode](docs/images/overview-light.png) | ![The same page in green, yellow, blue and cyan](docs/images/colours.png) |
+
+On a phone the pages sit under your thumb:
 
 ![The start page on a phone for an admin, a project manager and an engineer](docs/images/phone.png)
 
-## Who can do what
+## In Telegram
 
-| | Sees | Raises tickets | Gives them to |
-|---|---|---|---|
-| **Admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
-| **Project manager** | Their own requests first; everything else to read only | Yes, main tickets | An admin |
-| **Engineer** | Their own tickets | Only for work somebody gave them directly | Themselves |
+- **Say how far you are.** "12 is done, 14 is blocked because the board is missing" moves both tickets, by voice or by text. If it could mean two tickets, or the sound was poor, the bot asks and changes nothing. "Almost done" or "is 12 done?" moves nothing either.
+- **One message per ticket.** However much happens to a ticket, it stays one message in your chat. When there is news, that message moves to the bottom and your phone rings; the old copy goes away.
+- **Everyone stays informed.** A comment reaches the person who raised the ticket, its owner, and anyone else who joined the conversation.
+- **Bad connections don't matter.** Every tap is saved before anything is sent, and unsent messages are retried until they arrive.
 
-Each level has its own start page: admins see what needs a decision, project managers how far their requests are, and engineers what to do first.
+### The day
 
-Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. Only admins see the Team page and can change anyone's level. There, an admin also chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
-
-These rules are checked on the server for every request, and a test tries every page of the server as each level and as a stranger.
-
-### Finished work
-
-A finished ticket stays on the board for 7 days. After that it is on the **Finished** page only, with everything else that was ever finished: by program, who did it, when, and how long it took from raised to finished. You can search it and export it for Excel. A program leaves the start page when all its tickets are done and nothing new has come for 14 days. The dashboard loads the last 60 days, and older tickets when you open a list that needs them, so it stays quick after years. Nothing is deleted: put a finished ticket back to **To do** and it is on the board again, and so is its program.
-
-### Subtickets
-
-An admin can split a ticket: open it on the dashboard and use **Add** under Subtickets. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked. It can be marked done only after all of them; until then its message in Telegram has no **Done** button, and its owner gets one when the last part is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
-
-## The day
-
-The bot writes by itself three times on a working day, and only to people it has something to tell. It also reminds you of a ticket you forgot to send.
+The bot writes by itself three times on a working day, and only to people it has something to tell. Times are Indian time. It also reminds you of a ticket you forgot to send.
 
 | When | Who | What |
 |---|---|---|
@@ -93,6 +134,28 @@ The order is: late, due today, P0, blocked, in progress, new, and the rest by pr
 /reminders holiday 26 Jan
 ```
 
+## Who can do what
+
+| | Sees | Raises tickets | Gives them to |
+|---|---|---|---|
+| **Admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
+| **Project manager** | Their own requests first; everything else to read only | Yes, main tickets | An admin |
+| **Engineer** | Their own tickets | Only for work somebody gave them directly | Themselves |
+
+Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. Only admins see the Team page and can change anyone's level. There, an admin also chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
+
+These rules are checked on the server for every request, and a test tries every page of the server as each level and as a stranger.
+
+### Finished work
+
+A finished ticket stays on the board for 7 days. After that it is on the **Finished** page only, with everything else that was ever finished: by program, who did it, when, and how long it took from raised to finished. You can search it and export it for Excel. A program leaves the start page when all its tickets are done and nothing new has come for 14 days. The dashboard loads the last 60 days, and older tickets when you open a list that needs them, so it stays quick after years. Nothing is deleted: put a finished ticket back to **To do** and it is on the board again, and so is its program.
+
+![Finished tickets by program, with who did each one, when, and how long it took](docs/images/finished.png)
+
+### Subtickets
+
+An admin can split a ticket: open it on the dashboard and use **Add** under Subtickets. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked, and whoever handles it hears about each finished part and what is left. It can be marked done only after all of them; until then its message in Telegram has no **Done** button, and its owner gets one when the last part is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
+
 ## Only work
 
 Every ticket, change, comment, reason, name and file is checked before anyone else can see it, in Telegram and on the dashboard:
@@ -106,18 +169,9 @@ Every ticket, change, comment, reason, name and file is checked before anyone el
 
 No filter catches everything. It doesn't look inside PDF, Office or zip files, and an insult in a language written in English letters can get through. An admin can cancel a ticket, and each entry shows who wrote it.
 
-## How it works
+## How it is made
 
-```mermaid
-flowchart LR
-    V[Voice note] --> W[Whisper<br>speech to text]
-    W --> N[Fix names<br>and terms]
-    N --> Q[Qwen3 8B<br>writes the ticket]
-    Q --> C[Code sets dates and priority,<br>flags what was lost or added]
-    C --> S{You check<br>and send}
-    S --> O[Owner's Telegram]
-    S --> D[Dashboard]
-```
+About 5,000 lines of Python and 1,400 of plain JavaScript, with no build step and no web framework in the browser. Tickets live in one SQLite file. The dashboard page keeps one request open that the server answers as soon as something changes, so it never has to be reloaded.
 
 | File | Job |
 |---|---|
@@ -183,7 +237,7 @@ The PC must stay on and signed in; locking the screen is fine. After a restart o
 
 ## Open it from anywhere
 
-By default the dashboard works on your office network only. To open it from home or on the road, put a tunnel with HTTPS in front of it. The PC then connects outwards to the tunnel, and no port of your router is opened. With [Tailscale Funnel](https://tailscale.com/kb/1223/funnel):
+By default the dashboard works on your office network only. To open it from home or on the road, put a tunnel with HTTPS in front of it. The PC then connects outwards to the tunnel, and no port of your router is opened. The code for this is there and has automated tests, but it has not been in daily use yet. With [Tailscale Funnel](https://tailscale.com/kb/1223/funnel):
 
 1. Install Tailscale on this PC and sign in. Its free plan is for personal use; a company needs a paid one. Give the PC a neutral name first, because the address becomes public.
 2. Run `tailscale set --unattended=true`, so it keeps working while nobody is signed in to Windows, and `tailscale funnel --bg 8000`. It prints an address that starts with `https://`.
@@ -216,10 +270,19 @@ What a stranger who finds the address can see: a page that says to open the dash
 
 All of these files are in `.gitignore`.
 
+## Limits
+
+- Voice notes have to be in English, and times are Indian time (`IST` in `ticket.py`).
+- A misheard word looks the same in the text and in the ticket, so only the person who said it can catch it. Read before you send.
+- The dashboard was tested in Chrome on a computer and at phone sizes. In Safari and Firefox it is meant to look slightly simpler; neither has been tested, and neither has an iPhone.
+- It runs on one PC. If that PC is off, so are the bot and the dashboard.
+
 ## Tests
 
 ```
 uv run pytest -q
 ```
 
-They need no graphics card, models or Telegram account.
+704 tests. They need no graphics card, models or Telegram account.
+
+The pictures show made-up people and tickets. The fonts are Red Hat Display, Text and Mono, under the [SIL Open Font License](static/font-license.txt).
