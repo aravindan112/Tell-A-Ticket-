@@ -14,6 +14,10 @@ The details behind the [README](../README.md).
 
 **Ticket numbers.** A ticket is called by its program and its own number, such as ORION-12, or #12 without a program. There is only one 12, so the number alone is enough when you speak. If the program is corrected later, ORION changes and 12 stays.
 
+**Add a subticket.** An admin says it with the main ticket's number: "Create a subticket for ticket 18, Meera has to update the manual, P1". Without a number the bot asks which ticket it belongs to. Everything said after "create a subticket" is about the subticket; the main ticket changes only if they say "the main ticket". If the work is missing, the bot asks for it before anything is sent.
+
+**Programs.** The bot knows every program that a sent ticket has had, in any spelling. If it hears one that it doesn't know, or none, it shows the three likeliest as buttons. One tap puts it right, and the bot remembers what it had misheard. A new program needs no setup: send the ticket and it is known.
+
 **Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by its line ("the second one is for Ravi"), or say "the main ticket is critical", then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
 
 **Work that came without a ticket.** An engineer who is told directly to do something says or types "new ticket, Ravi asked me to check the clock", or taps **New ticket** on the dashboard. It goes on their own list and nobody is messaged. Admins and project managers see it marked **Self-added**, can filter for these, and it is in the admins' recap.
@@ -100,6 +104,7 @@ A finished ticket stays on the board for 7 days. After that it is on the **Finis
 - Finishing a main ticket while a subticket is open, or a ticket that nobody has.
 - Giving a finished ticket to someone else, or changing a cancelled one. Reopen it first.
 - Changing a ticket that isn't yours, or two tickets in one message.
+- A subticket under another subticket, under a closed ticket, or under a ticket of another program than the one named.
 
 It also points out a new ticket with the same title as an open one. When work in progress is given to someone else, it starts at **To do** for them.
 

@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import guard
-from ticket import IST, Part, Ticket, Words, changes, load_words, not_a_deadline
+from ticket import IST, Part, Ticket, Words, _code, _has, _letters, changes, load_words, not_a_deadline
 
 HERE = Path(__file__).parent
 DB_FILE = HERE / "tickets.db"
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)
 CREATE TABLE IF NOT EXISTS daily (  -- the last morning message, evening question and recap each person got
     person_id INTEGER NOT NULL REFERENCES people(id), kind TEXT NOT NULL, day TEXT, message_id INTEGER, tickets TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (person_id, kind)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS misheard (heard TEXT PRIMARY KEY COLLATE NOCASE, program TEXT NOT NULL);  -- put right with a tap, so it is known next time
 CREATE TABLE IF NOT EXISTS imported (name TEXT PRIMARY KEY);  -- names already taken from people.csv
 """
 ADDED = {  # columns that older databases lack; `session` is part of every sign-in, so a new value signs the person out
@@ -71,6 +72,7 @@ CREATE INDEX IF NOT EXISTS tickets_requester ON tickets(requester_id);
 CREATE INDEX IF NOT EXISTS tickets_parent ON tickets(parent_id) WHERE parent_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS outbox_unread ON outbox(person_id) WHERE read_at IS NULL;
 """
+PROGRAM_HINTS = 10  # so many of the last used programs are named to the speech model
 BUSY, OVERLOADED = 4, 7  # open tickets at which a person is shown as busy, and as overloaded
 PENDING_SHOWN = 200  # more requests than this is someone playing with the bot
 OPEN = ("new", "assigned", "in_progress", "blocked")
@@ -332,12 +334,34 @@ def join(db: sqlite3.Connection, code: str, telegram_id: int, telegram_name: str
 
 
 def words(db: sqlite3.Connection) -> Words:
-    """Names, the vocabulary files and the programs of all tickets that were sent. A draft's program may be misheard."""
+    """Names, the vocabulary files and the programs of all tickets that were sent, the last used first. A draft's program may be misheard."""
     found = load_words((person["name"], person["also_called"]) for person in people(db))
-    used = db.execute("SELECT DISTINCT json_extract(ticket, '$.project_code') FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != '' ORDER BY id")
-    known = {code.lower() for code in found.projects}
-    found.projects.extend(code for (code,) in used if code and code.lower() not in known)
-    return found
+    used = db.execute("SELECT json_extract(ticket, '$.project_code') AS code FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != '' GROUP BY code ORDER BY MAX(id) DESC")
+    codes = {_code(code): code for code in found.projects}
+    for (code,) in used:
+        if code and _code(code) not in codes:  # "4u 8 channel" is 4U 8CH
+            codes[_code(code)] = code
+            found.projects.append(code)
+    found.listen[:0] = [code for code in found.projects[:PROGRAM_HINTS] if code not in found.listen]
+    right = {heard: codes.get(_code(program)) for heard, program in db.execute("SELECT heard, program FROM misheard")}
+    return found._replace(programs_as={heard: program for heard, program in right.items() if program})
+
+
+def learn_program(db: sqlite3.Connection, heard: str, program: str) -> None:
+    """They tapped the right program for a misheard one. A word that means something else is not taken for it."""
+    known = words(db)
+    taken = {_letters(word) for word in [*known.terms, *known.names, *(name.split()[0] for name in known.names), *known.projects]}
+    if len(_letters(heard)) >= 4 and _letters(heard) not in taken:
+        db.execute("INSERT OR REPLACE INTO misheard VALUES (?, ?)", (heard, program))
+        db.commit()
+
+
+def forget_program(db: sqlite3.Connection, said: str, program: str) -> None:
+    """They changed the program again, so what was learned from those words was wrong."""
+    for (heard,) in db.execute("SELECT heard FROM misheard WHERE program = ?", (program,)).fetchall():
+        if _has(said, heard, any_case=True):
+            db.execute("DELETE FROM misheard WHERE heard = ?", (heard,))
+    db.commit()
 
 
 def match(everyone: list[sqlite3.Row], spoken: str | None) -> sqlite3.Row | None:

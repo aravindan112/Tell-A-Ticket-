@@ -84,11 +84,12 @@ def named(words: str, programs: Iterable[str] = ()) -> list[Named]:
     """Every ticket they call by its number, in order. `programs`: what can stand before one."""
     ways = [(program, rf"(?<!\w)(?:{_spellings(program)})[\s-]*(?:(?:ticket|task|number|no\.?)\s*)*#?\s*(?P<n>{_COUNTED}){_NUMBER_ENDS}") for program in sorted(programs, key=len, reverse=True)]
     ways.append(("", rf"(?<!\w)(?<!sub[ -])(?:(?:ticket|task)\s*(?:(?:number|no\.?)\s*)?#?|#)\s*(?P<n>{_COUNTED}|one(?=\W*$|[,:]| is\b)){_NUMBER_ENDS}"))
+    ways.append(("", rf"\bsub[- ]?(?:ticket|task)s? (?:for|under|of|in|to|on) (?P<all>(?:(?:number|no\.?)\s*)?(?P<n>{_COUNTED})){_NUMBER_ENDS}(?={_LINK.pattern})"))
     ways.append((None, rf"^{_LEAD_IN.pattern}(?P<all>(?:(?:number|no\.?)\s*)?(?P<n>{_COUNTED})){_NUMBER_ENDS}(?={_LINK.pattern})"))
     found: list[Named] = []
     for program, way in ways:
         for m in re.finditer(way, words, re.I):
-            start, end = m.span("all") if program is None else m.span()
+            start, end = m.span("all") if "all" in m.groupdict() else m.span()
             if not any(start < one.end and one.start < end for one in found):
                 ticket_id = 1 if m["n"].lower() == "one" else int(_plain(m["n"]))
                 sure = bool(_LEAD_IN.fullmatch(words[:start]) and _LINK.match(words, end))

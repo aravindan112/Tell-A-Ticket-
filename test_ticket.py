@@ -1,4 +1,6 @@
+import itertools
 import json
+import re
 from datetime import date, datetime
 from types import SimpleNamespace
 
@@ -403,7 +405,7 @@ def test_a_slip_in_the_word_file_does_not_break_every_note(monkeypatch, tmp_path
 
 # --- one note, several tickets ----------------------------------------------
 
-TEAM = Words(["Meera Iyer", "Rohith Nair", "Nikhil P"], [], [], [], {})
+TEAM = Words(["Meera Iyer", "Rohith Nair", "Nikhil P"], [], ["VEGA"], [], {})
 
 
 @pytest.fixture
@@ -523,6 +525,143 @@ def test_a_correction_for_a_subticket_that_does_not_exist_changes_nothing(split_
     before = waiting(("Meera", "Check pin 14"), ("Rohith", "Write the UART driver"))
     divided = split_note("", "The seventh one is urgent.", before)
     assert divided == tk.Divided("", before, ["The seventh one is urgent."]) and split_note.written == []
+
+
+# a subticket asked for on a ticket that is there. (what was said, what may change the ticket itself, the subtickets)
+ON_A_TICKET = [
+    ("It can you add a sub-ticket and assign it to Meera? The sub-ticket priority is P1, assign it to Meera and tell her to update the manual.", "", ["Assign it to Meera? Priority is P1, Meera, update the manual."]),
+    ("Create a subticket for Meera to update the manual, priority P1.", "", ["Meera, update the manual, priority P1."]),
+    ("Create a subticket. Meera updates the manual. Priority P1. No due date.", "", ["Meera, update the manual. Priority P1."]),
+    ("For it, priority P1, create a subticket for Meera to update the manual.", "", ["For it, priority P1. Meera, update the manual."]),
+    ("The manual is wrong. Create a subticket for Meera to fix it by Friday.", "", ["The manual is wrong. Meera, fix it by Friday."]),
+    ("It needs a sub ticket for Meera, she has to update the manual. She should also fix the colours. Thank you.", "", ["Meera, she has to update the manual. She should also fix the colours."]),
+    ("The subticket is for Meera, update the manual, P1.", "", ["Meera, update the manual, P1."]),
+    ("Create a subticket for Meera to update the manual, and don't touch the main ticket.", "", ["Meera, update the manual."]),
+    ("Create a subticket for Meera to update the manual and another one for Rohith to test it.", "", ["Meera, update the manual.", "Rohith, test it."]),
+    ("Create a subticket for Meera to update the manual. Create a subticket for Rohith to test it. Create one more for Nikhil to write the report.", "", ["Meera, update the manual.", "Rohith, test it.", "Nikhil, write the report."]),
+    ("Create a subticket for Meera to update the manual, Rohith tests the page.", "", ["Meera, update the manual.", "Rohith, test the page."]),
+    # the ticket itself changes only if they clearly say so
+    ("It is P0 now, and create a subticket for Meera to update the manual, P1.", "It is P0.", ["Meera, update the manual, P1."]),
+    ("Create a subticket for Meera to update the manual, P1, and make the main ticket P0.", "Make it P0.", ["Meera, update the manual, P1."]),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("said, main, parts", ON_A_TICKET)
+def test_asking_for_a_subticket_leaves_the_ticket_itself_alone(split_note, said, main, parts):
+    divided = split_note("", said, sent=True)
+    assert split_note.asked == [] and divided.unclear == []  # plain rules: the model is not even asked
+    assert (divided.main, split_note.written) == (main, parts) and len(divided.parts) == len(parts)
+
+
+@pytest.mark.parametrize("answers, said", [("talk new new main", "Add two subtickets. Meera tests the LDO and Rohith writes the report. High priority."), ("new new main", "Meera tests the LDO and Rohith writes the report. High priority.")])
+def test_what_is_said_while_dividing_is_for_the_subtickets(split_note, answers, said):
+    divided = split_note(answers, said, sent=True)
+    assert divided.main == "" and split_note.written == ["Meera, test the LDO. High priority.", "Rohith, write the report. High priority."]
+    assert split_note(answers[:-4] + "main", said.replace("High priority", "The new chassis is 2U high"), sent=True)[::2] == ("", ["The new chassis is 2U high."])
+
+
+def test_every_way_to_ask_for_a_subticket_leaves_the_ticket_alone(split_note):
+    asks = ["create a subticket", "can you create a sub ticket", "please add a sub-ticket", "we need one more subticket", "give me a subticket", "also create a subtask", "let's add a small subticket"]
+    where, more = ["", " for that ticket", " under it", " for the program Vega and it"], ["", ", priority P1", ". Make it P1 and no due date", ". It's due on Friday. Thank you"]
+    who = [" for Meera to update the manual", " and assign it to Meera, she has to update the manual", ". Meera updates the manual", " to update the manual and assign it to Meera", " and tell Meera to update the manual"]
+    for said in ("".join(words) + "." for words in itertools.product(asks, where, who, more)):
+        divided = split_note("", said, sent=True)
+        assert (divided.main, len(divided.parts), divided.unclear, split_note.asked) == ("", 1, [], []), said
+        assert "Meera" in split_note.written[0] and "update the manual" in split_note.written[0].lower() and not re.search("sub|ticket|creat", split_note.written[0], re.I), said
+
+
+def test_a_subticket_that_nobody_can_place_does_not_change_the_ticket(split_note):
+    assert split_note("talk talk", "Create two subtickets for Meera and Rohith, P1.", sent=True) == tk.Divided("", [], ["Create two subtickets for Meera.", "Rohith, P1."])
+
+
+def test_a_subticket_without_work_waits_for_it(split_note):
+    waits = split_note("", "Create a subticket for the ticket and assign it to Meera, P1.", sent=True).parts
+    assert [(part.ticket.title, part.ticket.details, part.missing, part.invented) for part in waits] == [(tk.NO_TASK, "", [], [])]
+    waits[0].ticket.owner, waits[0].ticket.priority = "Meera", "P1"
+    told = split_note("", "Update the manual.", waits, sent=True)
+    assert (told.main, split_note.written) == ("", ["Update the manual."]) and (told.parts[0].ticket.owner, told.parts[0].ticket.priority) == ("Meera", "P1")
+
+
+@pytest.mark.parametrize("said, main, part", [
+    ("Build the GUI by Friday P0 for that ticket create a subticket for Meera to update the manual priority P1", "Build the GUI by Friday P0.", "Meera, update the manual priority P1."),
+    ("Create a ticket to build the GUI, and for that ticket create a subticket and assign it to Meera, she has to update the manual.", "Build the GUI.", "Assign it to Meera, she has to update the manual."),
+    ("Build the GUI and create a subticket for Meera to update the manual. The program is VEGA.", "Build the GUI. The program is VEGA.", "Meera, update the manual."),
+    ("Meera, fix the clock by Friday, with a subticket for Rohith to test it.", "Meera, fix the clock by Friday.", "Rohith, test it."),
+])  # fmt: skip
+def test_one_note_with_a_ticket_and_one_subticket(split_note, said, main, part):
+    divided = split_note("", said)
+    assert split_note.asked == [] and (divided.main, split_note.written) == (main, [part])
+
+
+@pytest.mark.parametrize("said, asks", [
+    ("Create a subticket for it", True), ("can you add two sub-tickets", True), ("Ticket 18 needs a sub ticket", True), ("Don't forget to add a subtask", True), ("One more subticket for Meera", True),
+    ("Don't create a subticket, just make it P1", False), ("Remove a subticket", False), ("Check the subticket page", False), ("Make subticket 2 critical", False), ("The subticket is critical", False),
+    ("Create a ticket for Meera to check the subticket list", False), ("A subticket is blocked", False),
+])  # fmt: skip
+def test_what_asks_for_a_subticket(said, asks):
+    assert tk.asks_subticket(said) is asks
+
+
+@pytest.mark.parametrize("said, right", [
+    ("Priority of E1 for it", "Priority of P1 for it"), ("The priority is T0.", "The priority is P0."), ("priority is 1P", "priority is P1"), ("change the priority to D 2", "change the priority to P2"), ("priority is DO", "priority is P0"),
+    ("Pin D1 is high priority", "Pin D1 is high priority"), ("Priority is high on E1", "Priority is high on E1"), ("The priority encoder D1 fails", "The priority encoder D1 fails"),
+])  # fmt: skip
+def test_a_level_heard_with_another_letter_is_still_a_priority(said, right):
+    assert tidy(said, Words([], [], [], [], {}))[0] == right
+
+
+@pytest.mark.parametrize("said, right", [
+    ("Assign it to me rah and call the vendor", "Assign it to Meera and call the vendor"), ("Assign the ticket to row hit, P1", "Assign the ticket to Rohith, P1"),
+    ("Tell Neera to send it", "Tell Meera to send it"), ("Tell the vendor to send it, ask him to call", "Tell the vendor to send it, ask him to call"), ("Give it to the lab to test", "Give it to the lab to test"),
+    ("Assign it to someone, P1", "Assign it to someone, P1"), ("Give it to the bench by Friday", "Give it to the bench by Friday"), ("Give it to me", "Give it to me"),
+])  # fmt: skip
+def test_after_assign_it_to_comes_a_person(said, right):
+    assert tidy(said, Words(["Meera", "Rohith", "Nikhil"], [], [], [], {}))[0] == right
+
+
+OURS = Words([], ["FPGA"], ["4U 8CH", "QDTRM", "Orion", "D77"], [], {}, {"four you age channel": "4U 8CH"})
+
+
+@pytest.mark.parametrize("heard, program", [
+    ("4U8 channel", "4U 8CH"), ("4U, 8 channel", "4U 8CH"), ("four U eight channel", "4U 8CH"), ("four you age channel", "4U 8CH"), ("QD term", "QDTRM"), ("Oryan", "Orion"), ("ORION", "Orion"), ("D 77", "D77"),
+    ("4U 6 channel", None), ("D78", None), ("KDTRM", None), ("radar board", None), ("Garuda", None), ("", None), (None, None),
+])  # fmt: skip
+def test_a_program_is_known_however_it_was_heard(heard, program):
+    assert tk.known_program(heard, OURS) == program
+
+
+@pytest.mark.parametrize("said, right", [("Send the ICD for the 4U8 channel", "Send the ICD for the 4U 8CH"), ("a 12 volt rail on the q d t r m", "a 12 volt rail on the q d t r m"), ("4U rack with 8 fans", "4U rack with 8 fans")])
+def test_a_program_is_spelled_as_on_the_list(said, right):
+    assert tidy(said, OURS)[0] == right
+
+
+@pytest.mark.parametrize("said, program", [
+    ("The project is QVTRM channel and priority is P0", "QVTRM channel"), ("Program: Garuda, high priority", "Garuda"), ("project is for the Nova One by Friday", "Nova One"),
+    ("The program is slow", None), ("The program must run by Friday", None), ("The program's name is FPGA", None),
+])  # fmt: skip
+def test_the_program_they_named_is_never_left_out(said, program):
+    assert tk._program_said(said, OURS) == program
+
+
+@pytest.mark.parametrize("said, left", [
+    ("Create a ticket for the program D77 to build the GUI, P0", "Build the GUI, P0. The program is D77."), ("Please create a ticket for Orion, Meera has to check it.", "Meera has to check it. The program is Orion."),
+    ("Create a ticket to build the GUI for Orion", "Build the GUI for Orion"), ("Create a ticket for Meera to check it", "Meera to check it"), ("Create a ticket", "Create a ticket"), ("Meera, create a ticket system", "Meera, create a ticket system"),
+])  # fmt: skip
+def test_the_order_to_the_bot_is_no_part_of_the_ticket(said, left):
+    assert tk.without_order(said, OURS) == left
+
+
+def test_a_sentence_about_the_program_alone_has_its_own_field():
+    t = Ticket(title="x", details="", owner=None, project_code="Orion", priority=None, due_date=None)
+    said = "Build the GUI. The program is Orion. It must fit the Orion case."
+    assert tk.as_said(said, t, date(2026, 12, 28)) == "Build the GUI. It must fit the Orion case."
+    assert tk.find_gaps(said, t.model_copy(update={"title": "Build the GUI", "details": "Build the GUI. It must fit the Orion case."}), OURS) == ([], [])
+
+
+def test_a_pointer_to_the_list_is_never_a_new_subticket(split_note):
+    before = waiting(("Meera", "Check pin 14"), ("Rohith", "Write the UART driver"))
+    changed = split_note("", "Make the first one P2.", before)
+    assert len(changed.parts) == 2 and changed.parts[0] != before[0] and changed.parts[1] == before[1]
 
 
 def test_what_was_unclear_goes_once_a_subticket_covers_it():

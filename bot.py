@@ -47,9 +47,10 @@ Context = ContextTypes.DEFAULT_TYPE
 CHECK_AGAIN = (0, 5, 20)  # seconds before each try, while the writing model isn't answering
 MAX_FILE = 20_000_000  # Telegram lets bots fetch files up to 20 MB
 MAX_SECONDS = 600  # longer notes could overflow the model's 8192-token window and lose text
+PROGRAMS_SHOWN = 3
 NAMES_SHOWN = 24  # Telegram refuses a message with more than 100 buttons
 CHECK_SECONDS = 3
-DRAFT_ACTIONS = ("confirm", "edit", "cancel")
+DRAFT_ACTIONS = ("confirm", "edit", "cancel", "program")
 CARD_MOST = 3900  # Telegram refuses a message over 4096 characters, as size() counts them
 CUT = "… (the rest is on the dashboard)"
 TIMERS = set()  # asyncio forgets tasks nobody holds
@@ -322,6 +323,16 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     return f"{head}\n{esc(about)}{details}{after}", keyboard(*rows) if rows else None
 
 
+def which_program(db: sqlite3.Connection, viewer: sqlite3.Row, t: tk.Ticket) -> tuple[str, list[str]]:
+    """For a new ticket whose program is missing or not one of ours: what to say about it, and the likeliest ones to tap. Engineers don't learn of other programs."""
+    known = store.words(db)
+    if not store.may_raise(viewer) or not known.projects or tk.known_program(t.project_code, known):
+        return "", []
+    likely = [program for _, program in tk.near_programs(t.project_code, known)] if t.project_code else known.projects
+    offered = [program for program in likely if len(program.encode()) <= 40][:PROGRAMS_SHOWN]
+    return f"❓ “{clip(t.project_code, 40)}” is a new program to me. If I misheard it, tap the right one." if t.project_code else "", offered
+
+
 def parts_waiting(row: sqlite3.Row) -> list[tk.Part]:
     """The subtickets on this draft or change that are not sent yet."""
     note = row["note"] if row["status"] == "draft" else row["revision"] and json.loads(row["revision"]).get("note")
@@ -353,6 +364,8 @@ def parts_text(db: sqlite3.Connection, main: tk.Ticket, parts: list[tk.Part], ro
         lines = [facts(t.model_copy(update={"priority": t.priority if t.priority != main.priority else None}), name)]
         if tk._letters(t.details) != tk._letters(t.title):
             lines.append(clip(t.details, max(room // len(parts) - 160, 60), "…"))
+        if t.title == tk.NO_TASK:
+            lines.append("❓ What has to be done? Just say it.")
         if not t.due_date and (wrong := tk.wrong_deadline(part.said, datetime.now(tk.IST).date())):
             lines.append(f"⚠️ {wrong}, so it has no due date")
         if other := other_program(t.project_code, main, number):
@@ -471,6 +484,10 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
         checks.append(f"⚠️ {note['sound']} Please check every word, or cancel this and say it again.")
     if is_draft:
         checks += unsaid(t, called(row), bool(owner or parts), task, not own or says_who_asked(db, viewer, row["source"]), bool(wrong))
+    program, programs = which_program(db, viewer, t) if is_draft else ("", [])
+    if program:
+        checks.append(program)
+    offered = [[(clip(name, 24, "…"), f"program:{ticket_id}:{name}") for name in programs]] if programs else []
     if own:
         checks.append("It goes on your own list. Admins and project managers can see there that you added it yourself.")
     elif owner and (is_draft or moved and not refused):
@@ -503,9 +520,9 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     if said:
         text += f"\n<blockquote expandable>{'What I heard' if is_draft else 'Your change'}:\n{esc(said + spelled)}</blockquote>"
     if parts:
-        return text, keyboard([(f"Send {count}", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel" if is_draft else "Discard", f"cancel:{ticket_id}")])
+        return text, keyboard(*offered, [(f"Send {count}", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel" if is_draft else "Discard", f"cancel:{ticket_id}")])
     if is_draft:
-        return text, keyboard([("Add to my list" if own else f"Send to {owner['name']}" if owner else "Confirm", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel", f"cancel:{ticket_id}")])
+        return text, keyboard(*offered, [("Add to my list" if own else f"Send to {owner['name']}" if owner else "Confirm", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel", f"cancel:{ticket_id}")])
     return text, keyboard([("Save changes", f"confirm:{ticket_id}")], [("Edit more", f"edit:{ticket_id}"), ("Discard", f"cancel:{ticket_id}")])
 
 
@@ -966,11 +983,42 @@ def waiting(db: sqlite3.Connection, me: sqlite3.Row) -> list[sqlite3.Row]:
     return [row for row in held if row["status"] == "draft" or editing(db, me, row) and not moved_on(db, me, row)]
 
 
+def cannot_divide(db: sqlite3.Connection, me: sqlite3.Row, row: sqlite3.Row) -> str:
+    """Why they can't put a subticket under this ticket, or nothing if they can."""
+    if not store.full(me):
+        return "Only an admin can add subtickets, so I changed nothing. Send it as one ticket, and an admin divides it."
+    if row["parent_id"]:
+        return f"{store.number(row)} is a subticket itself, and a subticket can't have its own, so I changed nothing. Its main ticket is {store.number(store.get(db, row['parent_id']))}: say that number."
+    return ""
+
+
+def under(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None:
+    """They ask for a subticket and say no number: the main ticket that waits, or the only one it can be. Otherwise they choose."""
+    if not tk.asks_subticket(words) or tk.before_asking(words, store.words(db)):  # with work of its own first, it is a new ticket that has a subticket
+        return None
+    if not store.full(me):
+        return Aim(why=cannot_divide(db, me, None)) if not store.may_raise(me) else None
+    program = lambda row: (tk.Ticket.model_validate_json(row["ticket"]).project_code or "").upper()
+    said = [code for code in store.programs(db) if tk._has(words, code, any_case=True)]
+    fits = lambda rows: [row for row in rows if program(row) in said] or rows if said else rows
+    held = [row for row in waiting(db, me) if not row["parent_id"]]
+    if held := [row for row in held if parts_waiting(row)][:1] or fits(held):
+        return Aim(held[0], words) if len(held) == 1 else Aim(words=words, choose=held)
+    sent = db.execute("SELECT * FROM tickets WHERE parent_id IS NULL AND status NOT IN ('draft', 'done', 'cancelled') ORDER BY id DESC").fetchall()
+    if not sent:
+        return Aim(why="There is no open ticket to put a subticket under. Say the main ticket first, then its subtickets.")
+    can = fits(sent)
+    if len(can) == 1:
+        return Aim(can[0], words)
+    about = {*tk._content(words)}
+    return Aim(words=words, choose=sorted(can, key=lambda row: -len(about & {*tk._content(store.title(row))})), new=False)
+
+
 def by_number(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None:
     """The ticket they call by its number, the way the bot writes it: "ATLAS-19, high priority"."""
-    programs = store.programs(db)
+    programs, part = store.programs(db), tk.asks_subticket(words)
     names = moves.named(words, programs)
-    if not names or moves.said(words, programs):  # "15 is done. Meera, check pin 14" is more than one thing
+    if not names or moves.said(words, programs) and not part:  # "15 is done. Meera, check pin 14" is more than one thing
         return None
     rest = words
     for one in reversed(names):
@@ -978,20 +1026,20 @@ def by_number(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None
     buttons = bool(moves.ONLY_BUTTONS.fullmatch(rest))
     details = buttons or tk.only_details(rest, store.words(db), programs)
     one = next((one for one in names if one.sure), names[0])
-    clear = one.sure or details
+    clear = one.sure or details or part  # "create a subticket for ticket 19": it is for that one, wherever they say the number
     row = store.get(db, one.id)
     called = f"{one.program}-{one.id}" if one.program else f"#{one.id}"
     if one.alone or not one.program and (not row or row["status"] in ("done", "cancelled")):  # "3 is for Meera", said to a list of subtickets
         listed = next((row for row in waiting(db, me) if len(parts_waiting(row)) >= one.id), None)
         if listed:
             return Aim(listed, f"{words[:one.start]}number {one.id}{words[one.end:]}")
-    if one.alone and not details:
+    if one.alone and not details and not part:
         return None  # "15, please" or a list they count out
-    if len({one.id for one in names}) > 1 and details:
+    if len({one.id for one in names}) > 1 and (details or part):
         return Aim(why="That names more than one ticket, so I changed nothing. Please say it for one ticket at a time.")
     other = row and one.program and store.number(row) not in (called, f"#{one.id}")  # "ORION 19" isn't ATLAS-19
     if not row or other or not store.may_see(db, me, row) or row["status"] == "draft" and row["requester_id"] != me["id"]:
-        if not details and not (one.sure and not one.program):
+        if not details and not part and not (one.sure and not one.program):
             return None  # "ORION 40 needs a new cable" can be a new task
         there = f" Number {one.id} is {store.number(row)}: “{clip(store.title(row), 60, '…')}”." if other and row["ticket"] and store.may_see(db, me, row) and row["status"] != "draft" else ""
         return Aim(why=f"I can't find a ticket {called} of yours, so I changed nothing.{there}")
@@ -999,6 +1047,12 @@ def by_number(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None
         return Aim(why=f"Ticket {store.number(row)} is {store.LABELS[row['status']].lower()}, so I changed nothing.") if clear else None
     if buttons:
         return Aim(look=row)
+    if part:
+        if why := cannot_divide(db, me, row):
+            return Aim(why=why)
+        main, said = tk.Ticket.model_validate_json(row["ticket"]).project_code, tk.program_of_subticket(words, store.words(db), programs)
+        if main and said and tk._letters(said) != tk._letters(main):  # one of the two was heard wrong
+            return Aim(why=f"Ticket {store.number(row)} is for {main} and not {said}, so I changed nothing. A subticket has the program of its main ticket. Please say it again with the right number.")
     if not store.may_edit(me, row):
         return Aim(why=f"Ticket {store.number(row)} isn't yours to change. To say something about it, reply to its message or use the dashboard.") if clear and store.may_raise(me) else None
     return Aim(row, words) if clear else Aim(words=words, choose=[row])
@@ -1009,8 +1063,10 @@ def by_meaning(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | Non
     programs, known, open_ones = store.programs(db), store.words(db), waiting(db, me)
     listed = next((row for row in open_ones if parts_waiting(row)), None)
     main = tk.without_main(words)
-    if listed and (main or tk.SUBTICKET_FIRST.match(words)):
+    if listed and (main or tk.SUBTICKET_FIRST.match(words) or tk._ABOUT_SUBTICKET.match(words)):
         return Aim(listed, words)
+    if part := under(db, me, words):
+        return part
     if main and tk.only_details(main, known, programs):  # without a list it is the one that waits
         words = main
     if moves.ONLY_BUTTONS.fullmatch(words):
@@ -1023,6 +1079,8 @@ def by_meaning(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | Non
         fits = [row for row in open_ones if program(row) in said]
         none = [row for row in open_ones if not program(row)]
         can = fits + none if said else none[:1] if tk.UNKNOWN_PROGRAM.search(words) else []
+        if said and not can and len(open_ones) == 1 and tk._PROGRAM_IS.search(words):
+            can = open_ones  # "the program is Orion" puts it right
         if len(can) > 1 or said and not can:  # two fit, or theirs is for another program
             return Aim(words=words, choose=can or open_ones[:1], new=False)
         return Aim((can or open_ones)[0], words)
@@ -1030,6 +1088,10 @@ def by_meaning(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | Non
         return Aim(why="I don't know which ticket you mean. Subtickets that are sent have their own numbers, so say that one, for example “ATLAS-20 is for Meera”.")
     if not open_ones:
         return None
+    if listed and len(empty := [part for part in parts_waiting(listed) if part.ticket.title == tk.NO_TASK]) == 1:
+        named = store.match(store.people(db), words)  # I asked what has to be done, and this is the answer
+        if not named or named["name"] == empty[0].ticket.owner:
+            return Aim(listed, words)
     last = open_ones[0]
     if moves.LAST_ONE.search(words):
         return Aim(last, moves.LAST_ONE.sub("it", words))
@@ -1049,9 +1111,11 @@ async def aimed(context: Context, me: sqlite3.Row, aim: Aim, message: Message, h
     elif aim.why:
         await say(context, chat, f"{first}⚠️ {aim.why}", **last)
     elif aim.choose:  # the button finds their words by the message it replies to
-        buttons = [[(f"Add to {store.number(row)}: {clip(store.title(row), 40, '…')}", f"pick:add:{row['id']}")] for row in aim.choose[:NAMES_SHOWN]]
+        part = tk.asks_subticket(aim.words)
+        buttons = [[(f"{'Under' if part else 'Add to'} {store.number(row)}: {clip(store.title(row), 40, '…')}", f"pick:add:{row['id']}")] for row in aim.choose[:NAMES_SHOWN]]
         buttons.append([("➕ New ticket", "pick:new:0") if aim.new else ("Something else", "pick:none:0")])
-        await say(context, chat, f"{first}❓ {'Is this for that ticket, or a new one?' if aim.new else 'Which ticket is this for?'}", reply_markup=keyboard(*buttons), **last)
+        which = "Which ticket is the subticket part of?" if part else "Is this for that ticket, or a new one?" if aim.new else "Which ticket is this for?"
+        await say(context, chat, f"{first}❓ {which}", reply_markup=keyboard(*buttons), **last)
     return not aim.row
 
 
@@ -1109,6 +1173,7 @@ async def listen(context: Context, me: sqlite3.Row, message: Message, voice, new
     if not heard:
         await say(context, chat, f"🔇 I couldn't turn that voice note into text, so nothing was changed. {trouble} Hold the phone closer and say it again, or type it.")
         return
+    purpose = aims_at_part(me, row, purpose, heard)
     aim = by_number(db, me, heard) if alone and not new and not into else None
     if alone and not into and moves.asks_new(heard) and not (aim and aim.row):
         row, purpose, new, aim = None, "", True, None
@@ -1205,6 +1270,9 @@ async def on_text(update: Update, context: Context) -> None:
         await typed_ticket(context, me, message)
         return
     row, purpose = answering(db, me, message) if not aim else (None, "")
+    if not aim and not message.reply_to_message:
+        aim = under(db, me, words)
+    purpose = aims_at_part(me, row, purpose, words)
     if await moved(context, me, row, purpose, words, message):
         return
     if aim:
@@ -1242,7 +1310,7 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
     db, chat = context.bot_data["db"], me["telegram_id"]
     said, reply = moves.said(words, store.programs(db)), bool(message.reply_to_message)
     here = row if row and reply and row["status"] != "draft" else None
-    if not said or purpose == "owner":
+    if not said or purpose == "owner" or store.full(me) and tk.asks_subticket(words):
         return False
     if not here and store.may_raise(me) and any(move.note and move.status != "blocked" for move in said):
         return False  # "15 is done. Meera, check pin 14": there is more in it, so it is shown as a new ticket
@@ -1388,10 +1456,18 @@ def own_words(db: sqlite3.Connection, row: sqlite3.Row, words: str) -> str:
 
 
 def sent_part(db: sqlite3.Connection, row: sqlite3.Row, words: str) -> str:
-    """"The second one is for Meera", of subtickets that are sent already: those, with their numbers."""
-    if parts_waiting(row) or not (rest := tk.without_pointer(words)) or not tk.only_details(f"{rest} by Friday", store.words(db), store.programs(db)):
+    """"The second one is for Meera", or "the subticket is critical", of subtickets that are sent already: those, with their numbers."""
+    if parts_waiting(row) or tk.asks_subticket(words):
+        return ""
+    rest = tk.without_pointer(words)
+    if not (rest and tk.only_details(f"{rest} by Friday", store.words(db), store.programs(db))) and not tk._ABOUT_SUBTICKET.match(words):
         return ""
     return part_lines(db, row["id"])
+
+
+def aims_at_part(me: sqlite3.Row, row: sqlite3.Row | None, purpose: str, words: str) -> str:
+    """"Create a subticket for Meera", in reply to a ticket that is sent, is no comment and nobody's name."""
+    return "edit" if row and purpose in ("comment", "owner") and store.full(me) and row["status"] not in ("done", "cancelled") and tk.asks_subticket(words) else purpose
 
 
 async def on_words(
@@ -1402,8 +1478,11 @@ async def on_words(
     if purpose == "edit":
         row = store.get(db, row["id"])
         words = own_words(db, row, words)
-        if parts := sent_part(db, row, words):
-            await say(context, chat, f"The subtickets of {store.number(row)} have their own numbers now. Say the number of the one you mean:\n{parts}")
+        parts = sent_part(db, row, words)
+        why = f"The subtickets of {store.number(row)} have their own numbers now. Say the number of the one you mean:\n{parts}" if parts else ""
+        if why := why or tk.asks_subticket(words) and cannot_divide(db, me, row):
+            await show(context, me, row["id"])  # its card may still say that a change is being written
+            await say(context, chat, why)
             return
     if purpose in ("", "edit"):
         if not await draft(context, me, row["id"], words if purpose else "", spelled):
@@ -1458,7 +1537,7 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
     today = datetime.now(tk.IST).date()
     old = json.loads((row["note"] if is_draft else pending.get("note")) or "{}")
     had = [tk.Part.model_validate(part) for part in old.get("parts", [])] if before else []
-    heard = correction if before else moves.without_opening(source)
+    heard = correction if before else tk.without_order(moves.without_opening(source), words)
     about, parts, unclear = heard, had, []
     await quietly(context.bot.send_chat_action(chat, ChatAction.TYPING))
     async with MODELS:
@@ -1468,6 +1547,8 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
             # what was said about subtickets must not find its way into the main ticket
             told = f"{before.title}. {before.details}" if before and parts else source if before else about
             after = await asyncio.to_thread(tk.write_ticket, told, words, today, me["name"], before, about if before else correction)
+            if not before and tk.only_details(about, words, store.programs(db)):  # "create a ticket for Meera, P1"
+                after = after.model_copy(update={"title": tk.NO_TASK, "details": ""})
         else:
             after = before or tk.Ticket(title=tk.NO_TASK, details="", owner=None, project_code=None, priority=None, due_date=None)
 
@@ -1482,7 +1563,10 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
         after = after.model_copy(update={"project_code": program.project_code})
     if before and after == before and parts == had and unclear:
         await show(context, me, ticket_id)
-        await ask(context, me, ticket_id, f"{CHANGE} I don't know which subticket you mean. Say its number, or “the main ticket”.", "The second one is for Meera")
+        if had:
+            await ask(context, me, ticket_id, f"{CHANGE} I don't know which subticket you mean. Say its number, or “the main ticket”.", "The second one is for Meera")
+        else:
+            await ask(context, me, ticket_id, f"{CHANGE} I couldn't tell who does what, so nothing is different. Say each subticket with its person.", "Meera tests the board, Anand writes the report")
         return False
     if before and after == before and parts == had:
         await show(context, me, ticket_id)
@@ -1510,6 +1594,8 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
         await say(context, chat, f"Ticket {store.number(latest_row)} was changed or cancelled while I was writing, so I didn't keep your change.")
         return False
     if is_draft:
+        if before and before.project_code and after.project_code != before.project_code:
+            store.forget_program(db, row["source"], before.project_code)
         if correction and before:
             source += f"\nCorrection: {correction}"
         store.update(db, ticket_id, source=source, ticket=after.model_dump_json(), note=note)
@@ -1658,6 +1744,17 @@ async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, a
         else:
             await ask(context, me, row["id"], f"{CHANGE} Say it or type it.{dividing(db, me, row)}", "Pin 40, not 14")
         return
+    if action == "program":
+        ticket, program = tk.Ticket.model_validate_json(row["ticket"]), query.data.split(":", 2)[2]
+        if not is_draft or program not in store.words(db).projects:
+            await quietly(query.answer("That button is out of date. Say the program instead."))
+            return
+        store.update(db, row["id"], ticket=ticket.model_copy(update={"project_code": program}).model_dump_json())
+        if ticket.project_code:
+            store.learn_program(db, ticket.project_code, program)
+        await quietly(query.answer(f"Program: {program}"))
+        await show(context, me, row["id"])
+        return
     if action == "cancel":
         store.update(db, row["id"], **({"status": "cancelled"} if is_draft else {"revision": None}))
         await quietly(query.answer("Cancelled. Your voice note is still in the chat." if is_draft else f"Ticket {store.number(row)} stays as it was."))
@@ -1669,6 +1766,9 @@ async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, a
         return
 
     owner, parts, made = None, parts_waiting(row), []
+    if no_task := [str(n) for n, part in enumerate(parts, 1) if part.ticket.title == tk.NO_TASK]:
+        await quietly(query.answer(f"What has to be done in subticket {' and '.join(no_task)}? Just say it, then send it.", show_alert=True))
+        return
     if is_draft:
         ticket = tk.Ticket.model_validate_json(row["ticket"])
         owner = main_owner(db, me, ticket, parts)
@@ -1837,7 +1937,7 @@ def listen_to(app: Application) -> None:
     app.add_handler(MessageHandler(private & (filters.VIDEO | filters.VIDEO_NOTE), on_video))
     app.add_handler(MessageHandler(private & filters.TEXT, on_text))
     app.add_handler(MessageHandler(private & ~filters.StatusUpdate.ALL, start))  # a sticker, a place, a contact: no answer looks like a broken bot
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|todo|start|block|done|change):\d+$|^give:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(confirm|edit|cancel|todo|start|block|done|change):\d+$|^give:\d+:\d+$|^program:\d+:.+$"))
     app.add_handler(CallbackQueryHandler(on_day, pattern=r"^day:(start|block|done|still):\d+$"))
     app.add_handler(CallbackQueryHandler(on_pick, pattern=r"^pick:(todo|start|block|done|show|none|new|add):\d+$"))
     app.add_handler(CallbackQueryHandler(on_old_button))

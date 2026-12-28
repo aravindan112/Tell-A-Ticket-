@@ -1765,6 +1765,70 @@ def test_the_main_ticket_without_a_list_is_the_one_that_waits(chat):
     assert corrected(chat) == ("Check pin 14", "It is critical by Friday") and chat.row(2) is None
 
 
+def programs_used(chat, *codes):
+    """Sent tickets of these programs, the last one used last."""
+    for code in codes:
+        i = store.add_draft(chat.db, 1, "x", 0)
+        store.update(chat.db, i, ticket=chat.ticket.model_copy(update={"project_code": code, "title": f"Old {code}"}).model_dump_json(), status="done")
+
+
+def test_a_program_that_is_not_ours_can_be_put_right_with_a_tap(chat):
+    programs_used(chat, "QDTRM", "4U 8CH", "Garuda", "ORION")
+    card = draft_of(chat, "The program is four you age channel, check pin 14", project_code="four you age channel", title="A")
+    assert "❓ “four you age channel” is a new program to me. If I misheard it, tap the right one." in card.text
+    assert len(card.buttons) == 3 + 3 and "4U 8CH" in card.buttons
+    chat.tap("4U 8CH", card)
+    card = chat.last(LEAD)
+    assert chat.toast == "Program: 4U 8CH" and "4U 8CH" in card.text and "new program" not in card.text and list(card.buttons) == ["Send to Meera", "Edit", "Cancel"]
+    assert store.words(chat.db).programs_as == {"four you age channel": "4U 8CH"}  # and next time it is known
+    store.forget_program(chat.db, "The program is Four You Age Channel", "4U 8CH")
+    assert store.words(chat.db).programs_as == {}
+
+
+def test_a_missing_program_is_offered_and_a_known_one_is_not_asked_about(chat):
+    assert list(draft_of(chat, project_code=None, title="A").buttons) == ["Send to Meera", "Edit", "Cancel"]  # there is none to offer yet
+    programs_used(chat, "QDTRM", "4U 8CH", "Garuda", "ORION")
+    card = draft_of(chat, project_code=None, title="B")
+    assert list(card.buttons)[:3] == ["ORION", "Garuda", "4U 8CH"] and "• which program it is for" in card.text  # the last used first
+    chat.tap("Garuda", card)
+    assert Ticket.model_validate_json(chat.row(6)["ticket"]).project_code == "Garuda"
+    assert store.words(chat.db).programs_as == {} and "Garuda" not in draft_of(chat, project_code="ORION", title="C").buttons
+
+
+def test_what_was_learned_wrongly_is_forgotten_when_they_change_the_program(chat):
+    programs_used(chat, "Garuda", "ORION")
+    store.learn_program(chat.db, "oh rye on", "Garuda")
+    draft_of(chat, "Check pin 14 for oh rye on", project_code="Garuda")
+    chat.ticket = chat.ticket.model_copy(update={"project_code": "ORION"})
+    says(chat, "The program is Orion")
+    assert store.words(chat.db).programs_as == {}
+
+
+def test_an_engineer_is_not_shown_other_programs(office):
+    programs_used(office, "Garuda", "ORION")
+    office.heard = "New ticket, check pin 14"
+    office.voice(who=MEERA)
+    assert not {"Garuda", "ORION"} & {*office.last(MEERA).buttons} and "Garuda" not in office.last(MEERA).text
+
+
+@pytest.mark.parametrize("heard", ["Meera", "K7", "Garuda", "ab"])
+def test_a_word_with_a_meaning_of_its_own_is_not_learned_as_a_program(chat, heard):
+    programs_used(chat, "Garuda", "ORION")
+    store.learn_program(chat.db, heard, "ORION")
+    assert store.words(chat.db).programs_as == {}
+
+
+def test_a_ticket_with_details_and_no_work_asks_for_the_work(chat):
+    says(chat, "Create a ticket for Meera, P1")
+    assert "No task heard" in chat.last(LEAD).text and "• what has to be done" in chat.last(LEAD).text
+
+
+def test_one_program_in_two_spellings_is_one_program(chat):
+    programs_used(chat, "4u 8 channel", "ORION", "4U 8CH")
+    known = store.words(chat.db)
+    assert known.projects == ["4U 8CH", "ORION"] and known.listen[:2] == ["4U 8CH", "ORION"]
+
+
 def test_a_ticket_said_twice_is_pointed_out(chat):
     draft_of(chat)
     assert "looks the same" not in chat.last(LEAD).text
@@ -1845,6 +1909,103 @@ def test_nothing_is_sent_when_the_main_ticket_was_closed_meanwhile(dividing):
     store.set_status(dividing.db, 1, "cancelled", store.by_telegram(dividing.db, LATA)["id"])
     dividing.tap("Send 2 subtickets", card, LATA)
     assert subtickets(dividing) == [] and len(dividing.to(MEERA)) == told
+
+
+@pytest.fixture
+def adding(with_lead):
+    """As `dividing`, but with the real rules. Lata has #1 of K7; #2 of VEGA is open too, and #3 is a subticket of it."""
+    db, lata = with_lead.db, store.by_telegram(with_lead.db, LATA)["id"]
+    for number, parent in ((2, None), (3, 2)):
+        t = with_lead.now().model_copy(update={"project_code": "VEGA", "title": "Build the bench" if parent is None else "Wire it"})
+        store.add_draft(db, lata, "x", 0), store.update(db, number, ticket=t.model_dump_json(), status="assigned", owner_id=lata, parent_id=parent)
+    with_lead.ticket = with_lead.ticket.model_copy(update={"title": "Update the manual", "details": "Update the manual.", "owner": "Meera", "due_date": None, "project_code": None, "priority": "P2"})
+    return with_lead
+
+
+ASK_ONE = "create a subticket for Meera to update the manual, P2"
+
+
+@pytest.mark.parametrize("words", [f"Ticket 1, {ASK_ONE}", "Create a subticket for K7-1 for Meera to update the manual, P2", "Create a subticket for the program K7 and ticket 1 and for that ticket create a subticket for Meera to update the manual, P2",
+                                   "Create a subticket for 1 and assign it to Meera to update the manual, P2", f"For the K7 program {ASK_ONE}"])  # fmt: skip
+@pytest.mark.parametrize("typed", [False, True])
+def test_a_subticket_never_changes_its_main_ticket(adding, words, typed):
+    before = adding.row()["ticket"]
+    says(adding, words, LATA, typed)
+    card = adding.last(LATA)
+    assert "Ticket K7-1" in card.text and "Changed, not saved" not in card.text and "1. Update the manual\n👤 Meera" in card.text and "P2 Medium" in card.text
+    adding.tap("Send 1 subticket", card, LATA)
+    part = adding.row(4)
+    assert adding.row()["ticket"] == before and (part["parent_id"], store.number(part), store.name(adding.db, part["owner_id"])) == (1, "K7-4", "Meera")
+    assert "subticket" not in adding.last(MEERA).text
+
+
+def test_without_a_number_the_bot_asks_which_ticket_it_belongs_to(adding):
+    says(adding, ASK_ONE, LATA)
+    asked = adding.last(LATA)
+    assert "Which ticket is the subticket part of?" in asked.text and list(asked.buttons) == ["Under VEGA-2: Build the bench", "Under K7-1: Check pin 14", "Something else"]
+    says(adding, "Create a subticket for the pin 14 ticket, Meera updates the manual", LATA)
+    assert list(adding.last(LATA).buttons)[0] == "Under K7-1: Check pin 14"  # what they call it comes first
+    assert adding.row()["revision"] is None and adding.row(4) is None
+    adding.heard = ASK_ONE
+    pick(adding, "Under VEGA-2: Build the bench", asked, LATA)
+    assert "Ticket VEGA-2" in adding.last(LATA).text and "1. Update the manual" in adding.last(LATA).text
+    says(adding, "Add another subticket for Anand to write the report", LATA)  # one waits now, so it is that one
+    assert "2 subtickets, not sent yet" in adding.last(LATA).text and "Ticket VEGA-2" in adding.last(LATA).text
+
+
+def test_a_reply_that_asks_for_a_subticket_is_no_comment(adding):
+    adding.deliver()
+    card = next(card for card in adding.bot.visible(LATA) if "Ticket K7-1" in card.text)
+    adding.text(ASK_ONE, card, LATA)
+    assert "1 subticket, not sent yet" in adding.last(LATA).text and not adding.db.execute("SELECT 1 FROM history WHERE kind = 'comment'").fetchone()
+
+
+@pytest.mark.parametrize(("words", "why"), [
+    (f"Ticket 3, {ASK_ONE}", "VEGA-3 is a subticket itself, and a subticket can't have its own, so I changed nothing. Its main ticket is VEGA-2"),
+    ("Create a subticket for the program Vega and ticket 1 for Meera to update the manual", "Ticket K7-1 is for K7 and not Vega, so I changed nothing."),
+    (f"Ticket 40, {ASK_ONE}", "I can't find a ticket #40"),
+    ("Ticket 1 and ticket 2, create a subticket for Meera", "names more than one ticket"),
+])  # fmt: skip
+def test_a_subticket_in_the_wrong_place_is_explained(adding, words, why):
+    adding.db.execute("UPDATE tickets SET revision = NULL")
+    says(adding, words, LATA)
+    assert why in adding.last(LATA).text and adding.row(4) is None and not adding.db.execute("SELECT 1 FROM tickets WHERE revision IS NOT NULL").fetchone()
+
+
+def test_a_subticket_of_a_closed_ticket_or_by_someone_else_is_refused(adding):
+    says(adding, f"Ticket 1, {ASK_ONE}", MOHAN)
+    assert "Only an admin can add subtickets" in adding.last(MOHAN).text
+    adding.db.execute("UPDATE tickets SET status = 'cancelled' WHERE id = 1")
+    says(adding, f"Ticket 1, {ASK_ONE}", LATA)
+    assert "Ticket K7-1 is cancelled, so I changed nothing." in adding.last(LATA).text
+    adding.db.execute("UPDATE tickets SET status = 'done'")
+    says(adding, ASK_ONE, LATA)
+    assert "There is no open ticket to put a subticket under." in adding.last(LATA).text and adding.row(4) is None
+
+
+def test_a_subticket_without_work_is_not_sent_until_they_say_it(adding):
+    adding.ticket = adding.ticket.model_copy(update={"title": "Assign it", "details": "Assign it."})
+    says(adding, "Ticket 1, create a subticket and assign it to Meera, P2", LATA)
+    card = adding.last(LATA)
+    assert "1. No task heard" in card.text and "❓ What has to be done? Just say it." in card.text
+    adding.tap("Send 1 subticket", card, LATA)
+    assert adding.toast == "What has to be done in subticket 1? Just say it, then send it." and adding.row(4) is None
+    adding.ticket = adding.ticket.model_copy(update={"title": "Update the manual", "details": "Update the manual.", "owner": None, "priority": None})
+    says(adding, "Update the manual", LATA)
+    adding.tap("Send 1 subticket", adding.last(LATA), LATA)
+    t = Ticket.model_validate_json(adding.row(4)["ticket"])
+    assert (t.title, t.priority, store.name(adding.db, adding.row(4)["owner_id"])) == ("Update the manual", "P2", "Meera")
+
+
+def test_the_subticket_means_the_only_one_or_the_sent_ones(adding):
+    says(adding, f"Ticket 1, {ASK_ONE}", LATA)
+    adding.ticket.priority = "P0"
+    says(adding, "The subticket is critical", LATA)
+    assert "P0 Critical" in adding.last(LATA).text.split("1. Update the manual")[1] and "Changed, not saved" not in adding.last(LATA).text
+    adding.tap("Send 1 subticket", adding.last(LATA), LATA)
+    says(adding, "Ticket 1, the subticket is high priority", LATA)
+    assert "The subtickets of K7-1 have their own numbers now" in adding.last(LATA).text and "K7-4 Update the manual (Meera)" in adding.last(LATA).text
+    assert adding.row()["revision"] is None and not any("Writing your change" in text for text in adding.see(LATA))
 
 
 def test_twelve_long_subtickets_still_fit_in_one_message(dividing):

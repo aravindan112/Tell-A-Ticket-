@@ -40,6 +40,7 @@ class Words(NamedTuple):
     projects: list[str]  # the terms that are our own boards and programs
     listen: list[str]  # the hardest terms, which the speech model is told to expect
     heard_as: dict[str, str]  # nickname or mishearing -> the right word
+    programs_as: dict[str, str] = {}  # how a program was misheard before -> the program. It decides the program only, never the text
 
 
 def load_words(people: Iterable[tuple[str, str]]) -> Words:
@@ -82,6 +83,37 @@ def _spellings(term: str) -> str:
 
 def _letters(text: str) -> str:
     return re.sub(r"\W", "", text).lower()
+
+
+def _spoken_program(name: str) -> str:
+    """Match a program like 4U 8CH however it was heard: "4U, eight channel". A shorter name is matched like any other term."""
+    pieces = re.findall(r"\d+|[A-Za-z]+", name)
+    if len(pieces) < 3 or not re.search(r"\d", name):
+        return _spellings(name)  # "plan A, 12 volts" is not A12
+    number = lambda digits: rf"(?:{digits}|{UNITS[int(digits)]})" if int(digits) < len(UNITS) else digits
+    return rf"(?i:{r'[ .,-]*'.join('(?:ch|chan|channels?)' if piece.upper() == 'CH' else number(piece) if piece.isdigit() else piece for piece in pieces)})"
+
+
+def _code(program: str) -> str:
+    """One way to write a program, to compare two: "four U, 8 channel" and 4U 8CH are the same."""
+    return re.sub(r"channels?", "ch", _letters(_plain(program)))
+
+
+def near_programs(heard: str, words: Words) -> list[tuple[float, str]]:
+    """Our programs, the one that sounds most like this first. Digits have to be right, or it counts half: 4U 8CH is not 4U 6CH."""
+    digits = lambda text: re.sub(r"\D", "", _plain(text))
+    spoken = lambda text: _sound(re.sub(r"\d", lambda digit: UNITS[int(digit[0])], _code(text)))  # "four you age channel" is near "four u eight channel"
+    return sorted(((_alike(spoken(heard), spoken(program)) * (1 if digits(heard) == digits(program) else 0.5), program) for program in words.projects), key=lambda one: -one[0])
+
+
+def known_program(heard: str | None, words: Words) -> str | None:
+    """The program of our list that they mean, or nothing if that isn't clear."""
+    codes = {_code(also): program for also, program in words.programs_as.items()} | {_code(program): program for program in words.projects}
+    if not heard or not _code(heard) or _code(heard) in codes:
+        return codes.get(_code(heard or "")) or None
+    near = near_programs(heard, words)
+    spelled_out = heard.isupper()  # "K D T R M" was said letter by letter, so it can be a new one that is almost like QDTRM
+    return near[0][1] if near and near[0][0] >= 0.8 and not spelled_out and (len(near) < 2 or near[1][0] < near[0][0]) else None
 
 
 SOUNDS = [("x", "ks"), ("ph", "f"), ("w", "v"), ("z", "s"), ("ee", "i"), ("oo", "u"), ("y", "i"), ("ch", "+"), ("c", "k"), ("q", "k"), ("+", "c"), ("h", "")]
@@ -155,7 +187,7 @@ def tidy(text: str, words: Words) -> tuple[str, list[str]]:
         return right
 
     known = {heard: (rf"(?i:{re.escape(heard)})", right) for heard, right in words.heard_as.items()}
-    known |= {term: (_spellings(term), term) for term in [*words.terms, *words.names]}
+    known |= {term: (_spellings(term), term) for term in [*words.terms, *words.names]} | {program: (_spoken_program(program), program) for program in words.projects}
     order = sorted(known, key=len, reverse=True)
     exact = re.compile("|".join(f"({known[key][0]})" for key in order) or "(?!)")
     first_names = [name.split()[0] for name in words.names]
@@ -185,7 +217,19 @@ def tidy(text: str, words: Words) -> tuple[str, list[str]]:
         pieces += [names_in(text[end : m.start()]), fix(m[0], known[order[m.lastindex - 1]][1])]
         end = m.end()
     pieces.append(names_in(text[end:]))
-    return "".join(pieces), list(dict.fromkeys(changed))
+
+    def someone(m: re.Match) -> str:
+        """Only a person can follow "assign it to", so less likeness is enough there: "me rah" for Meera. It has to be nearer to one than to all others."""
+        best = [] if {*m["who"].lower().split()} & settled or re.match(_NOBODY, m["who"], re.I) else _closest(m["who"], first_names)
+        clear = best and len(m["who"]) > 3 and best[0][0] >= 0.6 and (len(best) < 2 or best[0][0] - best[1][0] >= 0.15)
+        return m["to"] + (fix(m["who"], best[0][1]) if clear else m["who"])
+
+    text = re.sub(r"(?P<to>\b(?:assign|give)(?:ed)? (?:it |this |that |(?:an? |the |this |that )?(?:sub[- ]?)?(?:ticket|task) )?to )(?P<who>[a-z]+(?: [a-z]+)?)(?=\W*$|[,.?!]| (?:and|with|by|to|he|she|priority)\b)", someone, "".join(pieces), flags=re.I)
+    text = re.sub(r"(?P<to>\b(?:tell|ask) )(?P<who>[a-z]+)(?= to\b)", someone, text, flags=re.I)
+    # "priority of E1", "priority is 1P": letters that rhyme with P. After "priority" it can only be a level
+    level = lambda m: m[1] + fix(m[2], f"P{(re.search('[0-3]', m[2]) or '0')[0]}")
+    text = re.sub(r"(\bpriority(?:'s| level)?(?: (?:is|of|to|as|at|should be|will be|now))*:? )([BCDEGTVZ][ -]?[0-3O]|[0-3] ?P)\b", level, text, flags=re.I)
+    return text, list(dict.fromkeys(changed))
 
 
 # --- speech to text ---------------------------------------------------------
@@ -258,8 +302,9 @@ def transcribe(audio: BinaryIO, words: Words) -> tuple[str, list[str], str]:
         silent = min((segment.no_speech_prob for segment in segments), default=1.0)
         return " ".join(segment.text.strip() for segment in segments)
 
-    likely = {}  # name -> how well something in the note matches it
-    for batch in _batches(words.names):
+    few = len(words.names) <= NAME_HINTS  # then all of them are hints, and listening once is enough
+    likely = {name.split()[0]: 1 for name in words.names} if few else {}  # name -> how well something in the note matches it
+    for batch in [] if few else _batches(words.names):
         for word in set(re.findall(NAME, listen(batch))):
             for score, name in _closest(word, (name.split()[0] for name in words.names)):
                 likely[name] = max(score, likely.get(name, 0))
@@ -336,6 +381,19 @@ def warm_up() -> None:
         log.warning("The writing model (Ollama) isn't answering: %s", error)
 
 
+# "the project is ...", as far as the name goes. A program that "is slow" is software, so a name has a capital or a digit
+_PROGRAM_IS = re.compile(
+    r"\b(?:program|project)(?:['’]s)?(?: name)?(?: is|:)(?: for| called| named)*(?: the)? (?P<name>[\w-]+(?:,? (?!(?:and|with|priority|due|by|on|in|to|for|from|which|that|who|it|is|has|please|high|low|medium|urgent|critical|P ?\d)\b)[\w-]+){0,3})",
+    re.I,
+)
+
+
+def _program_said(said: str, words: Words) -> str | None:
+    """The program they named in so many words, if the model left it out."""
+    names = [m["name"] for m in _PROGRAM_IS.finditer(said) if re.search(r"[A-Z0-9]", m["name"])]
+    return names[-1] if names and names[-1] not in words.terms else None
+
+
 def write_ticket(source: str, words: Words, today: date, speaker: str, before: Ticket | None = None, correction: str = "") -> Ticket:
     """A new ticket from what was said, or `before` with a correction applied to it."""
     said = f"{source}\n{correction}"
@@ -368,6 +426,9 @@ def write_ticket(source: str, words: Words, today: date, speaker: str, before: T
         ticket.project_code = None
     ticket = only_said(f"Correction: {correction}" if before else source, ticket, today, speaker, before)
     ticket = in_their_words(source, ticket, words, today, before, correction)
+    if not ticket.project_code or before and ticket.project_code == before.project_code:
+        ticket.project_code = _program_said(correction if before else source, words) or ticket.project_code
+    ticket.project_code = known_program(ticket.project_code, words) or ticket.project_code
     if before and only_details(correction, words):  # not a word about the work, so its text stays as it is
         days, levels = spoken_dates(correction, today), spoken_priorities(correction) or _levels(correction, MAYBE)
         ticket.title, ticket.details = before.title, before.details
@@ -611,6 +672,26 @@ _EVERY = r"\b(?:all|each|every(?:one|body)?|both)\b(?: (?:one )?of (?:them|these
 _MAIN = rf"\b(?:main|whole|overall|entire|original|parent)\b"
 
 
+# "create a subticket", "can you add two sub-tickets", "it needs a subticket", "a subticket for Meera". Not "the subticket page" or "subticket 2"
+_NOT_ITS = rf"(?! (?:page|list|card|number|button|view|column|feature|screen|tab|count|system)s?\b)(?! (?:\d|(?:{'|'.join(name for name in COUNT if len(name) > 1)})\b))"
+_MORE = rf"(?:an?|one|another|one more|new|next|separate|small|quick|single|more|these|following|different|{_SEVERAL})"
+_ASKS = re.compile(
+    rf"\b(?:(?:create|add|raise|open)\b(?: (?:the|me|us|it|that|this|also|here|under|for|in|to|on|of|ticket|main|please|now|then))*|(?:make|write|log|needs?|want|put)\b(?: (?:me|us|it|also|here|please|now))*)"
+    rf"(?: {_MORE})* {SUBTICKET}\b{_NOT_ITS}"
+    rf"|\b(?:(?:with|as|into) )?(?:an?|another|one(?: more)?|new)(?: {_MORE})* sub[- ]?(?:ticket|task)\b{_NOT_ITS}(?! (?:is|are|was|were|has|have) (?!for\b|to\b|needed|required))"
+    rf"|^{SUBTICKET}\b,? (?:for|to)\b",
+    re.I,
+)
+_LEADS = r"(?:\b(?:(?:give|get) (?:me|us)|hi|hello|hey|ok|okay|so|and|also|but|now|please|kindly|it|for|under|in|on|to|of|that|this|the|can|could|will|would|you|we|i|let's|need|want|should|must|tickets?|main|then|just|is|be|with|program(?:me)?|project)\b[\s,.:;]*)"
+_ABOUT_SUBTICKET = re.compile(rf"\W*(?:(?:and|also|so|now|please|make|set|change|keep|mark|give|for|in|on) )*(?:the|this|that|his|her)(?: (?:new|other|last))? sub[- ]?(?:ticket|task)\b{_NOT_ITS}", re.I)
+_ABOUT_MAIN = re.compile(rf"\W*(?:(?:and|also|but|so|now|please|for|in|on|make|set|change|keep|mark|give|move|leave|update) )*(?:the )?{_MAIN} (?:ticket|task|one|job)\b", re.I)
+_LEAVE_MAIN = re.compile(rf"\b(?:do not|don't|no need to|without)\b[^.]*\b(?:chang|touch|edit|updat)\w*\b[^.]*{_MAIN}|{_MAIN}[^.]*\b(?:stays?|remains?|as it is|the same|unchanged)\b", re.I)
+# "It is critical now", "change the priority to P0": said to a ticket that is there, before they ask for a subticket
+_CHANGES_IT = re.compile(
+    r"\W*(?:(?:and|also|so|now|please|ok|okay) )*(?:(?:it|this|(?:its |the |this )(?:ticket|priority|deadline|due date|title|owner))\b(?:'s)? (?:is|should|must|will|needs?|has|goes)\b"
+    r"|(?:change|set|make|move|give|extend|push|postpone|update|mark|rename|assign|put) (?:it|its|this|the (?:ticket|priority|deadline|due date|title|owner|date))\b)", re.I)
+
+
 class Part(BaseModel):
     """A subticket that is not sent yet."""
 
@@ -651,6 +732,75 @@ def _told(line: str, names: str) -> str:
     return told
 
 
+def _asks(text: str) -> list[re.Match]:
+    """Every place where they ask for a subticket. "Don't make a subticket" and "remove a subticket" are none."""
+    no = rf"(?:{REMOVE}|\b(?:cancel|close|don't|do not|no|not|never|without)\b)(?! forget)(?: \w+){{0,2}} ?$"
+    return [m for m in _ASKS.finditer(text) if not re.search(no, text[: m.start()], re.I)]
+
+
+_many = lambda asked: bool(re.search(rf"s$|\b(?:{_SEVERAL}|these|following|different)\b", asked[0], re.I))
+
+
+def asks_subticket(said: str) -> bool:
+    return any(_asks(sentence) for sentence in _sentences(said))
+
+
+def without_order(said: str, words: Words) -> str:
+    """"Create a ticket for the program Vega to build the GUI" -> "Build the GUI. The program is Vega": the order to the bot is no part of the ticket."""
+    ours, rest = _our_programs(words), said
+    if m := re.match(rf"\W*(?:(?:hi|hello|ok|okay|please|can you|could you|i want you to) )*(?:create|make|raise|open|write|add) (?:an?|the|one)(?: new| main)? ticket (?:for|to|about|under|in) (?:{ours}[\s,]*(?:to |and |for )?(?=\w))?", said, re.I):
+        rest = _capital(said[m.end() :])
+        if m["name"]:
+            rest = f"{rest.rstrip()}{'' if rest.rstrip()[-1:] in tuple('.!?') else '.'} The program is {m['name']}."
+    return rest
+
+
+def before_asking(said: str, words: Words) -> str:
+    """The work they told before they asked for a subticket: that is a ticket of its own."""
+    told = []
+    for line in spoken_lines(said, words):
+        if _asks(line):
+            break
+        told.append(line)
+    return " ".join(line for line in told if _task_words(line, words))
+
+
+def _our_programs(words: Words, more: Iterable[str] = ()) -> str:
+    """Any of our programs, with "for the program" around it."""
+    names = "|".join(_spoken_program(name) for name in sorted({*words.projects, *more}, key=len, reverse=True)) or "(?!)"
+    return rf"(?:the )?(?:program(?:me)? |project )?(?P<name>{names})(?: program(?:me)?| project)?(?!\w)"
+
+
+def program_of_subticket(said: str, words: Words, programs: Iterable[str]) -> str:
+    """The program they name along with the subticket: "a subticket for the program Vega and ticket 18". Not one that its work is about."""
+    at = rf"(?:for|under|in|of|on) {_our_programs(words, programs)}(?=\W*$|[,.]| (?:and|ticket)\b)"
+    for line in _sentences(said):
+        for m in _asks(line):
+            if found := re.match(rf"\W*{at}", line[m.end() :], re.I) or re.fullmatch(rf"\W*(?:{_LEADS})*{at}\W*(?:{_LEADS}|\d+[\s,]*)*", line[: m.start()], re.I):
+                return found["name"]
+    return ""
+
+
+def _without_asking(line: str, words: Words) -> str:
+    """"Can you add a subticket for Meera to test the LDO" -> "Meera to test the LDO"."""
+    ours = _our_programs(words).replace("?P<name>", "?:")
+    for m in reversed(_asks(line)):
+        lead, rest = line[: m.start()], line[m.end() :]
+        lead = "" if re.fullmatch(rf"\W*(?:{_LEADS}|{ours}[\s,.:;]*)*", lead, re.I) or not re.search(r"\w+\W+\w+", lead) else f"{lead.strip(' ,;:')}, "
+        tail = (
+            rf"(?:[\s,.:;?!]+|\b(?:and|also|then|please|now|which is|that is|saying)\b|\b(?:it )?is (?:needed|required)\b"
+            rf"|\b(?:for|under|in|inside|of|to|on|from) (?:(?:the |this |that |my )?(?:same |main )*(?:ticket|task)\b|(?:it|this|that|them)\b(?! \w+ (?:to|should|must)\b))"
+            rf"|(?:\b(?:for|under|in|of|to|on) )?{ours}(?=\W*$|[,.:]| (?:and|for|to|under|with|assign)\b))*(?:\b(?:for|to|with|about)\b\s*)?"
+        )
+        line = lead + re.sub(rf"^{tail}", "", rest, count=1, flags=re.I)
+    return _capital(line.strip(" ,;:")) if re.search(r"\w", line) else ""
+
+
+def _task_words(line: str, words: Words) -> list[str]:
+    """What is left of a line without names, programs, dates, priorities and talk about tickets: the work itself."""
+    return _work(_beyond_details(_without_asking(line, words), words))
+
+
 def may_divide(said: str, words: Words, sent: bool) -> bool:
     """Worth asking the model. A new note must say "subtickets"; on a ticket that is there already, giving work to two people is enough."""
     if re.search(rf"\b{SUBTICKET}\b", said, re.I) or re.search(rf"{_SPLIT_IT}[^.]*\b(?:{_SEVERAL})\b", said, re.I):
@@ -661,9 +811,18 @@ def may_divide(said: str, words: Words, sent: bool) -> bool:
 def spoken_lines(said: str, words: Words) -> list[str]:
     """Sentences, cut again wherever someone else or the next subticket begins. Cutting too often does no harm."""
     start = rf"(?:{_first_names(words)})\b|(?:the |a )?(?:{_ANYNTH}|next|another|one more) (?:one|{_THINGS})\b|(?:the |a )?{_ANYNTH} (?:is|should|must|will)\b|one (?:is )?(?:for|to)\b|(?:a )?{SUBTICKET}\b"
+    start += rf"|(?:(?:make|set|change|keep|mark|give|move|leave|do not|don't|touch|edit|update) )*(?:the )?{_MAIN} (?:ticket|task|one|job)\b"
     cut = re.compile(rf"(?:[,;:]|\b(?:and|then|while|but)\b)[\s,]*(?:(?:and|then|also|while) )*(?={start})", re.I)
-    lines = []
-    for sentence in _sentences(said):
+    lines, sentences = [], []
+    for sentence in _sentences(said):  # speech has few full stops: "... P0 for that ticket create a subticket ..."
+        at = 0
+        for m in _asks(sentence):
+            begins = m.start() - len(re.search(rf"(?:{_LEADS}|,\s*)*$", sentence[at : m.start()], re.I)[0])
+            if len(re.findall(r"\w+", sentence[at:begins])) > 2 and not _many(m):
+                sentences.append(sentence[at:begins])
+                at = begins
+        sentences.append(sentence[at:])
+    for sentence in sentences:
         at = 0
         for m in cut.finditer(sentence):
             if len(re.findall(r"\w+", sentence[at : m.start()])) > 2:
@@ -710,18 +869,25 @@ _HELPS = r"(?:know|help|give|bring|have|get|send|lend|show|tell|explain|join|sup
 _WORKS = re.compile(rf",? (?:(?:should|must|will|has to|needs to) (?!{_HELPS}\b)\w+|(?!(?:{_HELPS}|has|is|was|always|this|his)\b)\w+s)\b", re.I)
 
 
-def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
-    """For each line the number of its subticket, or "all", "main", "talk" or "unclear"."""
+def _sorted(lines: list[str], parts: list[Part], words: Words, there: bool = False) -> list[str]:
+    """For each line the number of its subticket, or "all", "main", "talk" or "unclear". `there`: the ticket itself exists already."""
     known: dict[int, str] = {}
+    asks = [("many" if _many(found[0]) else "one") if (found := _asks(line)) else "" for line in lines]
+    if there and not parts and not any(asks):  # "The subticket is for Meera", when there is none yet
+        asks = ["one" if _ABOUT_SUBTICKET.match(line) else "" for line in lines]
+    empty = [n for n, part in enumerate(parts, 1) if part.ticket.title == NO_TASK]
     for i, line in enumerate(lines):
         only_talk = not re.sub(rf"{_TALK}|{FIELD_WORDS}|{FILLER}|\W|_", "", line, flags=re.I)
+        if re.search(_EVERY, line, re.I) and only_details(re.sub(_EVERY, "it", line, flags=re.I), words):  # "both are high priority"
+            known[i] = "all"
+            continue
         if not parts:
             if only_talk:
                 known[i] = "talk"
-            elif re.match(_NOBODY, line, re.I):  # "someone should prepare the ICD"
+            elif re.match(_NOBODY, line, re.I) or re.match(rf"(?:one|another(?: one)?|next)\b,? (?:is |goes )?(?:for|to)\b", line, re.I):  # "someone should prepare the ICD"
                 known[i] = "new"
             continue
-        if re.match(r"(?:(?:please|also|and) )*(?:add|create|make)\b.*\b(?:for|one|new|another|more)\b", line, re.I) or re.match(r"(?:one more|another)\b", line, re.I):
+        if asks[i] or not _POINTER.search(line) and re.match(r"(?:(?:please|also|and) )*(?:add|create|make)\b.*\b(?:for|one|new|another|more)\b", line, re.I) or re.match(r"(?:one more|another)\b", line, re.I):
             known[i] = "new"
         elif m := _POINTER.search(line):
             said = (m["nth"] or m["n"]).lower()
@@ -729,6 +895,8 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
             known[i] = str(n) if 0 < n <= len(parts) else "unclear"
         elif re.search(_MAIN, line, re.I):
             known[i] = "main"
+        elif len(parts) == 1 and _ABOUT_SUBTICKET.match(line):
+            known[i] = "1"
         elif m := re.match(rf"({_first_names(words)})(?:'s)?\b", line, re.I):  # "Nikhil should test at 300 MHz"
             named = m[1].split()[0].lower()
             theirs = [n for n, part in enumerate(parts, 1) if (part.ticket.owner or "").lower().split()[:1] == [named]]
@@ -741,8 +909,16 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
             shared = [len(about & {*_content(f"{part.ticket.title} {part.ticket.details}")}) for part in parts]
             if max(shared) and shared.count(max(shared)) == 1:
                 known[i] = str(shared.index(max(shared)) + 1)
-    answers = dict(known)
-    if len(known) < len(lines):
+        if i not in known and len(empty) == 1 and _task_words(line, words):  # that one still lacks its work
+            known[i] = str(empty[0])
+    sorted_: dict[int, str] = {}
+
+    def model(i: int) -> str:
+        """The model is asked once, and only if there is a line that the rules leave open."""
+        if i in known:
+            return known[i]
+        if sorted_:
+            return sorted_[i]
         choices = [*map(str, range(1, len(parts) + 1)), "new", "same", "all", "main", "unclear" if parts else "talk"]
         keys = [str(i) for i in range(1, len(lines) + 1)]
         listed = "\n".join(f"{n}. {part.ticket.owner or 'Nobody yet'}: {part.ticket.title}" for n, part in enumerate(parts, 1))
@@ -753,12 +929,15 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
                 {"role": "user", "content": "\n".join(f"Line {key}: {line}" for key, line in zip(keys, lines))},
             ],
         )  # fmt: skip
-        answers = {i: answer for i, answer in enumerate(json.loads(response.json()["message"]["content"]).values())} | known
+        sorted_.update(enumerate(json.loads(response.json()["message"]["content"]).values()))
+        return sorted_[i]
+
+    answers = _asked_for(lines, asks, model, words, there, bool(parts)) if "one" in asks else {i: model(i) for i in range(len(lines))}
     where, at, last, theirs = [], "unclear" if parts else "main", len(parts), {}
     begins = re.compile(rf"(?:(?:after that|also|later|meanwhile|finally),? )*({_first_names(words)})\b", re.I)
     for i, line in enumerate(lines):
         answer = answers[i]
-        if answer == "main" and parts and i not in known:
+        if answer == "main" and parts and i not in known and "one" not in asks:
             answer = "unclear"  # while the list is on the table, the main ticket has to be named
         if answer == "new":
             last += 1
@@ -767,7 +946,7 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
             answer = at
             if (m := begins.match(line)) and re.search(r"\b(?:also|after that|too|as well)\b", line, re.I):
                 answer = theirs.get(m[1].split()[0].lower(), at)  # "after that Nikhil also ...", said while Meera's was the last
-            elif m and not parts and m[1].split()[0].lower() not in theirs and _WORKS.match(line, m.end()):
+            elif m and not parts and "one" not in asks and m[1].split()[0].lower() not in theirs and _WORKS.match(line, m.end()):
                 last += 1
                 answer = str(last)
         if answer.isdigit() and (m := begins.match(_OPENING.sub("", line, count=1))):
@@ -775,7 +954,68 @@ def _sorted(lines: list[str], parts: list[Part], words: Words) -> list[str]:
         if answer.isdigit() or answer in ("main", "unclear"):
             at = answer
         where.append(answer)
+    if there and not parts and any(answer.isdigit() for answer in where):  # what else is said while dividing changes nothing on the ticket itself
+        first = next(i for i, answer in enumerate(where) if answer.isdigit())
+        for i, line in enumerate(lines):
+            if where[i] == "main" and not (_ABOUT_MAIN.match(line) or i < first and _CHANGES_IT.match(line)):
+                where[i] = "all" if about_nobody(line, words) else "unclear"
     return where
+
+
+def _asked_for(lines: list[str], asks: list[str], model: Callable[[int], str], words: Words, there: bool, listed: bool) -> dict[int, str]:
+    """They ask for "a subticket": from there on the note is about that one, and it never spills over to the ticket itself. That one gets only
+    what was said before, or what names it. `there`: the ticket exists already. `listed`: it has a list on the table."""
+    names, ours, answers = _first_names(words), _our_programs(words), {}
+    first = asks.index("one")
+    # "Meera tests it, Anand writes the report, and one more subticket for Rohith": then the first two may be subtickets too
+    more = sum(bool(_task_words(line, words)) for line in lines[:first]) > 1 and any(re.search(r"\b(?:another|more)\b", m[0], re.I) for m in _asks(lines[first]))
+    opened = asked = has_work = False
+    who: set[str] = set()
+    for i, line in enumerate(lines):
+        rest = _without_asking(line, words)
+        people = {name.split()[0].lower() for name in re.findall(rf"\b(?:{names})\b", rest, re.I)}
+        work, nothing = _task_words(line, words), not people and not re.search(r"\w", re.sub(f"{ours}|{_TALK}|{FIELD_WORDS}|{FILLER}|{_AROUND_FIELDS}", "", rest, flags=re.I))
+        begins = re.match(rf"({names})\b(?!')", line, re.I)
+        if asks[i] == "one":
+            answers[i] = "new" if not opened or asked and (who or has_work) else "same"
+            if answers[i] == "new":
+                who, has_work = set(), False
+            opened = asked = True
+        elif asks[i]:
+            answers[i], opened = model(i), False
+            continue
+        elif _LEAVE_MAIN.search(line):
+            answers[i] = "talk"
+            continue
+        elif _ABOUT_MAIN.match(line):
+            answers[i] = "main"
+            continue
+        elif nothing and not there and re.search(ours, line, re.I):  # "The program is Orion": all of it has that program
+            answers[i] = "main"
+            continue
+        elif nothing or re.match(r"\W*(?:thanks|thank you)\b[^.]{0,20}\W*$", line, re.I):
+            answers[i] = "talk"
+            continue
+        elif not opened and (listed or more and not there):
+            answers[i] = model(i)
+            continue
+        elif not opened and (not there or _CHANGES_IT.match(line)):
+            answers[i] = "main"
+            continue
+        elif not opened:  # "For ATLAS-18, priority P1, create a subticket": theirs is the subticket
+            answers[i], opened = "new", True
+        elif re.search(_EVERY, line, re.I) or listed and _POINTER.search(line):
+            answers[i] = model(i)
+            continue
+        elif re.match(rf"(?:(?:please|also|and|create|make|add) )*(?:one(?: more)?|another(?: one)?|next|(?:the )?{_ANYNTH}(?: one)?)\b,? (?:is |goes )?(?:for|to)\b", line, re.I):
+            answers[i], who, has_work = "new", set(), False
+        elif begins and (who or has_work) and begins[1].split()[0].lower() not in who and (_WORKS.match(line, begins.end()) or model(i) == "new"):
+            answers[i], who, has_work = "new", set(), False  # someone else's work
+        else:
+            answers[i] = "same"
+        who |= people
+        has_work = has_work or bool(work)
+    return answers
 
 
 def _work(line: str) -> list[str]:
@@ -786,6 +1026,15 @@ def still_open(lines: list[str], parts: list[Part]) -> list[str]:
     """Lines that fitted nowhere and that no subticket covers now either."""
     covered = " ".join(f"{part.ticket.title} {part.ticket.details}" for part in parts)
     return [line for line in lines if len(_unsaid(_work(line), covered)) > 1]
+
+
+def _as_it(line: str, words: Words) -> str:
+    """What is said about "the subticket", as its engineer would hear it: "Assign the subticket to Meera and tell her to test it" -> "Meera, test it"."""
+    line = re.sub(rf"\b(?:the |this |that )?sub[- ]?(?:ticket|task)(?:'s)?(?= (?:priority|deadline|due|date|owner|title)\b)", "the", line, flags=re.I)
+    line = re.sub(rf"\b(?:the|this|that) (?:new )?sub[- ]?(?:ticket|task)\b{_NOT_ITS}", "it", line, flags=re.I)
+    names = _first_names(words)
+    line = re.sub(rf"\b(?:assign|give) (?:it |this |that )?to ({names})(?:,? and|,)? (?:tell|ask) (?:him|her|them|\1) to ", r"\1, ", line, flags=re.I)
+    return re.sub(rf"^(?:tell|ask) ({names}) to ", r"\1, ", line, flags=re.I)
 
 
 def _for_each(line: str) -> str:
@@ -800,25 +1049,34 @@ def divide(said: str, words: Words, today: date, speaker: str, before: list[Part
     """What was said, taken apart: the ticket itself and its subtickets. `before`: those on the table, which this may change.
     `sent`: the ticket itself is there already. Without parts, nothing was to be divided."""
     lines = spoken_lines(said, words)
-    where = _sorted(lines, before, words)
+    where = _sorted(lines, before, words, sent)
     told = lambda at: [line for line, answer in zip(lines, where) if answer == at]
     everyone = told("all")
     parts, numbers = [], sorted({int(answer) for answer in where if answer.isdigit()} | set(range(1, len(before) + 1)))
 
     def written(own: list[str], old: Part | None = None) -> Part:
         shared = [_for_each(line) for line in everyone]
+        own = [line for said in own if (line := _without_asking(said, words))]
+        if old and old.ticket.title == NO_TASK and any(_task_words(line, words) for line in own):  # now they say what it is
+            new = written([_POINTER.sub("it", line) for line in own])
+            kept = {name: getattr(old.ticket, name) for name in ("owner", "priority", "due_date") if not getattr(new.ticket, name)}
+            return new.model_copy(update={"said": f"{old.said}\nCorrection: {new.said}", "ticket": new.ticket.model_copy(update=kept)})
+        if not own and not old:
+            return Part(said=" ".join(everyone), ticket=Ticket(title=NO_TASK, details="", owner=None, project_code=None, priority=None, due_date=None))
         if old:
             own = [_capital(_POINTER.sub("it", line)) for line in own]
             correction = " ".join([*own, *shared])
             ticket = write_ticket(f"{old.ticket.title}. {old.ticket.details}", words, today, speaker, old.ticket, correction)
             missing, invented = edit_gaps(old.ticket, correction, ticket, words)
             return Part(said=f"{old.said}\nCorrection: {correction}", ticket=ticket, missing=missing, invented=invented)
-        clear = [_told(_capital(_OPENING.sub("", line, count=1)) or line, _first_names(words)) for line in own]
+        clear = [_told(_capital(_as_it(_OPENING.sub("", line, count=1), words)) or line, _first_names(words)) for line in own]
         clear[0] = _capital(re.sub(rf"^{_NOBODY},? ", "", clear[0], flags=re.I))
         source = " ".join([*clear, *shared])
         ticket = write_ticket(source, words, today, speaker)
         if not ticket.owner and (named := re.match(rf"({_first_names(words)})\b(?!'s)", clear[0], re.I)):
             ticket.owner = named[1]  # the line starts with who does it
+        if only_details(source, words):  # who and when, but not what
+            return Part(said=" ".join([*own, *everyone]), ticket=ticket.model_copy(update={"title": NO_TASK, "details": ""}))
         missing, invented = find_gaps(source, ticket, words)
         return Part(said=" ".join([*own, *everyone]), ticket=ticket, missing=missing, invented=invented)
 
@@ -829,18 +1087,19 @@ def divide(said: str, words: Words, today: date, speaker: str, before: list[Part
             continue
         parts.append(old if old and not own and not everyone else written(own, old))
     main = " ".join(told("main"))
-    if before:  # "The main ticket is due Friday" -> "It is due Friday"
+    if before or sent:  # "The main ticket is due Friday" -> "It is due Friday"
         main = re.sub(rf"^(?:(?:for|in|on|and|also) )*(?:the )?{_MAIN}(?: (?:ticket|task|one|job))?(?:'s)?(?: ?[,:] ?)", "", main, flags=re.I)
         main = _capital(re.sub(rf"\b(?:the )?{_MAIN} (?:ticket|task|one|job)\b", "it", main, flags=re.I))
-    else:
-        main = re.sub(r"\s+([.,])", r"\1", _ASKED.sub("", main)) if parts else ""
-        main = _capital(re.sub(r"^(?:please )?(?:create|make|raise|open|write) (?:an?|the|one)(?: new| main)? ticket (?:for|to|about) ", "", main, flags=re.I))
+    if not before:
+        main = without_order(re.sub(r"\s+([.,])", r"\1", _ASKED.sub("", main)), words) if parts else ""
         named = {part.ticket.owner for part in parts} - {None}
         plain = not re.search(rf"\b{SUBTICKET}\b|{_SPLIT_IT}", said, re.I)
         # "give it to Meera, Nikhil is on leave" names two people and divides nothing
+        if sent and not parts and asks_subticket(said):  # who does what is not clear. The ticket itself is not what they mean
+            return Divided("", [], lines)
         if not main and len(parts) == 1 and not sent or plain and (len(named) < 2 or any(part.ticket.title == NO_TASK for part in parts)):
             return Divided(said, [], [])
-    unclear = told("unclear") + [line for line in told("talk") if len(_work(line)) > 1]
+    unclear = told("unclear") + [line for line in told("talk") if len(_task_words(line, words)) > 1]
     return Divided(main if parts or before else said, parts, unclear)
 
 
@@ -1030,8 +1289,8 @@ UNKNOWN_PROGRAM = re.compile(
     r"|\b(?!(?:The|This|That|My|Our|Your|And|For|Its?)\b)(?P<b>[A-Z][\w-]+)(?= (?:[Pp]rogram(?:me)?|[Pp]roject)\b)|^\W*(?P<c>[A-Z][A-Z0-9-]{2,})(?=,)")
 
 
-def only_details(said: str, words: Words, programs: Iterable[str] = ()) -> bool:
-    """They named a person, a program, a priority or a date, and no work: "high priority, for Meera, by Friday"."""
+def _beyond_details(said: str, words: Words, programs: Iterable[str] = ()) -> str:
+    """What was said without the person, the program, the priority and the date in it."""
     names = "|".join(map(_spellings, sorted({*programs, *words.projects}, key=len, reverse=True))) or "(?!)"
     left = re.sub(rf"\b(?:{_first_names(words)})(?:['’]s)?\b|(?<!\w)(?:{names})(?!\w)", " ", said, flags=re.I)
     if program := UNKNOWN_PROGRAM.search(left):
@@ -1039,6 +1298,12 @@ def only_details(said: str, words: Words, programs: Iterable[str] = ()) -> bool:
     over = re.sub(rf"\b(?:yesterday|(?:last|past) (?:{_DAY}|week|month))\b|(?<=\w)['’]s\b", " ", left, flags=re.I)  # a date that is over is one too
     left = re.sub(rf"\b(?:{_COUNT}) (?:more |extra )?(?=(?:days?|weeks?|months?)\b)", " ", DATE_PHRASES.sub(" ", over), flags=re.I)
     left = re.sub("|".join([*map(_spoken_as, PRIORITIES), rf"\b(?:{_ANY_LEVEL})\b(?! (?:side|speed|voltage|current|power|frequency|pass|level)\b)"]), " ", left, flags=re.I)
+    return left
+
+
+def only_details(said: str, words: Words, programs: Iterable[str] = ()) -> bool:
+    """They named a person, a program, a priority or a date, and no work: "high priority, for Meera, by Friday"."""
+    left = _beyond_details(said, words, programs)
     return left != said and not re.search(r"\w", re.sub(f"{_AROUND_FIELDS}|{FIELD_WORDS}|{FILLER}", "", left, flags=re.I))
 
 
@@ -1063,7 +1328,9 @@ def about_nobody(said: str, words: Words, programs: Iterable[str] = ()) -> bool:
 
 
 def _only_fields(said: str, ticket: Ticket, today: date) -> bool:
-    """True if nothing is left of it but the ticket's own owner, priority and due date."""
+    """True if nothing is left of it but the ticket's own owner, program, priority and due date."""
+    if ticket.project_code:
+        said = re.sub(rf"\b(?:program(?:me)?|project)(?:['’]s)?(?: name)?\b|(?<!\w){_spoken_program(ticket.project_code)}(?!\w)", "", said, flags=re.I)
     for name in (ticket.owner or "").split():
         said = re.sub(rf"\b{re.escape(name)}\b", "", said, flags=re.I)
     if ticket.priority:
@@ -1135,7 +1402,9 @@ def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], lis
         heard = re.sub(rf"\b({due:%B}) {due.day}\b", r"\1", heard)
         heard = re.sub(r"\bin (?:\w+) (?:days?|weeks?|months?)\b", "", heard)
 
-    numbers_heard, numbers_written = _numbers(heard), _numbers(whole)
+    also = " ".join(also for also, program in words.programs_as.items() if program == ticket.project_code)  # said, and in the program field
+    is_program = lambda word: ticket.project_code and (_has(also, word, any_case=True) or known_program(word, words) == ticket.project_code)
+    numbers_heard, numbers_written = _numbers(heard), _numbers(f"{whole} {also}")
     missing = [shown for key, shown in numbers_heard.items() if key not in numbers_written]
     values_heard, values_written = _values(source), _values(written)
     missing += [shown for key, (number, shown) in values_heard.items() if key not in values_written and _numbers(number).keys() <= numbers_written.keys()]
@@ -1154,7 +1423,7 @@ def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], lis
             expected += ["today", "tomorrow", "tonight"]
 
     for word in dict.fromkeys(expected):
-        if word != "OK" and _has(heard, word) and not _has(whole, word):
+        if word != "OK" and _has(heard, word) and not _has(whole, word) and not is_program(word):
             missing.append(word)
     count = lambda pattern, text: len(re.findall(pattern, text.replace("’", "'"), re.I))
     if count(NOT, re.sub(rf"{NO_HURRY}|(?<![\w,] )\bno,", "", heard, flags=re.I)) > count(NOT_IN_TICKET, written):
@@ -1162,6 +1431,8 @@ def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], lis
     in_ticket = f"{whole}\n{ticket.title}"
     for part in (part for sentence in sentences for part in _clauses(sentence)):
         plain = MEASURE.sub(" ", _plain(DATE_PHRASES.sub("", part)))  # dates and numbers are checked above
+        if ticket.project_code:
+            plain = re.sub(r"\b(?:program(?:me)?|project)(?:['’]s)?(?: name)?\b", "", plain, flags=re.I)
         meant = _content(re.sub(f"{FIELD_WORDS}|{FILLER}", "", plain, flags=re.I))
         if meant and not any(_has(part, lost) for lost in missing) and len(_unsaid(meant, in_ticket)) >= len(meant) / 2:
             missing.append(f"“{part.strip(' ,.')}”")
