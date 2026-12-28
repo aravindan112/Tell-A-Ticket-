@@ -969,6 +969,21 @@ def test_cancelled_subtickets_do_not_count(office):
     assert move(office, "Lata", main, "done").status_code == 200
 
 
+def test_an_engineer_cannot_change_the_subtickets_of_others_through_their_own_ticket(office):
+    ben, own = who(office, "Ben"), raise_it(office, "Ben", "Ben")
+    change = lambda by=ben["name"], **more: browser(office, by).put(f"/api/ticket/{own}", json=FIELDS | {"owner": ben["id"]} | more).status_code
+    his = raise_it(office, "Lata", "Ben", parent=own)
+    assert change(project="Orion") == 200 and store.number(store.get(office, his)) == f"ORION-{his}"  # only his own work changes
+    part = raise_it(office, "Lata", "Chitra", parent=own)
+    before = [tuple(store.get(office, one)) for one in (own, his, part)]
+    answer = move(office, "Ben", own, "cancelled")
+    assert answer.status_code == 409 and "Ask an admin" in answer.text and change(project="K7") == 409
+    assert [tuple(store.get(office, one)) for one in (own, his, part)] == before
+    assert change(project="Orion", title="Write the whole DMA driver") == 200  # the words of his ticket are still his
+    assert change("Lata") == 200 and store.number(store.get(office, part)) == f"K7-{part}"
+    assert move(office, "Lata", part, "cancelled").status_code == 200 == move(office, "Ben", own, "cancelled").status_code
+
+
 def test_cancelling_the_main_ticket_stops_the_work_on_its_parts(office):
     main, first, second = split(office, "Ben", "Chitra")
     move(office, "Ben", first, "done")

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import socket
 import time
 from collections import defaultdict
@@ -1301,7 +1302,7 @@ def test_stranger_waits_for_an_admin_and_gets_in_only_when_approved(chat):
     assert "not registered" in chat.to(STRANGER)[-1]
     chat.knock("/start")
     chat.knock("/start")
-    assert [t for t in chat.to(LEAD) if "Asha R (@asha) wants to use the bot" in t] and len(chat.to(LEAD)) == 1  # told once
+    assert [t for t in chat.to(LEAD) if "“Asha R” (@asha) wants to use the bot" in t] and len(chat.to(LEAD)) == 1  # told once
     assert store.by_telegram(chat.db, STRANGER) is None
     store.approve(chat.db, STRANGER, store.add_person(chat.db, "Asha R"))
     chat.deliver()
@@ -2256,7 +2257,21 @@ def test_admins_hear_who_used_a_join_link(chat):
 
 def test_a_strangers_rude_name_is_not_shown(chat):
     chat.knock("/start", name="Fuck You")
-    assert "Someone (name hidden) wants to use the bot" in chat.last(LEAD).text
+    assert "“Someone (name hidden)” wants to use the bot" in chat.last(LEAD).text
+
+
+@pytest.mark.parametrize("program", ["<a href=evil.example>Sign in</a>", "A<B", "<5V", "R&D"])
+@pytest.mark.parametrize("page", [None, "https://t.me/some_bot?startapp=1"])
+def test_a_program_name_is_never_read_as_formatting(sent, monkeypatch, program, page):
+    """It would put somebody's link in the bot's own message, or Telegram would refuse the message and the ticket never arrive."""
+    monkeypatch.setattr(bot.web, "ticket_page", lambda ticket_id: page)
+    [ticket_id] = [row["id"] for row in sent.db.execute("SELECT id FROM tickets")]
+    after = bot.tk.Ticket.model_validate_json(store.get(sent.db, ticket_id)["ticket"]).model_copy(update={"project_code": program})
+    store.edit(sent.db, ticket_id, after, store.by_telegram(sent.db, LEAD)["id"], owner=store.by_telegram(sent.db, MEERA))
+    for person in (LEAD, MEERA):
+        text = bot.card_for(sent.context, ticket_id, store.by_telegram(sent.db, person))[0]
+        assert bot.esc(program.upper()) in text
+        assert set(re.findall("<.*?>", text)) <= {"<b>", "</b>", "<blockquote expandable>", "</blockquote>", f'<a href="{page}">', "</a>"}
 
 
 def test_the_bot_restarts_itself_only_when_it_hangs(monkeypatch):

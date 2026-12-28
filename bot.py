@@ -272,7 +272,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     first = clip(latest(db, row, viewer, lines), 600) if lines else ""
     number, page = f"Ticket {store.number(row)}", web.ticket_page(ticket_id)
     title = f"{number}: {clip(t.title, 200)}"
-    linked = f'<a href="{page}">{number}</a>' if page else number
+    linked = f'<a href="{page}">{esc(number)}</a>' if page else esc(number)
     head = f"{esc(first)}\n<b>{linked}{esc(title.removeprefix(number))}</b>".lstrip()
     mine = row["owner_id"] == viewer["id"]
     if row["status"] not in store.OPEN:

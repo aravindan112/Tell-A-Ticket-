@@ -276,7 +276,7 @@ def ask_to_join(db: sqlite3.Connection, telegram_id: int, name: str, username: s
     # when the whole company joins in one morning, the admins get one message and not fifty
     if new and (not waiting or latest < (datetime.now(IST) - timedelta(hours=1)).isoformat(timespec="seconds")):
         for admin in db.execute(f"SELECT id FROM people WHERE active AND role IN {FULL}").fetchall():
-            tell(db, admin["id"], None, 0, f"{name}{f' (@{username})' if username else ''} wants to use the bot. Approve or decline on the Team page. Anyone else who asks shows up there too.")
+            tell(db, admin["id"], None, 0, f"“{name}”{f' (@{username})' if username else ''} wants to use the bot. Approve or decline on the Team page. Anyone else who asks shows up there too.")
 
 
 @whole
@@ -653,6 +653,15 @@ def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) 
     tell(db, owner["id"], ticket_id, by)
 
 
+def _parts_of_others(db: sqlite3.Connection, ticket_id: int, by: int) -> None:
+    """An engineer's own ticket can be split by an admin. What happens to it then happens to other people's work, so it is no longer theirs to cancel or rename."""
+    someone = person(db, by)
+    if someone and not may_raise(someone) and db.execute(
+        "SELECT 1 FROM tickets WHERE parent_id = ? AND status NOT IN ('draft', 'cancelled') AND owner_id IS NOT ?", (ticket_id, by)
+    ).fetchone():
+        raise NotAllowed("Others work on subtickets of this ticket. Ask an admin to change that.")
+
+
 @whole
 def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, reason: str | None = None, quiet: bool = False) -> bool:
     row = get(db, ticket_id)
@@ -669,6 +678,7 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     main = get(db, row["parent_id"])
     _main_follows(db, row, status, by)
     if status == "cancelled":
+        _parts_of_others(db, ticket_id, by)
         update(db, ticket_id, revision=None)  # saving a half-made change would bring it back
     started = row["started_at"] or (now() if status == "in_progress" else None)
     update(db, ticket_id, status=status, blocked_reason=reason, started_at=started, done_at=now() if status == "done" else None)
@@ -756,6 +766,8 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
     different = changes(before, after)
     if different and row["status"] == "cancelled" and not moved:
         raise NotAllowed(f"Ticket {number(row)} was cancelled. Reopen it first.")
+    if after.project_code != before.project_code:
+        _parts_of_others(db, ticket_id, by)
     if different:
         # what was typed or said joins the record, so later checks don't call it invented
         source = f"{row['source']}\nCorrection: {said or f'{after.title}. {after.details}'}"

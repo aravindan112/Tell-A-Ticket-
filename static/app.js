@@ -146,7 +146,7 @@ const dueChip = (ticket) => ticket.due && h("span.chip.when", { class: isLate(ti
 function place() {
   const [view, query] = location.hash.slice(2).split("?");
   const filters = Object.fromEntries(new URLSearchParams(query));
-  const allowed = VIEWS[view] && (!data || mayOpen(view));
+  const allowed = Object.hasOwn(VIEWS, view) && (!data || mayOpen(view));
   return { view: allowed ? view : "overview", ...filters };
 }
 
@@ -1302,6 +1302,7 @@ function renew() {
 
 function show(latest) {
   const first = !data;
+  if (data && (data.me.id !== latest.me.id || data.me.role !== latest.me.role)) return location.reload(); // other tickets are theirs to see now, so nothing of before may stay
   data = latest;
   built ??= data.build;
   if (renew()) return;
