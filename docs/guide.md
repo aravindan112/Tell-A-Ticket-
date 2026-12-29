@@ -20,7 +20,7 @@ The details behind the [README](../README.md).
 
 **Divide a ticket.** An admin taps **Edit** under it and says who does what: "Meera tests the FIFO at 250 MHz, Rohith writes the UART driver, that one is critical." The bot answers with one numbered list of subtickets, each with its engineer and how much they have open. Correct it by its line ("the second one is for Ravi"), or say "the main ticket is critical", then send them all with one tap. They get the main ticket's priority unless you say another, and nobody hears of them before that tap. Each engineer gets an ordinary ticket. In a new note, say "subtickets" and the main ticket and its subtickets are made together. A line that fits no subticket is shown with ⚠️, not dropped.
 
-**Work that came without a ticket.** An engineer who is told directly to do something says or types "new ticket, Ravi asked me to check the clock", or taps **New ticket** on the dashboard. It goes on their own list and nobody is messaged. Admins and project managers see it marked **Self-added**, can filter for these, and it is in the admins' recap.
+**Work that came without a ticket.** An engineer who is told directly to do something says or types "new ticket, Ravi asked me to check the clock", or taps **New ticket** on the dashboard. It goes on their own list and nobody is messaged. Admins see it marked **Self-added**, can filter for these, and it is in their recap.
 
 **Do a ticket.** Tap how far it is under the ticket, or say it: "12 is done" or "ORION 12 is done", or reply to the ticket with "this is done". For **Blocked** the bot asks what you are waiting for. To ask something, reply to the message by text, voice, photo or file.
 
@@ -71,7 +71,7 @@ The bot writes by itself three times on a working day, and only to people it has
 
 The order is: late, due today, P0, blocked, in progress, new, and the rest by priority and due date. A main ticket that waits for its parts is left out. So a new ticket is in the list from the first day, and nobody is reminded of all their tickets at once.
 
-![The messages an admin, a project manager and an engineer get](images/telegram.png)
+![The messages a super admin, an admin, a project manager and an engineer get](images/telegram.png)
 
 `/today` and `/recap` give the same at any time. A super admin sees and changes the times with `/reminders`:
 

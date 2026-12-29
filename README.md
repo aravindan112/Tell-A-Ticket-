@@ -29,7 +29,7 @@ Speech recognition and ticket writing run on the team's own PC. No cloud AI is u
 | **Workload** | **Four colours, light or dark** |
 | ![Each person's open, overdue, blocked and finished tickets](docs/images/workload.png) | ![The overview in green, yellow, blue and cyan](docs/images/colours.png) |
 
-![The start page on a phone for an admin, a project manager and an engineer](docs/images/phone.png)
+![The start page on a phone for a super admin, an admin, a project manager and an engineer](docs/images/phone.png)
 
 ## Who can do what
 
