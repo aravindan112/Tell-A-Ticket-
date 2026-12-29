@@ -491,7 +491,7 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
         checks.append(program)
     offered = [[(clip(name, 24, "…"), f"program:{ticket_id}:{name}") for name in programs]] if programs else []
     if own:
-        checks.append("It goes on your own list. Admins and project managers can see there that you added it yourself.")
+        checks.append("It goes on your own list. Admins can see there that you added it yourself.")
     elif owner and (is_draft or moved and not refused):
         checks.append("The main ticket stays with you, as you named nobody for it." if parts and not t.owner else workload(db, owner))
     if parts and t.priority:
