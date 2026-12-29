@@ -1,10 +1,65 @@
 """What counts as saying how far a ticket is, and what must be left alone."""
 
+from datetime import date
+
 import pytest
 
-from moves import asks_new, said, without_opening
+import moves
+from moves import asks_new, by_title, said, without_opening
 
 # said => status [numbers] <how they named it> [what else they said], ! for an order to the bot. "-" is: not about that, or not clear
+WEDNESDAY = date(2026, 12, 23)
+
+
+@pytest.mark.parametrize(("words", "who", "first", "last"), [
+    ("I'm on leave tomorrow", "", "12-24", "12-24"),
+    ("I am away from 2 to 5 January", "", "01-02", "01-05"),
+    ("on leave till Friday", "", "12-23", "12-25"),
+    ("I'm on leave till Friday", "", "12-23", "12-25"),
+    ("Hi, I’ll be on leave from Monday to Wednesday. Thank you", "", "12-28", "12-30"),
+    ("Ravi is on leave from Monday to Wednesday", "Ravi", "12-28", "12-30"),
+    ("Ravi Menon will be away on 5 January, please", "Ravi Menon", "01-05", "01-05"),
+    ("Tomorrow I am on sick leave", "", "12-24", "12-24"),
+    ("I'm on holiday from Friday to Monday", "", "12-25", "12-28"),
+    ("I'm away today and tomorrow", "", "12-23", "12-24"),
+    ("I will be on leave Dec 28 - Jan 2", "", "12-28", "01-02"),
+    ("I'm on leave 28-31 December", "", "12-28", "12-31"),
+    ("I'm on leave from 28th December to 3rd", "", "12-28", "01-03"),
+    ("I'm away from 30 to 2 January", "", "12-30", "01-02"),
+    ("im on leave on Friday", "", "12-25", "12-25"),
+])  # fmt: skip
+def test_leave_said_in_plain_words(words, who, first, last):
+    said = moves.leave(words, WEDNESDAY)
+    day = lambda text: date(2027 if text < "12" else 2026, int(text[:2]), int(text[3:]))
+    assert (said.who, said.first, said.last, said.back) == (who, day(first), day(last), False)
+
+
+@pytest.mark.parametrize("words", [
+    "I'm on leave", "I am away", "I'm on leave from Monday", "I'm on leave next week", "I'm away for two days", "I'm on leave from 2 to 5", "I'm away till the end of the month",
+    "I'm on leave tomorrow afternoon", "I'm on leave from Friday to 2/1", "I'm away till 5", "I am away until 2",
+])  # fmt: skip
+def test_leave_without_a_clear_end_is_asked_about(words):
+    said = moves.leave(words, WEDNESDAY)
+    assert said and said.last is None and not said.back
+
+
+@pytest.mark.parametrize("words", [
+    "Ravi is on leave, Meera please take K7-15", "Ravi is on leave tomorrow, give K7-15 to Meera", "I'm on leave tomorrow. Please finish the report", "I'm away at the vendor till Friday",
+    "I'm away from my desk", "Is Ravi on leave tomorrow?", "I'm not on leave tomorrow", "I'm on leave tomorrow because of the fever", "The board is on leave till Friday and nobody can test it",
+    "Send the leave form by Friday", "Ravi was on leave yesterday", "I am back to testing the board", "15 is done", "Ravi is back with the board", "New ticket, Ravi is on leave tomorrow so check pin 14",
+    "Meera and Ravi are on leave tomorrow", "I'm on it", "away", "Ravi is on leave tomorrow but will join the call", "Put it on leave",
+    "on Friday", "I'm on Friday", "Ravi is on the 5th", "I'm on it till Friday", "Ravi is going on Monday",
+])  # fmt: skip
+def test_near_misses_are_not_leave(words):
+    assert moves.leave(words, WEDNESDAY) is None
+
+
+@pytest.mark.parametrize(("words", "who"), [("I'm back", ""), ("Hello, I am back from leave.", ""), ("Ravi is back", "Ravi"), ("I'm back at work", "")])
+def test_back_at_work(words, who):
+    said = moves.leave(words, WEDNESDAY)
+    assert said.back and said.who == who
+
+
 CASES = """
 Move ticket no. 15 to in progress => in_progress [15] !
 Move ticket number 15 to In Progress. => in_progress [15] !
@@ -100,6 +155,27 @@ Vega 15 is done => -
 """
 
 
+TITLES = {1: "Run the loopback test", 2: "Update the register map"}
+
+
+@pytest.mark.parametrize(("words", "found"), [
+    ("loopback test is done", (1, "done", "")),
+    ("I finished the loopback test", (1, "done", "")),
+    ("I am stuck on the register map, no access", (2, "blocked", "No access")),
+    ("I started the register map", (2, "in_progress", "")),
+    ("the test is done", None),  # one word of a longer title
+    ("loopback test is done but the DMA fails", None),
+    ("is the loopback test done?", None),
+    ("the loopback test report is done", None),
+    ("I am blocked, waiting for the loopback test", None),  # that is what they wait for
+    ("need two more days for the register map", None),
+    ("loopback test is done and the register map is done", None),
+])  # fmt: skip
+def test_a_title_names_a_ticket_only_when_the_status_is_clearly_said_of_it(words, found):
+    got = by_title(words, TITLES)
+    assert (got and (got[0], got[1].status, got[1].note)) == found
+
+
 @pytest.mark.parametrize("line", NAMED.strip().splitlines())
 def test_a_ticket_can_be_named_with_its_program(line):
     words, expected = line.split(" => ")
@@ -146,3 +222,11 @@ def test_only_someone_who_says_so_gets_a_new_ticket(words, new):
 ])  # fmt: skip
 def test_the_opening_is_no_part_of_the_ticket(words, left):
     assert without_opening(words) == left
+
+
+@pytest.mark.parametrize(("words", "asks"), [
+    ("Delete it", True), ("please cancel this ticket", True), ("Can you remove it, it was a mistake", True), ("Delete it because the board is wrong.", True), ("Withdraw that ticket please", True), ("ok, delete the ticket it", True),
+    ("Delete", False), ("Delete the old logs", False), ("Remove it from the board and test again", False), ("Cancel this order with the vendor", False), ("Don't delete it", False), ("Did you delete it?", False),
+])  # fmt: skip
+def test_what_asks_to_delete_a_ticket(words, asks):
+    assert bool(moves.ASKS_DELETE.fullmatch(words)) is asks

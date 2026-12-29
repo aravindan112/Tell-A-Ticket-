@@ -13,12 +13,13 @@ import re
 import secrets
 import socket
 import sqlite3
+import threading
 import time
 import zlib
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import parse_qsl, quote
 
 import uvicorn
@@ -28,7 +29,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, URLSafeTimedSerializer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect
 from uvicorn.protocols.http.auto import AutoHTTPProtocol
@@ -36,7 +37,7 @@ from uvicorn.protocols.http.auto import AutoHTTPProtocol
 import daily
 import guard
 import store
-from ticket import IST, Ticket, _code
+from ticket import IST, Ticket, _code, one_line
 
 PORT = 8000
 LINK_SECONDS = 10 * 60
@@ -46,7 +47,8 @@ MAX_FILE = 25_000_000
 UPLOAD_SECONDS = 5 * 60  # the largest file over a slow phone connection
 OLD_DAYS = 60  # more than the eight weeks the chart shows
 CHANGES_A_MINUTE = 35  # by one person. Fewer than the 40 the server handles at once, so nobody can keep it busy alone
-AT_ONCE = {"news": 12, "file": 5}  # by one person: pages waiting for news, and files on their way. Nobody can take every place
+# by one person: pages waiting for news, files on their way, and texts the writing model is checking. Nobody can take every place
+AT_ONCE = {"news": 12, "file": 5, "check": 2}
 MAX_BODY = 262_144  # everything except files is a form
 STRANGERS_SENDING = 100  # at once. More than this is somebody filling the server with half-sent sign-ins. A real one is tiny and arrives whole
 OPEN_AT_ONCE = 450  # connections. Windows can wait for 512, and one more would stop the dashboard
@@ -197,18 +199,21 @@ def signed_in(request: Request, db=Depends(database)):
 
 
 _busy = Counter()
+_counting = threading.Lock()  # places are also taken from the server's threads
 
 
 @contextmanager
 def _place(person_id: int, what: str):
-    """Only for async code, which runs one step at a time."""
-    if _busy[person_id, what] >= AT_ONCE[what]:
-        raise HTTPException(429, "That's a lot at once. Please wait a moment.")
-    _busy[person_id, what] += 1
+    """Turned away at once when theirs are all taken: waiting for one would keep a thread that other people's pages need."""
+    with _counting:
+        if _busy[person_id, what] >= AT_ONCE[what]:
+            raise HTTPException(429, "That's a lot at once. Please wait a moment.")
+        _busy[person_id, what] += 1
     try:
         yield
     finally:
-        _busy[person_id, what] -= 1
+        with _counting:
+            _busy[person_id, what] -= 1
 
 
 def super_admin(viewer=Depends(signed_in)):
@@ -323,7 +328,7 @@ OLD = f"(status IN ('done', 'cancelled') AND coalesce(done_at, updated_at, creat
 
 
 def _visible(db, viewer, which: str = "1", *values) -> list:
-    # a cancelled ticket stays, so it can be reopened; a draft that was dropped before sending never was one
+    # a deleted ticket stays, so it can be brought back; a draft that was dropped before sending never was one
     was_sent = "(assigned_at IS NOT NULL OR EXISTS (SELECT 1 FROM history WHERE ticket_id = tickets.id AND kind = 'raised'))"
     shown = f"status != 'draft' AND ticket != '' AND (status != 'cancelled' OR {was_sent})"
     return db.execute(f"SELECT * FROM tickets WHERE {shown} AND {store.sees(viewer, reading=True)} AND {which}", values).fetchall()
@@ -334,7 +339,8 @@ def _cards(db, viewer, rows: list) -> list[dict]:
     parts, engineers, mine, runs = store.progress(db), store.engineers(db), _own(db, viewer), _run_by(db, viewer)
     team = {row[0] for row in db.execute(f"SELECT id FROM tickets WHERE {store.sees(viewer)}")} if viewer["role"] == "admin" else set()
     seen = {row["id"]: store.number(row) for row in db.execute(f"SELECT id, ticket FROM tickets WHERE id IN (SELECT parent_id FROM tickets WHERE parent_id IS NOT NULL) AND {store.sees(viewer, reading=True)}")}
-    cards = [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "main": seen.get(row["parent_id"]), "parts": parts.get(row["id"]), "self": store.self_added(row, engineers),
+    today = datetime.now(IST).date()
+    cards = [_card(row) | {"stuck": daily.blocked_days(db, row, today), "parent": row["parent_id"] if row["parent_id"] in seen else None, "main": seen.get(row["parent_id"]), "parts": parts.get(row["id"]), "self": store.self_added(row, engineers),
              "mine": row["id"] in mine or row["parent_id"] in mine, "runs": runs is None or row["id"] in runs} for row in rows]
     return [card | {"near": card["mine"] or card["id"] in team} for card in cards]  # near: what their page starts with
 
@@ -372,7 +378,7 @@ def _version(db, viewer) -> str:
     # a main ticket shows how far its subtickets are
     theirs = "ticket_id IS NOT NULL" if store.sees(viewer, reading=True) == "1" else f"ticket_id IN ({mine} UNION SELECT id FROM tickets WHERE parent_id IN ({mine}))"
     last = db.execute(f"SELECT max(id) FROM history WHERE {theirs}").fetchone()[0]
-    team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, telegram_id, reports_to, reads FROM people")]
+    team = [tuple(row) for row in db.execute("SELECT id, active, role, team, name, also_called, telegram_id, reports_to, reads, away_from, away_to FROM people")]
     asking = _asking(db, viewer)
     unsent = db.execute(f"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND {theirs}").fetchone()[0]
     news = tuple(db.execute("SELECT count(*), max(id) FROM outbox WHERE person_id = ? AND read_at IS NULL", (viewer["id"],)).fetchone())
@@ -413,11 +419,17 @@ def _everything(db, viewer, version: str) -> dict:
     # how many main tickets of each program are left out here
     older = {code.upper(): count for code, count in db.execute(
         f"SELECT coalesce(json_extract(ticket, '$.project_code'), ''), count(*) {theirs} AND {OLD} AND status = 'done' AND parent_id IS NULL GROUP BY 1")}  # fmt: skip
-    team = [
-        {"id": p["id"], "name": p["name"], "team": p["team"], "role": p["role"], "active": bool(p["active"]), "joined": p["telegram_id"] is not None}
+    sets = {p["id"] for p in store.people(db) if store.may_set_away(db, viewer, p["id"])}
+    team = [  # whoever only sees a name learns at most that they are away till a day
+        {"id": p["id"], "name": p["name"], "team": p["team"], "role": p["role"], "active": bool(p["active"]), "joined": p["telegram_id"] is not None,
+         "away": store.away(p), "leave": store.leave(p) if p["id"] in sets | gives else None, "sets": p["id"] in sets}
         for p in db.execute("SELECT * FROM people ORDER BY name")
         if reads_all or p["id"] in on_them
     ]
+    done = {}  # by person and program, for the menu of people. Old ones count too, so the page can't work it out
+    for owner, code, count in db.execute(f"SELECT owner_id, json_extract(ticket, '$.project_code'), count(*) {theirs} AND status = 'done' AND ticket != '' GROUP BY 1, 2"):
+        if owner and code:
+            done.setdefault(owner, Counter())[code.upper()] += count
     return {
         "version": version,
         "build": BUILD,
@@ -426,7 +438,7 @@ def _everything(db, viewer, version: str) -> dict:
                "reads_all": reads_all,
                "scope": hash((reads_all, *(sorted(gives) if store.directs(viewer) and not store.full(viewer) else ())))},
         "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, viewer, tickets), "news": _news(db, viewer, tickets),
-        "older": older, "old_days": OLD_DAYS,
+        "older": older, "old_days": OLD_DAYS, "done": done,
         "projects": sorted(({ticket["project"] for ticket in tickets} | set(older)) - {""} | ({code.upper() for code in store.words(db).projects} if raises else set())),
         "busy": store.BUSY, "overloaded": store.OVERLOADED,
         "asking": _asking(db, viewer),
@@ -457,11 +469,14 @@ def _news(db, viewer, tickets: list[dict]) -> list[dict]:
             titles[ticket_id] = f"{store.number(old)} {store.title(old)}"
         if ticket_id in titles:
             who, line = row["who"], _happened(row, names.get(row["who"], "Someone"), viewer["name"])
+            if freed := store.freed(db, viewer, store.get(db, ticket_id)):
+                who, line = None, freed
         elif row["message"]:  # no longer theirs to see: only what they were told at the time
             who, line = None, row["message"]
         else:
             continue
-        news[ticket_id] = {"id": row["id"], "ticket": ticket_id, "title": titles.get(ticket_id), "who": who, "line": line, "at": row["at"]}
+        news[ticket_id] = {"id": row["id"], "ticket": ticket_id, "title": titles.get(ticket_id), "who": who, "line": line, "at": row["at"],
+                           "talk": row["history_id"] if who and row["kind"] in ("comment", "file") else None}  # the message or file the page opens at
     return list(news.values())
 
 
@@ -477,7 +492,7 @@ def _happened(row, who: str, me: str) -> str:
     if kind == "assigned":
         return f"{who} {'assigned it to you' if text == f'assigned it to {me}' else text}"
     if kind == "status":
-        for start, words in (("moved it to Done", "finished this"), ("moved it to Cancelled", "cancelled this"), ("moved it to Blocked", "marked this blocked")):
+        for start, words in (("moved it to Done", "finished this"), ("moved it to Deleted", "deleted this"), ("moved it to Cancelled", "deleted this"), ("moved it to Blocked", "marked this blocked")):
             if text.startswith(start):
                 return f"{who} {words}{text.removeprefix(start)}"
     if text == store.ALL_DONE:
@@ -501,7 +516,7 @@ def _part_in(db, viewer, ticket_id: int) -> None:
 def ticket(ticket_id: int, db=Depends(database), viewer=Depends(signed_in)):
     row = _find(db, viewer, ticket_id)
     history = db.execute(
-        """SELECT person_id AS who, at, kind, text, files.id AS file FROM history LEFT JOIN files ON history_id = history.id
+        """SELECT history.id, person_id AS who, at, kind, text, files.id AS file FROM history LEFT JOIN files ON history_id = history.id
            WHERE history.ticket_id = ? ORDER BY history.id""",
         (ticket_id,),
     )
@@ -511,11 +526,11 @@ def ticket(ticket_id: int, db=Depends(database), viewer=Depends(signed_in)):
     # once the owner has the ticket in their chat, a later change still on its way is nothing to warn about
     waiting = last and not last["sent_at"] and not store.card(db, ticket_id, row["owner_id"])
     undelivered = last and row["status"] in store.OPEN and ("waiting" if waiting else "blocked" if last["problem"] else None)
-    tells = [p["name"] for p in store.thread(db, ticket_id) if p["id"] != viewer["id"] and p["telegram_id"] is not None]
+    tells = [p["name"] for p in store.thread(db, ticket_id, viewer["id"]) if p["id"] != viewer["id"] and p["telegram_id"] is not None]
     card, *others = _cards(db, viewer, [row, *_visible(db, viewer, "parent_id = ?", ticket_id)])
     return {
         **card, "tells": tells, "said": row["source"], "history": [dict(line) for line in history], "undelivered": undelivered or None,
-        "subtickets": others,
+        "subtickets": [part for part in others if part["status"] != "cancelled"],
         "may_edit": store.may_edit(db, viewer, row), "may_write": store.may_see(db, viewer, row), "may_split": store.may_split(db, viewer, row),
     }  # fmt: skip
 
@@ -545,12 +560,15 @@ def read_file(file_id: int, db=Depends(database), viewer=Depends(signed_in)):
 # --- what the page can change -----------------------------------------------
 
 
+Line = Annotated[str, BeforeValidator(lambda value: one_line(value) if isinstance(value, str) else value)]  # before the length is looked at
+
+
 class Fields(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)  # a title of only spaces is none
-    title: str = Field(min_length=1, max_length=200)
+    title: Line = Field(min_length=1, max_length=200)
     details: str = Field(max_length=40_000)  # a ticket can grow by voice; one that is longer than this couldn't be changed here
     owner: int | None
-    project: str = Field(max_length=40)
+    project: Line = Field(max_length=40)
     priority: Literal["P0", "P1", "P2", "P3"] | None
     due: date | None
 
@@ -564,6 +582,11 @@ class Status(BaseModel):
     reason: str = Field("", max_length=1000)
 
 
+class Away(BaseModel):
+    first: date | None = None  # neither: back at work
+    last: date | None = None
+
+
 class Comment(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     text: str = Field(min_length=1, max_length=4000)
@@ -573,9 +596,10 @@ class Seen(BaseModel):
     ticket: int | None  # None: everything. It must be said, so an empty request clears nothing
 
 
-def _for_work(*texts: str, new_ticket: bool = False) -> None:
+def _for_work(viewer: sqlite3.Row, *texts: str, new_ticket: bool = False) -> None:
     """Stops what doesn't belong on the board, with the reason, before anything of it is saved."""
-    kind = guard.judge("\n".join(filter(None, texts)))
+    with _place(viewer["id"], "check"):  # a long text is many calls to the model, each holding one of the server's threads
+        kind = guard.judge("\n".join(filter(None, texts)))
     if kind == "unchecked":
         raise HTTPException(503, guard.UNCHECKED)
     if kind == "offensive" or kind == "personal" and new_ticket:
@@ -605,11 +629,11 @@ def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
     owner = owner or store.owner_for(db, viewer, None)
     if not owner and viewer["role"] == "manager":
         raise store.NotAllowed("Choose which admin it goes to.")
-    _for_work(ticket.title, ticket.details, ticket.project_code, new_ticket=True)
+    _for_work(viewer, ticket.title, ticket.details, ticket.project_code, new_ticket=True)
     with db:
         ticket_id = store.add_draft(db, viewer["id"], f"{ticket.title}. {ticket.details}", 0, fields.parent)
         store.update(db, ticket_id, ticket=ticket.model_dump_json())
-        store.confirm(db, ticket_id)
+        store.confirm(db, ticket_id, reopens=True)  # they pressed Add on the ticket as it is now
         if owner:
             store.assign(db, ticket_id, owner, viewer["id"])
     return {"id": ticket_id, "number": store.number(store.get(db, ticket_id))}
@@ -623,7 +647,7 @@ def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(
     after, owner = _as_ticket(db, fields)
     before = Ticket.model_validate_json(row["ticket"])
     if (after.title, after.details, (after.project_code or "").upper()) != (before.title, before.details, (before.project_code or "").upper()):
-        _for_work(after.title, after.details, after.project_code)
+        _for_work(viewer, after.title, after.details, after.project_code)
     store.edit(db, ticket_id, after, viewer["id"], owner=owner)
     later = store.due_after(db, ticket_id, after.due_date) if after.due_date != before.due_date else []
     return {"number": store.number(store.get(db, ticket_id)), "later": later}
@@ -633,9 +657,9 @@ def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(
 def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signed_in)):
     row = _find(db, viewer, ticket_id)
     if not store.may_move(db, viewer, row, new.status):
-        raise HTTPException(403, "Only the person who does this ticket, the admin who handed it out or a super admin can change that. Write them a message instead.")
+        raise HTTPException(403, f"Only {store.name(db, row['owner_id'])} can say how far this is. Write them a message instead." if row["owner_id"] else "Choose who should do it first.")
     if new.reason.strip():
-        _for_work(new.reason)
+        _for_work(viewer, new.reason)
     store.set_status(db, ticket_id, new.status, viewer["id"], new.reason.strip() or None)
     return {"ok": True}
 
@@ -643,8 +667,14 @@ def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signe
 @app.post("/api/ticket/{ticket_id}/comment")
 def comment(ticket_id: int, words: Comment, db=Depends(database), viewer=Depends(signed_in)):
     _part_in(db, viewer, ticket_id)
-    _for_work(words.text)
+    _for_work(viewer, words.text)
     store.comment(db, ticket_id, words.text.strip(), viewer["id"])
+    return {"ok": True}
+
+
+@app.post("/api/away/{person_id}")
+def set_away(person_id: int, away: Away, db=Depends(database), viewer=Depends(signed_in)):
+    store.set_away(db, person_id, away.first, away.last, viewer["id"])
     return {"ok": True}
 
 
@@ -676,9 +706,9 @@ def read(seen: Seen, db=Depends(database), viewer=Depends(signed_in)):
 
 class Person(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    name: str = Field(min_length=2, max_length=80)
+    name: Line = Field(min_length=2, max_length=80)
     role: Literal[store.ROLES] = ""
-    team: str = Field("", max_length=60)
+    team: Line = Field("", max_length=60)
     also_called: str = Field("", max_length=300)
     reports_to: int | None = None
     reads: Literal["", "all", "own"] = ""
@@ -686,7 +716,7 @@ class Person(BaseModel):
 
 class Program(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    name: str = Field(min_length=1, max_length=40)
+    name: Line = Field(min_length=1, max_length=40)
 
 
 class Renamed(Program):
@@ -697,7 +727,7 @@ class Renamed(Program):
 class Approval(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     person: int | None = None  # someone already on the list, or
-    name: str = Field("", max_length=80)  # a new name
+    name: Line = Field("", max_length=80)  # a new name
     role: Literal[store.ROLES] = ""
 
 
@@ -705,7 +735,7 @@ class Engineer(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     id: int  # who is asking
     person: int | None
-    name: str = Field(max_length=80)
+    name: Line = Field(max_length=80)
 
 
 @app.exception_handler(RequestValidationError)
@@ -755,16 +785,14 @@ def programs(db=Depends(database), viewer=Depends(admin)):
 
 @app.post("/api/programs")
 def add_program(program: Program, db=Depends(database), viewer=Depends(admin)):
-    _for_work(program.name)
+    _for_work(viewer, program.name)
     store.add_program(db, program.name)
     return programs(db, viewer)
 
 
 @app.put("/api/programs")
 def rename_program(program: Renamed, db=Depends(database), viewer=Depends(admin)):
-    if program.join:
-        super_admin(viewer)  # nobody can take them apart again
-    _for_work(program.name)
+    _for_work(viewer, program.name)
     store.rename_program(db, program.old, program.name, viewer["id"], program.join)
     return programs(db, viewer)
 
@@ -835,7 +863,7 @@ def export(finished: bool = False, db=Depends(database), viewer=Depends(signed_i
     rows = csv.writer(sheet)
     rows.writerow(["Ticket", "Title", "Status", "Priority", "Program", "Owner", "Raised by", "Due", "Raised", "Started", "Done", "Blocked on", "Details", "Part of", "Days taken"])
     for t in _cards(db, viewer, _visible(db, viewer)):
-        if finished and t["status"] != "done":
+        if t["status"] == "cancelled" or finished and t["status"] != "done":
             continue
         days = (date.fromisoformat(t["done"][:10]) - date.fromisoformat(t["created"][:10])).days if t["done"] else None
         line = [t["number"], t["title"], store.LABELS[t["status"]], t["priority"], t["project"], names.get(t["owner"]), names[t["requester"]], t["due"]]

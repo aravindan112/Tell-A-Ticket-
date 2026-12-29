@@ -115,5 +115,10 @@ def test_files_are_judged_by_kind(name, contents, problem):
     assert guard.file_problem(name, contents) == problem
 
 
+@pytest.mark.parametrize("end", ["chm", "msc", "wsc", "sct", "wsh", "ws", "scf", "settingcontent-ms", "appref-ms", "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "ppsm"])
+def test_windows_scripts_shortcuts_and_macro_files_are_refused(end):
+    assert guard.file_problem(f"run.{end}", b"PK\3\4") == guard.PROGRAM
+
+
 def test_too_many_counts_for_each_person_alone():
     assert [guard.too_many("a", 3) for _ in range(5)] == [False, False, False, True, True] and not guard.too_many("b", 3)

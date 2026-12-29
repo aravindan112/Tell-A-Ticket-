@@ -1,7 +1,7 @@
 "use strict";
 // Work board. The server decides what this person may see; this file only draws it.
 
-const LABELS = { new: "No owner", assigned: "To do", in_progress: "In progress", blocked: "Blocked", done: "Done", cancelled: "Cancelled" };
+const LABELS = { new: "No owner", assigned: "To do", in_progress: "In progress", blocked: "Blocked", done: "Done", cancelled: "Deleted" };
 const TONES = { new: "var(--soft)", assigned: "var(--todo)", in_progress: "var(--doing)", blocked: "var(--stuck)", done: "var(--done)", cancelled: "var(--soft)" };
 const PRIORITY = { P0: "Critical", P1: "High", P2: "Medium", P3: "Low" };
 const ROLES = { "": "Engineer", manager: "Project manager", admin: "Admin", super: "Super admin" };
@@ -11,6 +11,7 @@ const DONE_SHOWN = 20;
 const KEPT = 7; // days a finished ticket stays on the board
 const QUIET = 14; // days until a program with nothing left to do leaves the start page
 const LIST_SHOWN = 200;
+const SMALL = new Set("the a an of on in for to and is it its".split(" ")); // words that say nothing about a title, as in bot.py
 const $ = (id) => document.getElementById(id);
 const COMPANY = document.title;
 
@@ -83,7 +84,18 @@ const longDate = (iso) => day(iso).toLocaleDateString("en-IN", { day: "numeric",
 const shortDate = (iso) => day(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: Math.abs(day(iso) - today()) > 300 * 864e5 ? "numeric" : undefined });
 /** The first day that can be chosen: today, or the day it already has if that is over. */
 const firstDue = (ticket) => (ticket?.due && ticket.due < data.today ? ticket.due : data.today);
+const weekDate = (iso) => `${day(iso).toLocaleDateString("en-GB", { weekday: "short" })} ${day(iso).getDate()} ${day(iso).toLocaleDateString("en-GB", { month: "short" })}`;
+const awayTill = (someone) => `Away till ${shortDate(someone.away)}`;
+/** A warning for whoever is about to give them work, which it never stops. `due`: when the ticket is due. */
+function leaveNote(someone, due) {
+  if (someone?.away) return `${someone.name} is away till ${weekDate(someone.away)}.`;
+  const [first, last] = someone?.leave || [];
+  if (!due || !first || due < first || due > last) return "";
+  return `${someone.name} is away ${first === last ? `on ${weekDate(first)}` : `from ${weekDate(first)} to ${weekDate(last)}`}.`;
+}
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+/** What a blocked ticket waits for, and for how many working days once it is more than today. */
+const waitsOn = (ticket) => ticket.stuck ? `Blocked for ${plural(ticket.stuck, "day")}: ${ticket.reason || "no reason given yet"}` : ticket.reason || "No reason given yet";
 /** Without subtickets whose main ticket is in there too: that one stands for them, so nothing is shown or counted twice. */
 const outer = (tickets) => { const ids = new Set(tickets.map((ticket) => ticket.id)); return tickets.filter((ticket) => !ids.has(ticket.parent)); };
 /** ATLAS-15, or #15 without a program. A subticket stands behind its main ticket, and the program is said once: ATLAS-14 › 15 */
@@ -159,7 +171,9 @@ const own = (ticket) => ticket.near;
 /** The page starts with these. `all` in the address is "1" for everyone's, and "me" where an admin leaves out their team. */
 const everyones = () => place().all === "1";
 const chosen = (ticket) => everyones() || (lead() && place().all === "me" ? ticket.mine : own(ticket));
-const inView = () => everyTicket().filter(chosen);
+/** Deleted tickets are on one page only: Tickets, Deleted. */
+const deleted = () => place().view === "list" && place().gone === "1";
+const inView = () => everyTicket().filter((ticket) => chosen(ticket) && (ticket.status === "cancelled") === deleted());
 /** For links that lead to somebody else's tickets. */
 const widely = () => ({ all: data.me.reads_all ? "1" : "" });
 
@@ -232,7 +246,7 @@ function filterBar(log = false) {
   const choose = (key, all, options) =>
     h("select", { name: key, "aria-label": all, class: now[key] ? "on" : "", onchange: (event) => setFilter({ [key]: event.target.value }) },
       h("option", { value: "" }, all), options.map((one) => (one.name ? personOption(one, now[key] === String(one.id)) : h("option", { value: one[0], selected: now[key] === one[0] }, one[1]))));
-  const active = ["owner", "project", "priority", "due", "raised", "when", "q"].some((key) => now[key]);
+  const active = ["owner", "project", "priority", "due", "raised", "when", "gone", "q"].some((key) => now[key]);
   return [viewSwitch(), h(".filters", { class: unfolded ? "open" : "" },
     h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Search tickets", "aria-label": "Search tickets", value: now.q || "", oninput: (event) => setFilter({ q: event.target.value }, true) })),
     h("button.btn.fold", { "aria-expanded": String(unfolded), "aria-label": "Filters", onclick: () => { unfolded = !unfolded; draw(); } }, icon("filter"), h("span", "Filter")),
@@ -325,10 +339,11 @@ function inWords({ open, late, blocked }) {
 /** One small cell for each ticket, so a bar can be counted at a glance. */
 const cells = (tones, room) => h("span.cells", { "aria-hidden": "true" }, Array.from({ length: Math.max(room, tones.length) }, (_, i) => h("i", tones[i] && { class: "on", style: { "--tone": tones[i] } })));
 const inOrder = (tickets) => [...tickets].sort((a, b) => OPEN.indexOf(a.status) - OPEN.indexOf(b.status)).map((ticket) => TONES[ticket.status]);
-const CELLS = 24; // with more tickets than this, a cell on a number card stands for several
+/** With more tickets than this, a cell on a number card stands for several. A narrow phone has five cards in one row. */
+const mostCells = () => (matchMedia("(max-width:480px)").matches ? 10 : 24);
 
 function tile(label, symbol, value, tones, room, click, tone = "", tip) {
-  const few = Math.min(room, CELLS), lit = room > CELLS ? Math.ceil((tones.length * CELLS) / room) : tones.length;
+  const most = mostCells(), few = Math.min(room, most), lit = room > most ? Math.ceil((tones.length * most) / room) : tones.length;
   return h("button.tile", { class: value ? tone : "", onclick: click, "data-tip": tip }, icon(symbol), h("span.label", label), h("b.num", { "data-count": value }, String(value)),
     cells(Array.from({ length: lit }, (_, i) => tones[Math.floor((i * tones.length) / lit)]), few));
 }
@@ -373,7 +388,7 @@ function handOut(ticket) {
     if (await saveFields(ticket.id, { owner: to })) say(`${ticket.number} is with ${nameOf(to)} now`);
     else target.value = "", target.disabled = false;
     target.blur();
-  } }, h("option", { value: "" }, "Give to…"), ownerOptions({}).filter((one) => Number(one.value) !== ticket.owner)));
+  } }, h("option", { value: "" }, "Give to…"), ownerOptions({ project: ticket.project }).filter((one) => Number(one.value) !== ticket.owner)));
 }
 
 /** What is wrong elsewhere, while they look at their own tickets only. */
@@ -431,7 +446,7 @@ function job(ticket, n) {
   return h("article.job", { class: n ? "" : "now", "data-aim": ticket.parent || ticket.id }, h("span.nth.num", { "aria-hidden": "true" }, String(n + 1)),
     h("button.what", { "data-id": ticket.id, onclick: () => openTicket(ticket.id) }, h("b", ticket.title),
       h("span.row.small.soft", idOf(ticket), tag(ticket), dueChip(ticket), statusChip(ticket.status), h("span", ticket.self ? "Added by you" : `From ${nameOf(ticket.requester)}`), progress(ticket), newMark(ticket.id)),
-      ticket.status === "blocked" && h("span.small.stuck", ticket.reason || "No reason given yet")),
+      ticket.status === "blocked" && h("span.small.stuck", waitsOn(ticket))),
     h(".act", h("button.btn", { class: n ? "" : "main", "data-id": `step-${ticket.id}`, onclick: () => changeStatus(ticket, next) }, step),
       ticket.status !== "blocked" && h("button.btn.quiet", { "data-id": `stop-${ticket.id}`, onclick: () => changeStatus(ticket, "blocked") }, "Blocked")));
 }
@@ -457,7 +472,7 @@ function dayRows() {
 function ticketLine(ticket) {
   return h("button.item", { "data-id": ticket.id, "data-aim": ticket.parent || ticket.id, onclick: () => openTicket(ticket.id) },
     tag(ticket) || h("span.tag", { "data-tip": "No priority yet" }, "–"),
-    h("span.name", h("span.cut", ticket.title), h("span.sub.small", idOf(ticket), ticket.self && selfMark(ticket), progress(ticket), ticket.status === "blocked" && h("span.cut.stuck", ticket.reason || "No reason given yet"))),
+    h("span.name", h("span.cut", ticket.title), h("span.sub.small", idOf(ticket), ticket.self && selfMark(ticket), progress(ticket), ticket.status === "blocked" && h("span.cut.stuck", waitsOn(ticket)))),
     ticket.owner || !isOpen(ticket) ? statusChip(ticket.status) : statusChip("new"), dueChip(ticket) || h("span.chip.when", "No due date"), face(ticket.owner));
 }
 
@@ -516,10 +531,11 @@ function board() {
       const inLane = tickets.filter((ticket) => ticket.status === status).sort(status === "done" ? (a, b) => b.done.localeCompare(a.done) : byUrgency);
       const visible = status === "done" ? inLane.slice(0, DONE_SHOWN) : inLane;
       return h("section.lane", { "data-status": status, style: { "--tone": TONES[status] }, "aria-label": LABELS[status] },
-        h("header", LABELS[status], h("span.num", String(inLane.length))),
+        h("header", h("h2", LABELS[status]), h("span.num", String(inLane.length))),
         visible.map((ticket, n) => card(ticket, n)),
         !inLane.length && h("p.small.soft", "Nothing here"),
-        status === "done" && (inLane.length > visible.length || found.some(filed)) && h("button.btn", { "data-id": "older", onclick: () => go("finished", { q, owner, project }) }, icon("finished"), "Finished earlier"));
+        status === "done" && (inLane.length > visible.length || found.some(filed)) && h("button.btn", { "data-id": "older", onclick: () => go("finished", { q, owner, project }) }, icon("finished"), "Finished earlier"),
+        status === "done" && inLane.length > 0 && h("p.small.soft", `Stays here for ${KEPT} days, then on Finished for good.`));
     }))];
 }
 
@@ -534,14 +550,14 @@ function markTab() {
 
 function card(ticket, n) {
   return h("article.ticket.rise", {
-    "data-id": ticket.id, class: `${ticket.status}${ready(ticket) ? " ready" : ""}${unread(ticket.id) ? " unread" : ""}${yours(ticket) ? " yours" : ""}`, tabindex: 0, role: "button", style: { "--n": Math.min(n, 10) },
+    "data-id": ticket.id, class: `${ticket.status}${ready(ticket) ? " ready" : ""}${unread(ticket.id) ? " unread" : ""}${yours(ticket) ? " yours" : ""}${mayMove(ticket, "assigned") ? "" : " still"}`, tabindex: 0, role: "button", style: { "--n": Math.min(n, 10) },
     onpointerdown: (event) => pickUp(event, ticket), onclick: () => openTicket(ticket.id),
     onkeydown: press(() => openTicket(ticket.id)),
   },
     h(".row", idOf(ticket), h("span.grow"), tag(ticket)),
     h("h3", ticket.title),
     progress(ticket), closing(ticket),
-    ticket.status === "blocked" && h("p.why", ticket.reason || "No reason given yet"),
+    ticket.status === "blocked" && h("p.why", waitsOn(ticket)),
     newMark(ticket.id),
     h(".row", dueChip(ticket) || h("span.chip", ticket.status === "done" ? "" : "No due date"), selfMark(ticket), h("span.grow"), yours(ticket), face(ticket.owner)));
 }
@@ -556,10 +572,10 @@ const press = (act) => (event) => ["Enter", " "].includes(event.key) && (event.p
 
 /** Drag a card with the mouse. On a phone, open the ticket and tap its new status instead. */
 function pickUp(event, ticket) {
-  if (event.pointerType === "touch" || event.button !== 0 || !moves(ticket)) return;
+  if (event.pointerType === "touch" || event.button !== 0 || !mayMove(ticket, "assigned")) return;
   const original = event.currentTarget, box = original.getBoundingClientRect(), from = { x: event.clientX, y: event.clientY };
   let flying = null, lane = null;
-  const allowed = (target) => target && target.dataset.status !== "new" && target.dataset.status !== ticket.status;
+  const allowed = (target) => target && target.dataset.status !== "new" && target.dataset.status !== ticket.status && mayMove(ticket, target.dataset.status);
   const move = (now) => {
     if (!now.buttons) return finish(now); // the release was missed, for example behind another window
     if (!flying) {
@@ -604,12 +620,23 @@ function pickUp(event, ticket) {
 }
 let dragging = false;
 
-/** Its owner, their admin and super admins say how far a ticket is. Whoever raised it can only put a finished or cancelled one back. store.py decides. */
-const moves = (ticket) => ticket.runs || (ticket.owner === data.me.id && ticket.status !== "cancelled");
-const mayMove = (ticket, status) => moves(ticket) || (ticket.requester === data.me.id && !isOpen(ticket) && status === "assigned");
+/** Only its owner and super admins say how far a ticket is. Whoever gave it out can put a finished or deleted one back. store.py decides.
+ *  Without an owner a move only asks who should do it. */
+const moves = (ticket) => data.me.super || (ticket.owner ? ticket.owner === data.me.id && ticket.status !== "cancelled" : ticket.runs);
+const mayMove = (ticket, status) => moves(ticket) || ((ticket.runs || ticket.requester === data.me.id) && !isOpen(ticket) && status === "assigned");
+
+/** Inside Telegram a status change they tapped is felt in the hand: lightly when saved, as an error when refused. */
+const felt = (saved) => telegram?.("web_app_trigger_haptic_feedback", saved ? { type: "impact", impact_style: "light" } : { type: "notification", notification_type: "error" });
+
+/** Says what was done, with one tap to take it back. */
+function undoable(text, undo) {
+  const toast = say(text, false, true);
+  toast.append(h("button.more", { onclick: () => (toast.remove(), undo()) }, "Undo"));
+  setTimeout(() => toast.remove(), 8000);
+}
 
 async function changeStatus(ticket, status, from) {
-  if (status === "done" && ticket.parts?.done < ticket.parts?.total) return void say(`Finish the other subtickets first: ${ticket.parts.done} of ${ticket.parts.total} done.`, true);
+  if (status === "done" && ticket.parts?.done < ticket.parts?.total) return void (felt(false), say(`Finish the other subtickets first: ${ticket.parts.done} of ${ticket.parts.total} done.`, true));
   if (!ticket.owner && status !== "cancelled") {
     openForm(ticket);
     say("Choose who should do it first.");
@@ -624,8 +651,15 @@ async function changeStatus(ticket, status, from) {
   Object.assign(ticket, { status, reason, done: status === "done" ? new Date().toISOString() : null });
   draw({ from: from && { [ticket.id]: from } });
   if (status === "done") burst(from || document.querySelector(`.ticket[data-id="${ticket.id}"]`)?.getBoundingClientRect());
-  if (!(await send(`/api/ticket/${ticket.id}/status`, "POST", { status, reason }))) Object.assign(ticket, before), draw();
-  else say(`${ticket.number} is now ${LABELS[status].toLowerCase()}`);
+  const saved = await send(`/api/ticket/${ticket.id}/status`, "POST", { status, reason });
+  felt(saved);
+  if (!saved) Object.assign(ticket, before), draw();
+  else if (before.status === "new" || !mayMove(ticket, before.status)) say(`${ticket.number} is now ${LABELS[status].toLowerCase()}`);
+  else undoable(`${ticket.number} is now ${LABELS[status].toLowerCase()}`, async () => {
+    const back = await send(`/api/ticket/${ticket.id}/status`, "POST", { status: before.status, reason: before.reason || "" });
+    felt(back);
+    if (back) say(`${ticket.number} is back in ${LABELS[before.status]}`);
+  });
 }
 
 /** A small shower of solder for a finished ticket. */
@@ -663,7 +697,8 @@ function list() {
   const value = COLUMNS.find(([key]) => key === sort.by)[2];
   const all = outer(shown()).sort((a, b) => isOpen(b) - isOpen(a) || (value(a) < value(b) ? -1 : value(a) > value(b) ? 1 : 0) * (sort.down ? -1 : 1));
   const tickets = whole ? all : all.slice(0, LIST_SHOWN);
-  return [heading(viewName("list"), h("a.btn", { href: "/export.csv", download: true }, icon("export"), "Export for Excel")), ...filterBar(),
+  const gone = everyTicket().filter((ticket) => chosen(ticket) && ticket.status === "cancelled").length;
+  return [heading(deleted() ? "Deleted tickets" : viewName("list"), !deleted() && h("a.btn", { href: "/export.csv", download: true }, icon("export"), "Export for Excel")), ...filterBar(),
     h(".box.sheet.tickets", h("table",
       h("thead", h("tr", COLUMNS.map(([key, label]) => h("th", { "aria-sort": sort.by === key ? (sort.down ? "descending" : "ascending") : undefined },
         h("button", { onclick: () => { sort = { by: key, down: sort.by === key && !sort.down }; draw(); } }, label, sort.by === key ? (sort.down ? " ↓" : " ↑") : ""))))),
@@ -672,21 +707,22 @@ function list() {
         h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody yet"))), h("td.wide", ticket.project && h("span.code", ticket.project)),
         h("td", dueChip(ticket) || h("span.soft.wide", "Not set")), h("td.small.soft.wide", since(ticket.updated)))))),
       all.length > tickets.length && h("button.btn", { style: { margin: "14px" }, onclick: () => { whole = true; draw(); } }, `Show all ${all.length} tickets`),
-      !tickets.length && h("p.empty", { style: { padding: "20px" } }, "No ticket matches these filters.")), olderNote()];
+      !tickets.length && h("p.empty", { style: { padding: "20px" } }, deleted() ? "Nothing was deleted." : "No ticket matches these filters.")), olderNote(),
+    !deleted() && gone > 0 && h("button.more", { "data-id": "gone", style: { "margin-top": "10px" }, onclick: () => setFilter({ gone: "1" }) }, plural(gone, "deleted ticket"))];
 }
 
 // --- finished ---------------------------------------------------------------
 
 /** The log of everything that was finished, by program, the latest first. Nothing ever leaves this page. */
 function finished() {
-  const done = shown().filter((ticket) => ticket.status === "done").sort((a, b) => b.done.localeCompare(a.done)), top = outer(done), { project } = place();
+  const done = shown().filter((ticket) => ticket.status === "done").sort((a, b) => b.done.localeCompare(a.done)), top = outer(done), { project, owner } = place();
   const codes = [...new Set(top.map((ticket) => ticket.project))], row = (ticket) => {
     const days = Math.max(0, Math.round((day(ticket.done) - day(ticket.created)) / 864e5));
     return h("tr", { "data-id": ticket.id, class: ticket.parent && !top.includes(ticket) ? "part" : "", tabindex: 0, onclick: () => openTicket(ticket.id), onkeydown: press(() => openTicket(ticket.id)) },
       h("td.a-id", idOf(ticket)), h("td.a-title", yours(ticket), ticket.title, " ", selfMark(ticket), progress(ticket)), h("td.a-owner", h(".row", face(ticket.owner), ticket.owner ? nameOf(ticket.owner) : h("span.soft", "Nobody"))),
       h("td", longDate(ticket.done)), h("td.soft", { "data-tip": [`Raised ${longDate(ticket.created)}`, ticket.started && `Started ${longDate(ticket.started)}`, `Finished ${longDate(ticket.done)}`].filter(Boolean).join("\n") }, days ? plural(days, "day") : "Same day"));
   };
-  return [heading("Finished", h("a.btn", { href: "/export.csv?finished=1", download: true }, icon("export"), "Export for Excel")), ...filterBar(true),
+  return [heading(person(Number(owner)) ? `Finished by ${nameOf(Number(owner))}` : "Finished", h("a.btn", { href: "/export.csv?finished=1", download: true }, icon("export"), "Export for Excel")), ...filterBar(true),
     h(".box.sheet.tickets.log", h("table", h("thead", h("tr", ["Ticket", "Title", "Done by", "Finished", "Took"].map((label) => h("th", label)))),
       codes.map((code) => {
         const mine = top.filter((ticket) => ticket.project === code), left = data.tickets.filter((ticket) => ticket.project === code && isOpen(ticket) && !ticket.parent).length;
@@ -717,35 +753,36 @@ const loadBar = (someone, most) => cells(inOrder(someone.open), most);
 function workloadRows(team) {
   const most = team[0]?.open.length || 1;
   return team.map((someone) => h("button.person", { "data-id": `person-${someone.id}`, "data-aim": someone.open.map((ticket) => ticket.parent || ticket.id).join(" "), onclick: () => go("board", { owner: someone.id, ...widely() }), "data-tip": loadText(someone) },
-    h("span.row", face(someone.id), h("span.cut", someone.name)), loadBar(someone, most), busyChip(someone)));
+    h("span.row", face(someone.id), h("span.cut", someone.name, someone.away && h(".small.soft.cut", awayTill(someone)))), loadBar(someone, most), busyChip(someone)));
 }
 
 /** How full someone's plate is, as a number with a word in the tooltip and a colour. */
 function busyChip(someone) {
-  const count = someone.open.length, [tone, word] = count >= data.overloaded ? ["late", "Overloaded"] : count >= data.busy ? ["blocked", "Busy"] : ["", count ? "Has room" : "Free"];
+  const count = someone.open.length, [tone, word] = count >= data.overloaded ? ["late", "Overloaded"] : count >= data.busy ? ["blocked", "Busy"] : ["", count ? "Has room" : someone.away ? awayTill(someone) : "Free"];
   return h("span.chip.num", { class: tone, "data-tip": `${word}: ${count} open` }, String(count));
 }
 
 function loadText(someone) {
   const count = (status) => someone.open.filter((ticket) => ticket.status === status).length;
-  return `${someone.name}\nTo do: ${count("assigned")}\nIn progress: ${count("in_progress")}\nBlocked: ${count("blocked")}\nOverdue: ${someone.late}`;
+  return `${someone.name}${someone.away ? `\n${awayTill(someone)}` : ""}\nTo do: ${count("assigned")}\nIn progress: ${count("in_progress")}\nBlocked: ${count("blocked")}\nOverdue: ${someone.late}`;
 }
 
 function people() {
   const { q = "", team = "", free } = place();
   const everyone = busiest(), most = everyone[0]?.open.length || 1, teams = [...new Set(everyone.map((someone) => someone.team).filter(Boolean))].sort();
-  const some = everyone.filter((someone) => someone.name.toLowerCase().includes(q.toLowerCase()) && (!team || someone.team === team) && (!free || !someone.open.length));
+  const some = everyone.filter((someone) => someone.name.toLowerCase().includes(q.toLowerCase()) && (!team || someone.team === team) && (!free || (!someone.open.length && !someone.away)));
   return [heading("Workload"),
     h(".filters", h(".search", icon("search"), h("input", { id: "search", name: "search", type: "search", placeholder: "Find a person", "aria-label": "Find a person", value: q, oninput: (event) => setFilter({ q: event.target.value }, true) })),
       teams.length > 0 && h("select", { name: "team", "aria-label": "Team", class: team ? "on" : "", onchange: (event) => setFilter({ team: event.target.value }) }, h("option", { value: "" }, "All teams"), teams.map((name) => h("option", { selected: name === team }, name))),
       h("button.btn", { "aria-pressed": String(!!free), class: free ? "main" : "", onclick: () => setFilter({ free: free ? "" : "1" }) }, "Free now")),
-    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Open work", "Open", "Overdue", "Blocked", "Finished in 30 days"].map((label, i) => h("th", { style: { width: i === 1 ? "34%" : "" } }, label)))),
+    h(".box.sheet.crew.rise", h("table", h("thead", h("tr", ["Person", "Open work", "Open", "Overdue", "Blocked", "Finished in 30 days", ...(everyone.some((someone) => someone.sets) ? [""] : [])].map((label, i) => h("th", { style: { width: i === 1 ? "34%" : "" } }, label)))),
       h("tbody", some.map((someone) => h("tr", { "data-id": `person-${someone.id}`, tabindex: 0, onclick: () => go("board", { owner: someone.id, ...widely() }), onkeydown: press(() => go("board", { owner: someone.id, ...widely() })) },
-        h("td.a-name", h(".row", face(someone.id), h("span", someone.name, h(".small.soft", [someone.team, someone.role && ROLES[someone.role], !someone.joined && "Not on the bot yet"].filter(Boolean).join(", "))))),
-        h("td.a-bar", { "data-tip": loadText(someone) }, someone.open.length ? loadBar(someone, most) : h("span.soft", "Free")),
+        h("td.a-name", h(".row", face(someone.id), h("span", someone.name, h(".small.soft", [someone.team, someone.role && ROLES[someone.role], !someone.joined && "Not on the bot yet", someone.open.length && someone.away && awayTill(someone)].filter(Boolean).join(", "))))),
+        h("td.a-bar", { "data-tip": loadText(someone) }, someone.open.length ? loadBar(someone, most) : someone.away ? h("span.chip", awayTill(someone)) : h("span.soft", "Free")),
         h("td.a-count", h("span.row", busyChip(someone), h("span.small.soft", someone.open.length >= data.overloaded ? "Overloaded" : someone.open.length >= data.busy ? "Busy" : ""))),
         h("td", someone.late ? h("span.chip.late", String(someone.late)) : h("span.soft.wide", "0")),
-        h("td", someone.blocked ? h("span.chip.blocked", String(someone.blocked)) : h("span.soft.wide", "0")), h("td.num.wide.soft", String(someone.finished))))))),
+        h("td", someone.blocked ? h("span.chip.blocked", String(someone.blocked)) : h("span.soft.wide", "0")), h("td.num", h("button.more", { "data-id": `log-${someone.id}`, "data-tip": `Everything ${someone.name} has finished`, onclick: (event) => { event.stopPropagation(); go("finished", { owner: someone.id, ...widely() }); }, onkeydown: (event) => event.stopPropagation() }, String(someone.finished), h("span.narrow", " done"))),
+        someone.sets && h("td.a-leave", h("button.btn", { "data-id": `leave-${someone.id}`, "aria-label": `Leave for ${someone.name}`, onclick: (event) => (event.stopPropagation(), openLeave(someone)), onkeydown: (event) => event.stopPropagation() }, "Leave"))))))),
     h(".row", { style: { "margin-top": "14px" } }, legend())];
 }
 
@@ -753,11 +790,11 @@ function people() {
 
 function calendar() {
   month ??= new Date(today().getFullYear(), today().getMonth(), 1);
-  const start = monday(month), days = Array.from({ length: 42 }, (_, i) => addDays(start, i)), tickets = shown().filter((ticket) => ticket.due && ticket.status !== "cancelled");
+  const start = monday(month), days = Array.from({ length: 42 }, (_, i) => addDays(start, i)), tickets = shown().filter((ticket) => ticket.due);
   const weeks = days.slice(0, addDays(start, 35).getMonth() === month.getMonth() ? 42 : 35);
   const turn = (by) => () => { month = by ? new Date(month.getFullYear(), month.getMonth() + by, 1) : null; draw({ enter: true }); };
   return [heading(month.toLocaleDateString("en-IN", { month: "long", year: "numeric" }),
-    h("button.btn.icon", { onclick: turn(-1), "aria-label": "Previous month" }, icon("left")), h("button.btn", { onclick: turn(0) }, "Today"), h("button.btn.icon", { onclick: turn(1), "aria-label": "Next month" }, icon("right"))),
+    h(".row", h("button.btn.icon", { onclick: turn(-1), "aria-label": "Previous month" }, icon("left")), h("button.btn", { onclick: turn(0) }, "Today"), h("button.btn.icon", { onclick: turn(1), "aria-label": "Next month" }, icon("right")))), // together, so a long month never splits the arrows
     ...filterBar(),
     h(".month.rise", ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((name) => h("b", name)),
       weeks.map((date) => {
@@ -808,7 +845,8 @@ function whoIsIt(stranger, free) {
       h("option", { value: "" }, "Choose their name"), free.map((one) => personOption(one, false, known(one)))),
     h("button.more", { type: "button", onclick: turn({ picking: false }, "name") }, "They are new")];
   return [free.length > 0 && h("button.more", { type: "button", onclick: turn({ picking: true }, "who") }, "Already on your list?"),
-    h("input", { name: "name", "data-id": `name-${stranger.id}`, autocomplete: "off", required: true, minlength: 2, "aria-label": "Name on tickets", "data-tip": "Write it the way you say it in a voice note", value: now.name, maxlength: 80 }), roleSelect(now.role, undefined, "Level")];
+    // the Telegram name stays the field's default through a redraw, so what was typed still counts as unsent
+    Object.assign(h("input", { name: "name", "data-id": `name-${stranger.id}`, autocomplete: "off", required: true, minlength: 2, "aria-label": "Name on tickets", "data-tip": "Write it the way you say it in a voice note", value: stranger.name, maxlength: 80 }), { value: now.name }), roleSelect(now.role, undefined, "Level")];
 }
 
 function team() {
@@ -938,13 +976,17 @@ async function openTicket(id) {
   };
   const inside = h(".inside", h(".head",
     h(".row", ticket.parent ? h("button.id.up", { onclick: () => openTicket(ticket.parent), "data-tip": "Open the main ticket" }, partOf(ticket)) : idOf(ticket), !ticket.may_write && h("span.chip", "Read only"), !quick && tag(ticket), ["cancelled", "new"].includes(ticket.status) && statusChip(ticket.status), h("span.grow"),
-      ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"), h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
+      ticket.may_edit && h("button.btn", { onclick: () => openForm(ticket) }, icon("edit"), "Edit"),
+      ticket.may_edit && ticket.status !== "cancelled" && (ticket.status !== "done" || data.me.super) && h("button.btn.danger.icon", { "data-id": "delete", onclick: () => deleteTicket(ticket), "aria-label": `Delete ticket ${ticket.number}`, "data-tip": "Delete this ticket" }, icon("trash")),
+      h("button.btn.icon", { onclick: () => panel.close(), "aria-label": "Close" }, icon("close"))),
     h("h1", ticket.title),
-    h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": TONES[status] },
+    ticket.status === "cancelled" ? h("p.note", "This ticket was deleted. ", ticket.may_edit && h("button.more", { onclick: () => bringBack(ticket).then(refreshPanel) }, "Bring it back"))
+      : h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": TONES[status] },
       onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status])))),
+    ticket.may_edit && ticket.owner && isOpen(ticket) && !moves(ticket) && h("p.small.soft", `Only ${nameOf(ticket.owner)} says how far this is. You can still change it, give it to someone else or delete it.`),
     data.me.directs && ticket.may_write && !ticket.may_edit && h("p.small.soft", `${nameOf(ticket.requester)} raised this, so you can look and write a message, but not change it.`),
     ready(ticket) && h("p.note.good", "Every subticket is done.", mayMove(ticket, "done") ? " Have a look, then move it to Done." : ""),
-    ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
+    ticket.status === "blocked" && h("p.note", ticket.stuck ? waitsOn(ticket) : ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
     ticket.undelivered && h("p.note", ticket.undelivered === "blocked" ? `Telegram refused this message, most likely because ${nameOf(ticket.owner)} has blocked the bot. Please tell them yourself.`
       : person(ticket.owner)?.joined ? "Telegram hasn't delivered this yet. The bot keeps trying." : `${nameOf(ticket.owner)} hasn't joined the bot, so they haven't seen this. ${data.me.super ? "The link to send them is on the Team page." : ""}`),
     h("dl", h("dt", "Owner"), h("dd.row", face(ticket.owner), quick ? h("select", { name: "owner", "aria-label": "Owner", onchange: set("owner", Number) }, !ticket.owner && h("option", { value: "" }, "Choose who does it"), ownerOptions(ticket)) : ticket.owner ? nameOf(ticket.owner) : "Nobody yet"),
@@ -958,11 +1000,6 @@ async function openTicket(id) {
     h("details.table", h("summary", "What was said"), h("p.said", ticket.said)),
     h("details.table", h("summary", `History (${ticket.history.length})`), h("ul.past", ticket.history.filter((line) => !["comment", "file"].includes(line.kind)).map((line) =>
       h("li", face(line.who), h("div", h("b", nameOf(line.who)), " ", line.text, " ", h("span.small.soft", since(line.at))))))),
-    ticket.may_edit && !["cancelled", "done"].includes(ticket.status) && h(".end", h("button.btn.danger", { onclick: async () => {
-      const left = ticket.parts ? ticket.parts.total - ticket.parts.done : 0;
-      if (!(await sure(`Cancel ticket ${ticket.number}${left ? ` and its ${plural(left, "open subticket")}` : ""}? ${left ? "Everyone working on them will be told." : ticket.owner ? `${nameOf(ticket.owner)} will be told.` : ""}`, "Cancel ticket", true, "Keep it"))) return;
-      if (await send(`/api/ticket/${id}/status`, "POST", { status: "cancelled" })) say(`${ticket.number} cancelled`), panel.close();
-    } }, "Cancel ticket")),
     discussion(ticket, talk));
   const label = `Ticket ${ticket.number}: ${ticket.title}`;
   if (!same || !ticket.may_write === !!panel.querySelector(".composer")) present(panel, label, inside, ticket.may_write ? composer(ticket) : "");
@@ -982,7 +1019,7 @@ async function openTicket(id) {
 function discussion(ticket, talk) {
   return h("section.talk", { "aria-label": "Discussion" }, h("h2", "Discussion"),
     !talk.length && h("p.soft.small", ticket.may_write ? "No messages yet. Ask a question or add a file." : "No messages yet."),
-    talk.map((line) => h(".message", { class: line.who === data.me.id ? "mine" : "" }, line.who !== data.me.id && face(line.who),
+    talk.map((line) => h(".message", { class: line.who === data.me.id ? "mine" : "", "data-line": line.id }, line.who !== data.me.id && face(line.who),
       h("div", h(".small.soft", line.who === data.me.id ? "You" : nameOf(line.who), ", ", since(line.at)), line.file ? attachment(line) : h(".said", line.text)))));
 }
 
@@ -992,7 +1029,7 @@ function composer(ticket) {
     const box = event.target.words, text = box.value.trim();
     if (!text || box.readOnly) return; // a second tap while the first is still going would send it twice
     box.readOnly = true;
-    if (await send(`/api/ticket/${ticket.id}/comment`, "POST", { text })) box.value = "";
+    if (await send(`/api/ticket/${ticket.id}/comment`, "POST", { text })) box.value = "", box.dispatchEvent(new Event("input", { bubbles: true }));
     box.readOnly = false;
     refreshPanel();
   };
@@ -1021,10 +1058,14 @@ async function upload(id, input) {
   refreshPanel();
 }
 
-const ownerOptions = (ticket) => data.people.filter((someone) => someone.active && (data.me.gives.includes(someone.id) || someone.id === ticket?.owner)).map((someone) => {
+const ownerOptions = (ticket, project = ticket?.project) => data.people.filter((someone) => someone.active && (data.me.gives.includes(someone.id) || someone.id === ticket?.owner)).map((someone) => {
+  const code = project?.toUpperCase(), finished = data.me.directs && data.done[someone.id]?.[code];
   const open = data.tickets.filter((one) => one.owner === someone.id && isOpen(one)).length;
-  return { open: data.me.directs ? open : 0, option: personOption(someone, someone.id === (ticket ? ticket.owner : data.me.sends_to), data.me.directs ? ` (${open ? `${open} open` : "free"})` : "") };
-}).sort((a, b) => a.open - b.open).map((one) => one.option); // whoever is free comes first
+  const load = someone.away ? `away till ${weekDate(someone.away)}` : data.me.directs && (open ? `${open} open` : "free");
+  const more = [load, finished && `${finished} done on ${code}`].filter(Boolean).join(", ");
+  return { place: [!!someone.away, someone.role === "manager", data.me.directs ? open : 0], option: personOption(someone, someone.id === (ticket ? ticket.owner : data.me.sends_to), more ? ` (${more})` : "") };
+  // here before away, engineers and admins before project managers, then whoever has the least open
+}).sort(({ place: a }, { place: b }) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).map((one) => one.option);
 const priorityOptions = (ticket) => [h("option", { value: "" }, "Not set"), ...Object.entries(PRIORITY).map(([code, text]) => h("option", { value: code, selected: ticket?.priority === code }, `${code} ${text}`))];
 
 /** Save only what this person changed; the rest may have been changed by someone else meanwhile. */
@@ -1049,9 +1090,40 @@ function programField(now) {
   return menu;
 }
 
+/** A ticket for the same work as this title, open ones first. twin() in bot.py finds them the same way. */
+function twin(title, project, main) {
+  const gist = (text) => new Set((text.toLowerCase().match(/[a-z0-9]+/g) || []).filter((word) => !SMALL.has(word)));
+  const fresh = gist(title), inside = (one, other) => [...one].every((word) => other.has(word));
+  return fresh.size && [...new Map([...(older || []), ...data.tickets].map((ticket) => [ticket.id, ticket])).values()]
+    .filter((ticket) => (isOpen(ticket) || ticket.status === "done") && (ticket.parent || null) === (main?.id || null) && (!project || !ticket.project || ticket.project === project))
+    .sort((a, b) => (a.status === "done") - (b.status === "done") || b.id - a.id)
+    .find((ticket) => {
+      const old = gist(ticket.title), within = inside(old, fresh), around = inside(fresh, old);
+      return (within && around) || (Math.min(old.size, fresh.size) > 2 && (within || around));
+    });
+}
+
+/** Taken off the board for everybody. Whoever works on it is told, so it is asked once more. */
+async function deleteTicket(ticket) {
+  const left = ticket.parts ? ticket.parts.total - ticket.parts.done : 0;
+  const told = left ? " Everyone working on them will be told." : ticket.owner && ticket.owner !== data.me.id && isOpen(ticket) ? ` ${nameOf(ticket.owner)} will be told.` : "";
+  if (!(await sure(`Delete ${ticket.number}, “${ticket.title}”${left ? `, and its ${plural(left, "open subticket")}` : ""}?${told}`, "Delete ticket", true, "Keep ticket"))) return;
+  const saved = await send(`/api/ticket/${ticket.id}/status`, "POST", { status: "cancelled" });
+  felt(saved);
+  if (!saved) return;
+  $("panel").close();
+  undoable(`${ticket.number} deleted`, () => bringBack(ticket));
+}
+
+async function bringBack(ticket) {
+  const saved = await send(`/api/ticket/${ticket.id}/status`, "POST", { status: "assigned" });
+  felt(saved);
+  if (saved) say(`${ticket.number} is back`);
+}
+
 /** `ticket`: one to edit. `main`: the ticket to add a subticket to. Neither: a new ticket. */
 function openForm(ticket, main) {
-  const form = $("form"), team = ownerOptions(ticket);
+  const form = $("form"), team = ownerOptions(ticket, (ticket || main)?.project);
   const heading = ticket ? `Edit ${ticket.number}` : main ? `New subticket of ${main.number}` : "New ticket", only = !ticket && team.length === 1;
   const field = (label, control) => h("label", label, control);
   const read = () => {
@@ -1059,7 +1131,24 @@ function openForm(ticket, main) {
     return { title: title.value, details: details.value, owner: Number(owner.value) || null, project: project.value, priority: priority.value || null, due: due.value || null };
   };
   const changes = () => Object.fromEntries(Object.entries(read()).filter(([key, value]) => value !== first[key]));
-  present(form, heading, h(".inside", h("form", { onsubmit: async (event) => {
+  const leave = async () => (!Object.keys(changes()).length || (await sure("Close this without saving what you wrote?", "Throw it away", true, "Keep writing"))) && form.close();
+  const note = h("p.note"), warn = (event) => {
+    const { owner, project, due } = form.querySelector("form").elements;
+    if (event?.target.name === "project" && project.value !== "+") { // the counts in the menu are for this program
+      const chosen = owner.value, blank = [...owner.options].filter((one) => !one.value);
+      owner.replaceChildren(...blank, ...ownerOptions(ticket, project.value));
+      owner.value = chosen;
+    }
+    note.textContent = leaveNote(person(Number(owner.value)), due.value);
+    note.hidden = !note.textContent;
+  };
+  const known = h("p.note", { hidden: true, role: "status" });
+  const compare = () => {
+    const { title, project } = read(), same = !ticket && twin(title, project, main);
+    known.hidden = !same;
+    same && known.replaceChildren(main ? same.number : h("button.more", { type: "button", onclick: () => openTicket(same.id), "data-tip": "Look at it, this form stays open" }, same.number), same.status === "done" ? ` looks the same and was finished${same.owner ? ` by ${nameOf(same.owner)}` : ""} on ${longDate(same.done)}.` : " looks the same and is still open.");
+  };
+  present(form, heading, h(".inside", h("form", { onchange: warn, oninput: compare, onsubmit: async (event) => {
     event.preventDefault();
     const save = event.submitter;
     save.disabled = true;
@@ -1072,16 +1161,21 @@ function openForm(ticket, main) {
   } },
     h("h1", heading), main && h("p.soft", main.title),
     !ticket && !data.me.raises && h("p.soft", "For work somebody gave you directly. It goes on your own list, and your admin can see it there. Say in the details who asked for it."),
-    field("Title", h("input", { name: "title", required: true, maxlength: 200, value: ticket?.title || "", placeholder: "Close timing on the channelizer" })),
+    field("Title", h("input", { name: "title", required: true, maxlength: 200, value: ticket?.title || "", placeholder: "Close timing on the channelizer" })), known,
     field("Details", h("textarea", { name: "details", maxlength: 40000, rows: 6 }, ticket?.details || "")),
     h(".pair",
-      field(data.me.role === "manager" ? "Send to" : "Owner", h("select", { name: "owner", required: data.me.role === "manager" || !!person(ticket?.owner)?.active }, !only && h("option", { value: "" }, "Nobody yet"), team)),
+      Object.assign(field(data.me.role === "manager" ? "Send to" : "Owner", h("select", { name: "owner", required: data.me.role === "manager" || !!person(ticket?.owner)?.active }, !only && h("option", { value: "" }, "Nobody yet"), team)),
+        { hidden: only && !data.me.raises }), // an engineer adds to their own list, so there is nothing to choose
       field("Priority", h("select", { name: "priority" }, priorityOptions(ticket || main)))),
     h(".pair",
       field("Due", h("input", { name: "due", type: "date", min: firstDue(ticket), value: ticket?.due || "" })),
       field("Program", ticket?.parent || main ? h("input", { name: "project", readonly: true, value: (ticket || main).project || "", placeholder: "None yet", "data-tip": "The same as the main ticket.\nChange it there, and all its subtickets follow." }) : programField(ticket?.project || ""))),
-    h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), h("button.btn.main", ticket ? "Save changes" : main ? "Add subticket" : data.me.raises ? "Raise ticket" : "Add to my list")))));
+    note,
+    h(".end", h("button.btn", { type: "button", onclick: leave }, "Close"), h("button.btn.main", ticket ? "Save changes" : main ? "Add subticket" : data.me.raises ? "Raise ticket" : "Add to my list")))));
   const first = read();
+  form.oncancel = (event) => (event.preventDefault(), leave()); // Escape, or Back on a phone
+  warn();
+  ticket || older || loadOlder().then(() => form.open && compare());
   form.querySelector(ticket && !ticket.owner ? "[name=owner]" : "[name=title]").focus();
 }
 
@@ -1130,9 +1224,15 @@ function fillNews() {
   if (had) (box.querySelector(`[data-id="${on}"]`) || box.querySelector("button")).focus(); // the list was rebuilt under them
 }
 
-function openNews(item) {
+async function openNews(item) {
   $("news").close();
-  openTicket(item.ticket);
+  await openTicket(item.ticket);
+  const panel = $("panel"), message = item.talk && panel.dataset.id === String(item.ticket) && panel.querySelector(`[data-line="${item.talk}"]`);
+  if (!message) return;
+  const show = () => message.isConnected && (panel.scrollTop = message.offsetTop - panel.clientHeight / 3); // not scrollIntoView: the panel is still sliding in
+  show();
+  // a picture gets its height only when it arrives, and would end up below the message box
+  panel.querySelectorAll(".talk img").forEach((image) => image.complete || ((image.loading = "eager"), image.addEventListener("load", show, { once: true })));
 }
 
 /** A short message for news that arrives while they are on the page, once each. */
@@ -1184,7 +1284,7 @@ const signOut = async () => (await send("/logout", "POST", {})) && location.relo
 /** What fits the words, the closest first. Only what this person may see is on this page at all. */
 function hits(q) {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean), fits = (text) => words.every((word) => text.toLowerCase().includes(word)), all = widely();
-  const live = new Set(data.tickets.map((ticket) => ticket.id)), tickets = words.length ? [...data.tickets, ...(older || []).filter((ticket) => !live.has(ticket.id))].filter((ticket) => words.every((word) => textOf(ticket).includes(word))) : [];
+  const live = new Set(data.tickets.map((ticket) => ticket.id)), tickets = words.length ? [...data.tickets, ...(older || []).filter((ticket) => !live.has(ticket.id))].filter((ticket) => ticket.status !== "cancelled" && words.every((word) => textOf(ticket).includes(word))) : [];
   const far = (ticket) => ([String(ticket.id), ticket.number.toLowerCase()].includes(words.join(" ").replace("#", "")) ? 0 : fits(ticket.title) ? 1 : 2) + (isOpen(ticket) ? 0 : 0.5);
   return [
     ...tickets.sort((a, b) => far(a) - far(b) || byUrgency(a, b)).slice(0, 7).map((ticket) => ({ open: () => openTicket(ticket.id), show: [face(ticket.owner), h("span.grow.cut", ticket.title), idOf(ticket), statusChip(ticket.status)] })),
@@ -1228,12 +1328,29 @@ function openFind() {
 
 const SCHEMES = { radar: ["Radar", "#35f0a1"], trace: ["Trace", "#ffe03d"], waterfall: ["Waterfall", "#5b93ff"], ice: ["Ice", "#22dcf2"] };
 
+/** The first and last day someone is away. It ends by itself; "Back at work" ends it sooner. */
+function openLeave(someone) {
+  const form = $("form"), mine = someone.id === data.me.id, heading = mine ? "My leave" : `Leave for ${someone.name}`, [first, last] = someone.leave || [data.today, ""];
+  const put = async (days, words) => (await send(`/api/away/${someone.id}`, "POST", days)) && (form.close(), say(words));
+  const field = (label, name, value, min) => h("label", label, h("input", { name, type: "date", required: true, value, min }));
+  present(form, heading, h(".inside", h("form", { onsubmit: (event) => {
+    event.preventDefault();
+    const { first, last } = event.target.elements;
+    put({ first: first.value, last: last.value }, "Saved");
+  } },
+    h("h1", heading),
+    h("p.soft", mine ? "No morning or evening message while you are away, and everything else arrives without sound." : "No morning or evening message while they are away, and everything else arrives without sound."),
+    h(".pair", field("First day", "first", first), field("Last day", "last", last, data.today)),
+    h(".end", h("button.btn", { type: "button", onclick: () => form.close() }, "Close"), someone.leave && h("button.btn", { type: "button", onclick: () => put({}, mine ? "Welcome back" : `${someone.name} is back`) }, "Back at work"), h("button.btn.main", "Save")))));
+}
+
 function openMore() {
   const light = (name, text) => h("button", { "aria-pressed": String(document.documentElement.dataset.theme === name), onclick: () => (keepTheme(name), openMore()) }, text);
   present($("more"), "More", h(".inside", h(".row", h("h1.grow", matchMedia("(max-width:860px)").matches ? "More" : "Look and feel"), h("button.btn.icon", { "aria-label": "Close", onclick: () => $("more").close() }, icon("close"))),
     h(".pages", pages().filter((key) => !underThumb().includes(key)).map((key) => h("button.btn", { "data-id": `go-${key}`, onclick: () => ($("more").close(), go(key)) }, icon(key), viewName(key), key === "team" && data.asking > 0 && h("span.chip.blocked", String(data.asking))))),
     h(".swatches", { role: "group", "aria-label": "Colours" }, Object.entries(SCHEMES).map(([key, [name, colour]]) =>
       h("button.swatch", { "aria-pressed": String(document.documentElement.dataset.scheme === key), style: { "--tone": colour }, onclick: () => (keepScheme(key), openMore()) }, h("i"), name))),
+    h("button.btn", { "data-id": "my-leave", onclick: () => ($("more").close(), openLeave(person(data.me.id))) }, icon("calendar"), person(data.me.id).away ? awayTill(person(data.me.id)) : person(data.me.id).leave ? `Away from ${shortDate(person(data.me.id).leave[0])}` : "My leave"),
     h(".row", h(".pick", { role: "group", "aria-label": "Light or dark" }, light("light", "Light"), light("dark", "Dark")), h("span.grow"), h("button.btn", { onclick: signOut }, icon("out"), "Sign out"))));
 }
 
@@ -1284,14 +1401,17 @@ function draw({ enter = false, from = null, news = false } = {}) {
   hideTip();
   if (view === "board") markTab();
   if (enter) return countUp(main);
-  main.querySelectorAll(".ticket[data-id]").forEach((one) => glide(one, from?.[one.dataset.id] || was[one.dataset.id]));
+  // all places are read before anything moves, so the browser lays the page out once, not once for each card
+  [...main.querySelectorAll(".ticket[data-id]")].map((card) => [card, from?.[card.dataset.id] || was[card.dataset.id], card.getBoundingClientRect()]).forEach((move) => glide(...move));
 }
 
-/** Slide a card from where it was to where it is now. */
-function glide(card, old) {
-  if (calm.matches) return;
+const inWindow = (box) => box.bottom > 0 && box.top < innerHeight && box.right > 0 && box.left < innerWidth;
+
+/** Slide a card from where it was to where it is now, if either place can be seen: with hundreds of cards the rest would only cost time. */
+function glide(card, old, now) {
+  if (calm.matches || !(inWindow(now) || (old && inWindow(old)))) return;
   if (!old) return card.animate([{ opacity: 0, scale: 0.92 }, { opacity: 1, scale: 1 }], { duration: 320, easing: "cubic-bezier(.2,.8,.2,1)" });
-  const now = card.getBoundingClientRect(), x = old.left - now.left, y = old.top - now.top;
+  const x = old.left - now.left, y = old.top - now.top;
   if (Math.abs(x) + Math.abs(y) > 1) card.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], { duration: 420, easing: "cubic-bezier(.2,.8,.2,1)" });
 }
 
@@ -1349,7 +1469,7 @@ async function request(path, options) {
     say(body.detail || "That couldn't be saved. Check the fields and try again.", true);
   } catch (problem) {
     if (problem === "awake") return {};
-    offline ??= say("Can't reach the server. This page shows the last known state. I'll keep trying.", true, true);
+    if (!offline) (offline = say("Can't reach the server. Showing the last known state.", true, true)).classList.add("away");
   }
   return null;
 }
@@ -1417,6 +1537,26 @@ if (telegram) {
   window.TelegramGameProxy = { receiveEvent: heard }; // computers
   new MutationObserver(back).observe(document.body, { attributes: true, attributeFilter: ["open"], subtree: true });
   addEventListener("hashchange", back);
+  // header, background and bottom bar in the page's real colours; older Telegram ignores what it doesn't know
+  const paint = () => {
+    const colour = (element, name) => getComputedStyle(element).getPropertyValue(name).trim().replace(/^#(.)(.)(.)$/, "#$1$1$2$2$3$3");
+    const bars = colour($("side"), "--side");
+    telegram("web_app_set_header_color", { color: bars });
+    telegram("web_app_set_background_color", { color: colour(document.documentElement, "--page") });
+    telegram("web_app_set_bottom_bar_color", { color: bars });
+  };
+  paint();
+  new MutationObserver(paint).observe(document.documentElement, { attributeFilter: ["data-theme"] });
+  // closing asks first only while something typed into a form or a message box is unsent
+  let asks = false;
+  const unsent = () => {
+    const typed = [...document.querySelectorAll("#form[open] :is(input:not([type]), textarea), #panel textarea, main form input")].some((field) => field.value !== field.defaultValue);
+    if (typed !== asks) telegram("web_app_setup_closing_behavior", { need_confirmation: (asks = typed) });
+  };
+  document.addEventListener("input", unsent);
+  document.addEventListener("close", unsent, true);
+  const redrawn = new MutationObserver(unsent); // another ticket, or a saved form drawn anew
+  for (const part of [$("main"), $("panel"), $("form")]) redrawn.observe(part, { childList: true, subtree: true }); // main: a join request that was approved
   // that window can't save files, so they open in the phone's browser
   document.addEventListener("click", async (event) => {
     const link = event.target.closest("a[href^='/api/file/'], a[href^='/export.csv']");
@@ -1512,7 +1652,7 @@ $("panel").addEventListener("close", () => {
   const on = document.activeElement; // the browser may not have moved it out of the closed panel yet
   if (on === document.body || $("panel").contains(on)) $("main").querySelector(`[data-id="${$("panel").dataset.id}"]`)?.focus({ preventScroll: true });
 });
-$("form").addEventListener("close", refreshPanel); // it wasn't updated while the form was over it
+$("form").addEventListener("close", () => (($("form").oncancel = null), refreshPanel())); // it wasn't updated while the form was over it
 $("panel").addEventListener("focusout", (event) => event.target.closest("dl :is(select, input)") && setTimeout(refreshPanel, 400)); // nor while they were in a menu
 addEventListener("keydown", (event) => {
   if (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey) && data) return event.preventDefault(), void (document.querySelector("dialog[open]") || openFind());

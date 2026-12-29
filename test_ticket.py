@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import ticket as tk
-from ticket import IST, Ticket, Words, calendar_days, calendar_lines, changes, edit_gaps, find_gaps, load_words, only_said, settle, spoken_date, spoken_priorities, tidy
+from ticket import IST, Ticket, Words, calendar_days, calendar_lines, changes, edit_gaps, find_gaps, load_words, only_said, settle, spoken_date, spoken_priorities, tidy, unclear_date
 
 
 VOCAB = Words(["Meera"], ["K7", "ATE", "self-cal", "FIR"], ["K7"], [], {})
@@ -210,11 +210,33 @@ def test_every_spelling_change_is_shown_to_the_lead(words):
         ("in a month", date(2027, 1, 23)), ("in two months", date(2027, 2, 23)), ("by tomorrow", 24), ("day after tomorrow", 25), ("by Friday", 25), ("by Wednesday", 30), ("next Friday", date(2027, 1, 1)),
         ("in two weeks", date(2027, 1, 6)), ("end of the month", 31), ("on the 28th", 28), ("by 5 January", date(2027, 1, 5)),
         ("at month end", 31), ("Prepare the month end report by Friday", 25), ("by the 28th", 28), ("by the 28th please", 28), ("push it to the 28th", 28), ("test on the 2nd ADC", None), ("on May 2", date(2027, 5, 2)),
+        ("by 5th", date(2027, 1, 5)), ("by 31st, high priority", 31), ("due 31st", 31), ("before 30th please", 30), ("due on 28th.", 28), ("by 5th of next month", date(2027, 1, 5)),
+        ("by January first", date(2027, 1, 1)), ("due January the twenty first", date(2027, 1, 21)), ("by 13/1", date(2027, 1, 13)), ("by 1/13", date(2027, 1, 13)), ("by 5/5", date(2027, 5, 5)), ("by 13/1/2028", date(2028, 1, 13)),
+        ("by 5/1", None), ("by 5/1/2027", None), ("by 2nd stage", None), ("by 2nd FIR filter", None), ("on 5th", None), ("the gain drops by 3rd order", None), ("before 24/7 operation", None), ("drive pins by 16/8 split", None),
+        ("Filter the spurs by 5th and 7th harmonics", None), ("suppress by 3rd, 5th and 7th", None), ("limit it by 2nd or 3rd stage", None),
+        ("driven by 2nd low-pass stage", None), ("sample by 2nd high speed ADC", None), ("delayed by 2nd critical path", None), ("by 5th high priority", date(2027, 1, 5)), ("by 5th, urgent", date(2027, 1, 5)),
+        ("from January first principles", None), ("by January second stage", None), ("ratio 13/1", None),
         ("start Monday, finish Friday", None), ("check pin 24", None), ("the 3rd stage", None), ("on the 2nd channel", None), ("it may 2 times fail", None),
     ],
 )  # fmt: skip
 def test_code_works_out_the_date(said, day):
     assert spoken_date(said, date(2026, 12, 23)) == (date(2026, 12, day) if isinstance(day, int) else day)  # a Wednesday
+
+
+def test_a_date_in_figures_that_was_read_is_not_called_missing():
+    ticket = make(title="Call vendor", details="Call the vendor.", owner=None, project_code=None, priority=None, due_date=date(2027, 1, 13))
+    assert find_gaps("Call the vendor by 13/1", ticket, NOTHING) == ([], [])
+    assert settle(make(details="Send it to the lab by 13/1.", due_date=date(2027, 1, 13)), date(2026, 12, 23)) == "Send it to the lab."
+
+
+@pytest.mark.parametrize("said, heard", [
+    ("check it by 5/1", "I heard “by 5/1”. That can be 5 January or 1 May"), ("Due 2/3/2027.", "I heard “Due 2/3/2027”. That can be 2 March or 3 February"),
+    ("by 5/5", ""), ("by 13/1", ""), ("by 1/2 dB", ""), ("pins 5/1", ""), ("by 40/2", ""),
+    ("Attenuate the tone by 1/2", ""), ("divide the clock by 1/4 and test it", ""), ("the gain dropped by 1/8", ""),
+    ("Divide the clock. Do it by 5/1", "I heard “by 5/1”. That can be 5 January or 1 May"),
+])  # fmt: skip
+def test_a_date_that_can_mean_two_things_is_named(said, heard):
+    assert unclear_date(said) == heard
 
 
 @pytest.mark.parametrize(

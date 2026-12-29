@@ -13,12 +13,17 @@ from typing import BinaryIO, Callable, Iterable, Literal, NamedTuple
 from zoneinfo import ZoneInfo
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 log = logging.getLogger("ticket")
 IST = ZoneInfo("Asia/Kolkata")
 VOCAB_FILES = [Path(__file__).with_name(name) for name in ("vocab.private.txt", "vocab.txt")]  # the first is optional and never shared
 WEEKDAYS = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()
+
+
+def one_line(text: str) -> str:
+    """Titles and names are one line, or a line break in one would look like a line of the bot's own."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", text).split())
 
 
 class Ticket(BaseModel):
@@ -29,6 +34,11 @@ class Ticket(BaseModel):
     project_code: str | None
     priority: Literal["P0", "P1", "P2", "P3"] | None
     due_date: date | None
+
+    @field_validator("title", "project_code")
+    @classmethod
+    def _one_line(cls, value: str | None) -> str | None:
+        return value and one_line(value)
 
 
 # --- names and terms --------------------------------------------------------
@@ -486,6 +496,16 @@ _MONTH = "|".join(sorted(MONTH_NUMBER, key=len, reverse=True)).replace("may", "(
 _DAY = "|".join(day.lower() for day in WEEKDAYS)
 _COUNT = "|".join(COUNT) + r"|\d{1,3}"
 _YEAR = r"(?:,? (?P<year{}>20\d\d|next year)\b)?"
+_DATE_BY = r"(?:(?<=\bby )|(?<=\bbefore )|(?<=\bdue )|(?<=\bdue on ))"
+# without "the" or a figure a day can be hardware ("by 2nd stage"), so only where the sentence clearly goes on to something else
+_DATE_ENDS = (r"(?!\s*(?:,|and\b|or\b)\s*(?:(?:and|or) )?\d+(?:st|nd|rd|th)\b)"  # "by 5th and 7th harmonics"
+              r"(?=\s*(?:$|[.,;:!?)\n])|\s+(?:and|or|please|with|at|for|so|as|if|but|then|is|priority|(?:high|low|medium)[ -]priority|urgent|critical(?![ -]path)|latest|morning|evening|noon|sir|without)\b)")
+_ORDINALS = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split()
+_ORDINALS += [f"twenty {one}" for one in _ORDINALS[:9]] + ["thirtieth", "thirty first"]
+_NTH_DAY = "|".join(word.replace(" ", "[ -]") for word in sorted(_ORDINALS, key=len, reverse=True))
+# day/month in figures, only where it can't be read the other way round: "13/1", "1/13", "5/5"
+_HIGH, _LOW = r"(?:1[3-9]|2\d|3[01])", r"(?:0?[1-9]|1[0-2])"
+_FIGURES = (rf"(?!24/7\b)(?:(?P<day5>{_HIGH})/(?P<num5>{_LOW})|(?P<num6>{_LOW})/(?P<day6>{_HIGH})|(?P<day7>{_LOW})/(?P<num7>(?P=day7)))(?:/(?P<year5>20\d\d))?")
 DATE_PHRASES = re.compile(
     rf"(?P<after_tomorrow>day after tomorrow)|(?P<tomorrow>tomorrow)|(?P<today>\btoday|\btonight|\beod\b|end of the day)"
     rf"|\b(?<!last )(?<!past )(?P<next>next )?(?P<weekday>{_DAY})\b(?: (?P<week_after>next week))?"
@@ -496,7 +516,10 @@ DATE_PHRASES = re.compile(
     # only a deadline: "on the 2nd channel" and "the 3rd stage" are hardware
     rf"|(?:(?<=\bby )|(?<=\bon )|(?<=\bbefore )|(?<=\buntil )|(?<=\btill )|(?<=\bthan )|(?<=\bpush it to )|(?<=\bmove it to )|(?<=\bchange it to )"
     rf"|(?<=\bdeadline is )|(?<=\bdate is )|(?<=\bdate )|(?<=\bdeadline )|(?<=\bmake it )|(?<=\bdue ))the (?P<day3>\d{{1,2}})(?:st|nd|rd|th)\b(?: of (?P<which>this|next) month\b)?"
-    rf"(?![ -](?:channel|stage|pipeline|pin|port|connector|board|card|chip|core|unit|bit|byte|register|revision|rev|layer|lane|bank|slot|clock|edge|cycle|pulse|harmonic|order|tap|interrupt|FPGA|ADC|DAC|DDR|one)s?\b)",
+    rf"(?![ -](?:channel|stage|pipeline|pin|port|connector|board|card|chip|core|unit|bit|byte|register|revision|rev|layer|lane|bank|slot|clock|edge|cycle|pulse|harmonic|order|tap|interrupt|FPGA|ADC|DAC|DDR|one)s?\b)"
+    rf"|{_DATE_BY}(?P<day4>\d{{1,2}})(?:st|nd|rd|th)\b(?: of (?P<which4>this|next) month\b)?{_DATE_ENDS}"
+    rf"|{_DATE_BY}(?P<month8>{_MONTH})\.? (?:the )?(?P<nth>{_NTH_DAY})\b{_DATE_ENDS}"
+    rf"|{_DATE_BY}{_FIGURES}{_DATE_ENDS}",
     re.I,
 )
 
@@ -585,13 +608,29 @@ def spoken_dates(said: str, today: date) -> set[date]:
         elif m["end_month"]:
             dates.add((today.replace(day=1) + timedelta(32)).replace(day=1) - timedelta(1))
         else:
-            name, month = m["month"] or m["month2"], None
+            name, month = m["month"] or m["month2"] or m["month8"], None
+            which, figures = m["which"] or m["which4"], m["num5"] or m["num6"] or m["num7"]
             if name:
                 month = MONTH_NUMBER[name.lower()]
-            elif m["which"]:
-                month = today.month if m["which"].lower() == "this" else today.month % 12 + 1
-            dates.add(_coming(today, int(m["day"] or m["day2"] or m["day3"]), month, m["year"] or m["year2"] or ""))
+            elif figures:
+                month = int(figures)
+            elif which:
+                month = today.month if which.lower() == "this" else today.month % 12 + 1
+            day = _ORDINALS.index(m["nth"].lower().replace("-", " ")) + 1 if m["nth"] else int(m["day"] or m["day2"] or m["day3"] or m["day4"] or m["day5"] or m["day6"] or m["day7"])
+            dates.add(_coming(today, day, month, m["year"] or m["year2"] or m["year5"] or ""))
     return dates - {None}
+
+
+_SCALED = re.compile(r"\b(?:attenuat|divid|multipl|scal|reduc|increas|decreas|drop|rais|lower|shift|back(?:ed)? off)\w*\b[^.,;!?\n]{0,40}$", re.I)  # "attenuate it by 1/2"
+
+
+def unclear_date(said: str) -> str:
+    """"By 5/1" is 5 January to some and 1 May to others, so no date is read from it. What to tell them, or nothing."""
+    for m in re.finditer(rf"\b(?:by|before|due(?: on)?) (\d{{1,2}})/(\d{{1,2}})(?:/(?:20)?\d\d)?(?![\w/%]|[.:]\d| ?(?:{MEASURES})\b)", said, re.I):
+        one, other = int(m[1]), int(m[2])
+        if 0 < one <= 12 and 0 < other <= 12 and one != other and not _SCALED.search(said[:m.start()]):
+            return f"I heard “{m[0]}”. That can be {one} {month_name[other]} or {other} {month_name[one]}"
+    return ""
 
 
 def spoken_date(said: str, today: date) -> date | None:
@@ -1400,6 +1439,7 @@ def find_gaps(source: str, ticket: Ticket, words: Words) -> tuple[list[str], lis
         month = f"{due:%b}[a-z]*"
         heard = re.sub(rf"\b{due.day}(?:st|nd|rd|th)\b|\b{due.day} (?={month})|(?<={due:%b} ){due.day}\b", "", heard)
         heard = re.sub(rf"\b({due:%B}) {due.day}\b", r"\1", heard)
+        heard = re.sub(rf"(?<![\w/])(?:0?{due.day}/0?{due.month}|0?{due.month}/0?{due.day})(?:/{due.year})?(?![\w/])", "", heard)
         heard = re.sub(r"\bin (?:\w+) (?:days?|weeks?|months?)\b", "", heard)
 
     also = " ".join(also for also, program in words.programs_as.items() if program == ticket.project_code)  # said, and in the program field

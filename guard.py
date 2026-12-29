@@ -102,7 +102,10 @@ PICTURE = re.compile(rb"\x89PNG|\xff\xd8\xff|GIF8|BM.{4}\0{4}|II\*\0|MM\0\*|RIFF
 SOUND_OR_VIDEO = re.compile(rb"....ftyp|\x1aE\xdf\xa3|RIFF....(?:AVI |WAVE)|ID3|OggS|FLV|\0\0\x01\xba|#!AMR", re.S)
 PICTURE_NAME = r"(?i)\.(?:png|jpe?g|jfif|gif|webp|bmp|tiff?|heic|heif|avif|ico)$"
 VIDEO_NAME = r"(?i)\.(?:mp4|m4v|mov|mkv|avi|webm|wmv|flv|mpe?g|3gp|mp3|m4a|wav|ogg|oga|opus|aac|amr|flac)$"
-PROGRAM_NAME = r"(?i)\.(?:exe|msi|msix|bat|cmd|com|scr|pif|ps1|psm1|vbs|vbe|js|jse|wsf|hta|lnk|url|reg|jar|apk|dll|cpl|html?|xhtml|mht|svg)$"
+PROGRAM_NAME = (
+    r"(?i)\.(?:exe|msi|msix|bat|cmd|com|scr|pif|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|ws|wsc|sct|hta|chm|msc|lnk|url|scf|settingcontent-ms|appref-ms|reg|jar|apk|dll|cpl"
+    r"|docm|dotm|xlsm|xltm|xlam|pptm|potm|ppam|ppsm|html?|xhtml|mht|svg)$"  # the second line's first: Office files that carry macros
+)
 _seen = threading.Lock()
 
 

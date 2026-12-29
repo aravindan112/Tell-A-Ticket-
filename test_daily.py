@@ -1,6 +1,7 @@
 """Which tickets the day's messages name, when they go out and what an admin can change."""
 
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -39,7 +40,7 @@ def add(db, monkeypatch):
         ticket_id = store.add_draft(db, by, title, 0, parent)
         due_date = None if due is None else TODAY + timedelta(days=due)
         store.update(db, ticket_id, ticket=Ticket(title=title, details="", owner=None, project_code=program, priority=priority, due_date=due_date).model_dump_json())
-        store.confirm(db, ticket_id)
+        store.confirm(db, ticket_id, reopens=True)
         if owner:
             store.assign(db, ticket_id, store.person(db, owner), ASHA)
             for step in ("in_progress", status) if status in ("blocked", "done") else (status,):
@@ -141,6 +142,57 @@ def test_the_recap_says_what_happened_and_names_each_ticket_once(db, add):
     assert "ask in the ticket's messages on the /dashboard" in said
 
 
+def test_a_ticket_nobody_has_started_for_two_days_is_named(db, add):
+    add("Sleeping", age=6, by=MOHAN), add("Given today"), add("Given yesterday", age=1)
+    main = add("Split and waiting", owner=ASHA, age=6, by=MOHAN)
+    add("Its part", parent=main, age=6)
+    begun = add("Split and moving", owner=ASHA, age=6, by=MOHAN)
+    add("Moving part", parent=begun, status="in_progress")
+    for who, titles in ((ASHA, ("Sleeping", "Its part")), (MOHAN, ("Sleeping", "Split and waiting"))):
+        said = text(daily.write(db, someone(db, who), "recap", NOON))
+        group = said.split("Not started for 2 days or more</b>\n")[1].split("\n\n")[0]
+        assert [line.split(" · ")[2].split(" (")[0] for line in group.split("\n")] == list(titles), group
+        assert "quiet day" not in said and "ask in the ticket's messages" in said and "No news" not in said
+    assert "Sleeping" not in str(daily.write(db, someone(db, CHITRA), "recap", NOON))
+
+
+def test_a_blocked_ticket_says_how_many_working_days_it_has_been_and_the_longest_comes_first(db, add, monkeypatch):
+    add("Today", status="blocked", reason="a cable")
+    week = add("Week", status="blocked", reason="the board", age=6)  # last Thursday
+    add("Days", status="blocked", reason="a licence", age=1, due=1)
+    add("Urgent", status="blocked", reason="parts", priority="P0")
+    at(monkeypatch, 1)
+    store.comment(db, week, "Still the board", BEN)
+    store.update(db, week, blocked_reason="the new board")  # a new reason does not start the count again
+    said = text(daily.write(db, someone(db, ASHA), "recap", NOON))
+    assert "Week (Ben), blocked for 4 days: the new board" in said and "Days (Ben), blocked for 1 day: a licence" in said and "Today (Ben): a cable" in said
+    assert [said.index(title) for title in ("Urgent (", "Week (", "Days (", "Today (")] == sorted(said.index(title) for title in ("Urgent (", "Week (", "Days (", "Today ("))
+    morning = text(daily.write(db, someone(db, BEN), "morning", NOON))
+    assert "blocked for 4 days: the new board" in morning and "blocked, a cable" in morning
+    at(monkeypatch, 1)
+    store.set_status(db, week, "in_progress", BEN), store.set_status(db, week, "blocked", BEN, "parts")
+    assert daily.blocked_days(db, store.get(db, week), TODAY) == 1, "it counts from the last move into Blocked"
+
+
+def test_the_recap_says_who_is_away_today_to_those_who_give_them_work(db, add):
+    add(owner=BEN), add(owner=CHITRA, by=MOHAN)
+    store.add_person(db, "Lata", "admin")
+    db.execute("UPDATE people SET reports_to = 5 WHERE id = ?", (CHITRA,))
+    add(owner=5)
+    store.set_away(db, BEN, TODAY, TODAY + timedelta(2), ASHA)
+    store.set_away(db, CHITRA, TODAY - timedelta(1), TODAY, ASHA)
+    store.set_away(db, 5, TODAY + timedelta(1), TODAY + timedelta(2), ASHA)
+    said = lambda person: daily.recap(db, store.person(db, person), NOON)[0]
+    assert "Away today: Ben (till Fri 25 Dec), Chitra (till Wed 23 Dec)\n" in said(ASHA) + "\n"
+    assert "Away today: Chitra (till Wed 23 Dec)" in said(5) and "Ben (till" not in said(5)
+    assert "Away today" not in said(MOHAN)
+
+
+def test_a_ticket_blocked_for_months_is_not_said_to_be_blocked_for_less(db, add):
+    ticket_id = add("Long", status="blocked", reason="the vendor", age=140)  # twenty weeks
+    assert daily.blocked_days(db, store.get(db, ticket_id), TODAY) == 100
+
+
 def test_the_recap_of_a_very_busy_day_is_still_one_message(db, add):
     long = "🔧" * 40 + " Check the reference clock of the second receiver board"
     for n in range(6):
@@ -159,7 +211,29 @@ def test_the_recap_shows_what_engineers_added_for_themselves(db, add):
     add("Clock check", by=BEN, status="in_progress", priority="P1"), add("Given work", status="in_progress"), add("Older", by=BEN, status="blocked", reason="parts", age=3)
     said = text(daily.write(db, someone(db, ASHA), "recap", NOON))
     assert "Engineers added for themselves today\n🟠 K7-1 · P1 · Clock check (Ben, self-added)" in said.replace("</b>", "").replace("<b>", "")
-    assert "Given work (Ben)" in said and "Older (Ben, self-added): parts" in said and said.count("Clock check") == 1
+    assert "Given work (Ben)" in said and "Older (Ben, self-added), blocked for 3 days: parts" in said and said.count("Clock check") == 1
+
+
+@pytest.mark.parametrize(
+    "newest, free, line",
+    [
+        ("2026-12-22", 9e9, None),
+        ("2026-12-21", 9e9, "⚠️ No backup since 21 Dec. Check the PC."),
+        (None, 9e9, "⚠️ No backup yet. Check the PC."),
+        ("2026-12-23", 4e9, "⚠️ The PC's disk is nearly full. Check the PC."),
+        ("2026-12-01", 4e9, "⚠️ No backup since 1 Dec and the PC's disk is nearly full. Check the PC."),
+    ],
+)
+def test_only_a_super_admins_recap_says_the_backup_or_the_disk_is_in_trouble(db, add, monkeypatch, tmp_path, newest, free, line):
+    monkeypatch.setattr(daily.shutil, "disk_usage", lambda path: NS(free=free))
+    (tmp_path / "backups").mkdir()
+    if newest:
+        db.execute("VACUUM INTO ?", (str(tmp_path / "backups" / f"tickets-{newest}.db"),))
+    (tmp_path / "backups" / "tickets-2026-12-23.db").touch() if newest != "2026-12-23" else None  # an empty one is no backup
+    add("Work", by=MOHAN)
+    said = {someone_id: text(daily.write(db, someone(db, someone_id), "recap", NOON)) for someone_id in (ASHA, MOHAN)}
+    assert [part for part in said[ASHA].split("\n\n") if part.startswith("⚠️")] == ([line] if line else [])
+    assert "⚠️" not in said[MOHAN]
 
 
 def test_a_project_manager_hears_only_about_their_own_tickets_and_an_engineer_gets_no_recap(db, add):
@@ -167,6 +241,35 @@ def test_a_project_manager_hears_only_about_their_own_tickets_and_an_engineer_ge
     said = text(daily.write(db, someone(db, MOHAN), "recap", NOON))
     assert "1 open" in said and "Secret" not in said
     assert daily.write(db, someone(db, BEN), "recap", NOON) is None
+
+
+def test_a_project_managers_recap_has_a_line_for_every_open_request(db, add):
+    main = add("Bring up the channel", owner=ASHA, status="in_progress", by=MOHAN, age=1)
+    add("Close timing", status="done", parent=main), add("Write the report", parent=main)
+    add("Test the board", by=MOHAN, due=2), add("Late one", by=MOHAN, due=-1), add("Finished one", by=MOHAN, status="done"), add("Not theirs")
+    said = text(daily.write(db, someone(db, MOHAN), "recap", NOON))
+    group = said.split("Your other requests</b>\n")[1].split("\n\n")[0].split("\n")
+    assert group == ["🔵 K7-4 · P2 · Test the board (Ben) · due Fri 25 Dec · new", f"🔵 K7-{main} · P2 · Bring up the channel (Asha R) · in progress · 1 of 2 parts done"]
+    assert said.count("Late one") == 1 and "Not theirs" not in said and "quiet day" not in said
+    assert "Your" not in text(daily.write(db, someone(db, ASHA), "recap", NOON))
+    for n in range(daily.MOST):
+        add(f"More {n}", by=MOHAN)
+    assert "+ 2 more" in text(daily.write(db, someone(db, MOHAN), "recap", NOON))
+
+
+def test_the_last_recap_of_the_week_names_what_was_finished_in_it(db, add):
+    add("Monday work", status="done", age=2), add("Todays work", status="done"), add("Last week", status="done", age=4), add("Still going")
+    assert "this week" not in text(daily.write(db, someone(db, ASHA), "recap", NOON))  # a Wednesday
+    daily.change(db, "holiday 24 Dec", TODAY), daily.change(db, "holiday 25 Dec", TODAY)  # which makes it the last working day
+    said = text(daily.write(db, someone(db, ASHA), "recap", NOON))
+    assert "\nFinished this week: 2\n" in said and "1 finished · 1 open" in said and "Last week" not in said
+    assert "Finished earlier this week</b>\n🔵 K7-1 · P2 · Monday work (Ben)" in said and said.count("Todays work") == 1
+    add("Theirs", by=MOHAN)
+    theirs = text(daily.write(db, someone(db, MOHAN), "recap", NOON))
+    assert "this week" not in theirs and "Monday work" not in theirs
+    for n in range(daily.MOST):
+        add(f"Old {n}", status="done", age=1)
+    assert "+ 1 more" in text(daily.write(db, someone(db, ASHA), "recap", NOON))
 
 
 def test_a_split_ticket_counts_once_and_its_parts_are_its_news(db, add):
@@ -217,6 +320,13 @@ def test_an_admin_changes_times_days_and_holidays(db):
     assert daily.change(db, "Evening OFF", TODAY) and daily.due(db, moment(23, "17:30")) == [] and "Evening, how far are you: off" in daily.schedule(db, TODAY)
     assert daily.change(db, "days mon-sat", TODAY) and daily.workdays(db)[-1] == "sat"
     assert daily.change(db, "days monday, wed", TODAY) and daily.workdays(db) == ["mon", "wed"]
+
+
+def test_the_times_say_who_changed_them_last_and_when(db):
+    assert "Changed by" not in daily.schedule(db, TODAY)
+    daily.change(db, "morning 8:00", TODAY, "Ben"), daily.change(db, "holiday 25 Dec", TODAY, "Asha R")
+    assert not daily.change(db, "morning soon", TODAY, "Chitra")
+    assert "Changed by Asha R on 23 Dec" in daily.schedule(db, date(2027, 1, 2))
 
 
 @pytest.mark.parametrize("words", ["morning", "morning 25:00", "morning 9:75", "recap 23:00", "days", "days fri-mon", "days funday", "holiday", "holiday soon", "lunch 13:00", "9:30"])
@@ -300,6 +410,41 @@ def test_a_ticket_that_was_only_held_up_by_the_network_is_not_called_forgotten(d
     store.tell(db, ASHA, ticket_id, ASHA, own=True)
     assert not daily.reminded(db, store.get(db, ticket_id))
     assert reminders(db, monkeypatch, NOON, 1) == ["Wed 12:30"]
+
+
+def test_the_morning_message_names_what_was_never_sent(db, add, monkeypatch, wrote):
+    old = [wrote(NOON - timedelta(days=n)) for n in (6, 5, 4, 3)]
+    wrote(NOON - timedelta(days=8))  # after a week nobody is asked about it every morning any more
+    wrote(NOON, shown=False), wrote(NOON - timedelta(minutes=5))  # never seen, or still being looked at
+    monkeypatch.setattr(store, "now", lambda: NOON.isoformat(timespec="seconds"))
+    said = text(daily.write(db, someone(db, ASHA), "morning", NOON))
+    assert said.startswith("☀️") is False and "Start with" not in said  # it is noon, and there is nothing else
+    group = said.split("Not sent yet</b>\n")[1].split("\n")
+    assert group == [*(f"#{n} Check the fan" for n in old[:0:-1]), "+ 1 more", f"To send or cancel one, send me “show #{old[-1]}” and tap a button under it."]
+    assert "Not sent" not in str(daily.write(db, someone(db, BEN), "morning", NOON))
+    add(owner=ASHA)
+    said = text(daily.write(db, someone(db, ASHA), "morning", NOON))
+    assert "Start with" in said and "Not sent yet" in said
+
+
+def test_a_ticket_that_could_not_be_written_is_named_by_their_words(db, monkeypatch):
+    monkeypatch.setattr(store, "now", lambda: (NOON - timedelta(days=3)).isoformat(timespec="seconds"))
+    ticket_id = store.add_draft(db, ASHA, "Check the fan\non the K7 board", 0)
+    store.update(db, ticket_id, note="{}")  # as begin() leaves it when writing fails
+    store.set_card(db, ticket_id, ASHA, message_id=1)
+    monkeypatch.setattr(store, "now", lambda: NOON.isoformat(timespec="seconds"))
+    assert f"#{ticket_id} Check the fan on the K7 board\n" in text(daily.write(db, someone(db, ASHA), "morning", NOON))
+
+
+@pytest.mark.parametrize("days_ago, reminded, sends", [(0, True, False), (1, False, False), (1, True, False), (2, False, True), (2, True, False)])
+def test_no_message_goes_out_only_for_an_unsent_ticket_on_a_day_it_is_reminded(db, monkeypatch, wrote, days_ago, reminded, sends):
+    ticket_id = wrote(NOON.replace(hour=7) - timedelta(days=days_ago))
+    monkeypatch.setattr(store, "now", lambda: NOON.replace(hour=8).isoformat(timespec="seconds"))
+    if reminded:
+        store.tell(db, ASHA, ticket_id, ASHA, own=True)
+    morning = NOON.replace(hour=9)
+    assert bool(daily.write(db, someone(db, ASHA), "morning", morning)) is sends
+    assert daily.write(db, someone(db, ASHA), "morning", morning, asked=True)  # /today says it whenever they ask
 
 
 def test_the_evening_reminder_goes_off_with_the_evening_message(db, monkeypatch, wrote):

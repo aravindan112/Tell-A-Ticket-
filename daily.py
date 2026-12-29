@@ -2,6 +2,7 @@
 
 import json
 import re
+import shutil
 import sqlite3
 from datetime import date, datetime, time, timedelta
 from html import escape
@@ -14,6 +15,7 @@ STILL_USEFUL = timedelta(hours=2)  # sent this much later at most, if the PC was
 WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MOST = 5  # tickets in a message; a longer list isn't read
 ALSO = 10  # and this many more by their title only
+UNSENT = 3  # tickets they wrote and didn't send, named in the morning
 QUIET_DAYS = 2
 FORGOTTEN = timedelta(minutes=30)  # a ticket written but not sent for this long was probably forgotten
 MARKS = {"P0": "🔴", "P1": "🟠", "P2": "🔵", "P3": "⚪"}
@@ -41,9 +43,24 @@ def is_workday(db: sqlite3.Connection, day: date) -> bool:
 
 
 def workdays_since(db: sqlite3.Connection, moment: str, today: date) -> int:
-    """0 for today, 1 if it was on the last working day or the days off after it, and so on. Counts at most 60 days back."""
-    then = datetime.fromisoformat(moment).date()
-    return sum(is_workday(db, today - timedelta(n)) for n in range(min((today - then).days, 60)))
+    """0 for today, 1 if it was on the last working day or the days off after it, and so on. Counts at most two years back."""
+    then, week, off = datetime.fromisoformat(moment).date(), workdays(db), set(holidays(db))  # read once, as the days can be many
+    since = (today - timedelta(n) for n in range(min((today - then).days, 730)))
+    return sum(WEEK[day.weekday()] in week and day.isoformat() not in off for day in since)
+
+
+def blocked_since(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+    """When it last moved into Blocked. A new reason while it is blocked doesn't start the count again."""
+    if row["status"] != "blocked":
+        return None
+    moved = "SELECT max(at) FROM history WHERE ticket_id = ? AND kind = 'status' AND text LIKE 'moved it to Blocked%'"
+    return db.execute(moved, (row["id"],)).fetchone()[0]
+
+
+def blocked_days(db: sqlite3.Connection, row: sqlite3.Row, today: date) -> int:
+    """Working days. 0 on the day it happened, and for a ticket that isn't blocked."""
+    since = blocked_since(db, row)
+    return workdays_since(db, since, today) if since else 0
 
 
 def due(db: sqlite3.Connection, now: datetime) -> list[str]:
@@ -79,6 +96,18 @@ def unsent(db: sqlite3.Connection, now: datetime) -> list[sqlite3.Row]:
     return [row for row in rows.fetchall() if forgotten(row)]
 
 
+def never_sent(db: sqlite3.Connection, person_id: int, now: datetime) -> list[sqlite3.Row]:
+    """What they wrote, saw and left unsent in the last week. The newest first."""
+    rows = db.execute("SELECT tickets.* FROM tickets JOIN cards ON ticket_id = id AND person_id = requester_id WHERE status = 'draft' AND requester_id = ? AND updated_at IS NOT NULL ORDER BY id DESC", (person_id,))
+    return [row for row in rows.fetchall() if FORGOTTEN <= now - datetime.fromisoformat(row["updated_at"]) < timedelta(7)]
+
+
+def _reminder_today(db: sqlite3.Connection, row: sqlite3.Row, today: date) -> bool:
+    """unsent() brings this one back today, or has done."""
+    last = reminded(db, row)
+    return workdays_since(db, row["updated_at"], today) <= 1 or bool(last and last.date() == today)
+
+
 USAGE = """To change them, send for example:
 /reminders morning 9:30
 /reminders evening off
@@ -92,11 +121,22 @@ def schedule(db: sqlite3.Connection, today: date) -> str:
     lines = [f"{says[kind]}: {f'{at:%H:%M}' if (at := time_of(db, kind)) else 'off'}" for kind in KINDS]
     off = [f"{day:%a} {day.day} {day:%b}" for text in sorted(holidays(db)) if (day := date.fromisoformat(text)) >= today]
     days = ", ".join(day.capitalize() for day in workdays(db)) or "none"
-    return "\n".join(["⏰ Messages I send by myself, the same for everyone", *lines, "A ticket you wrote but didn't send: after 30 minutes, and with the evening message", f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", "", USAGE])
+    last = []
+    if changed := store.setting(db, "changed", ""):  # any admin can, so say who did
+        when, by = changed.split(" ", 1)
+        last = [f"Changed by {by} on {date.fromisoformat(when).day} {date.fromisoformat(when):%b}"]
+    return "\n".join(["⏰ Messages I send by myself, the same for everyone", *lines, "A ticket you wrote but didn't send: after 30 minutes, and with the evening message", f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", *last, "", USAGE])
 
 
-def change(db: sqlite3.Connection, words: str, today: date) -> bool:
+def change(db: sqlite3.Connection, words: str, today: date, by: str = "") -> bool:
     """Carry out what an admin wrote after /reminders. False if it isn't clear."""
+    done = _change(db, words, today)
+    if done and by:
+        store.set_setting(db, "changed", f"{today.isoformat()} {by}")
+    return done
+
+
+def _change(db: sqlite3.Connection, words: str, today: date) -> bool:
     what, _, rest = words.lower().strip().partition(" ")
     rest = rest.strip()
     if what in KINDS:
@@ -192,8 +232,11 @@ def _state(db: sqlite3.Connection, row: sqlite3.Row, ticket: tk.Ticket, today: d
     if row["status"] == "assigned" and row["assigned_at"]:
         waiting = workdays_since(db, row["assigned_at"], today)
         said = "new" if waiting <= 1 else f"not started for {waiting} working days"
+    stuck = blocked_days(db, row, today)
+    if stuck:
+        said += f" for {stuck} day{'s' * (stuck != 1)}"
     if row["status"] == "blocked" and row["blocked_reason"]:
-        said += f", {row['blocked_reason'][:80]}"
+        said += f"{':' if stuck else ','} {row['blocked_reason'][:80]}"
     when = None
     if ticket.due_date and row["status"] in store.OPEN:
         days = (today - ticket.due_date).days
@@ -212,7 +255,8 @@ def _block(db: sqlite3.Connection, row: sqlite3.Row, today: date) -> str:
 
 
 def _line(row: sqlite3.Row) -> str:
-    return escape(f"{store.number(row)} {_short(store.title(row), 60)}", quote=False)
+    title = store.title(row) if row["ticket"] else " ".join(row["source"].split())  # an unsent one that couldn't be written yet
+    return escape(f"{store.number(row)} {_short(title, 60)}", quote=False)
 
 
 Message = tuple[str, list[list[tuple[str, str]]]]  # HTML, and rows of buttons
@@ -238,6 +282,10 @@ def morning(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: da
         if nobody:
             names = [_line(row) for row in nobody[:MOST]]
             parts.append("❓ <b>Nobody has these yet</b>\n" + "\n".join(names) + (f"\n+ {len(nobody) - MOST} more" if len(nobody) > MOST else ""))
+    if drafts := never_sent(db, person["id"], now):
+        more = [f"+ {len(drafts) - UNSENT} more"] if len(drafts) > UNSENT else []
+        how = f"To send or cancel one, send me “show {store.number(drafts[0])}” and tap a button under it."
+        parts.append("\n".join(["⏰ <b>Not sent yet</b>", *map(_line, drafts[:UNSENT]), *more, escape(how, quote=False)]))
     steps = {"assigned": [("Start", "start")], "blocked": [("Go on with", "start")], "in_progress": [("Blocked", "block"), ("Done", "done")]}
     rows = [[(f"{text} #{row['id']}", f"day:{action}:{row['id']}") for text, action in steps.get(row["status"], [])] for row in shown]
     single = [button for row in rows if len(row) == 1 for button in row]
@@ -266,6 +314,19 @@ def evening(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: da
     return "\n\n".join([f"🌇 <b>{first}, how far are these?</b>", *parts, hint]), buttons + rest
 
 
+def _in_trouble(today: date) -> str | None:
+    """For a super admin, who can do something about it: the backup or the disk."""
+    newest = store.backups()[-1:]
+    since = date.fromisoformat(newest[0].stem[-10:]) if newest else None
+    wrong = []
+    if not since or since < today - timedelta(days=1):
+        wrong.append(f"no backup since {since.day} {since:%b}" if since else "no backup yet")
+    if shutil.disk_usage(store.HERE).free < store.KEEP_FREE:
+        wrong.append("the PC's disk is nearly full")
+    said = " and ".join(wrong)
+    return f"⚠️ {said[0].upper()}{said[1:]}. Check the PC." if said else None
+
+
 def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message | None:
     """What happened today with the tickets this person may see. Each ticket is named once."""
     today = now.date()
@@ -282,11 +343,21 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
     open_ids = {row["id"] for row in rows if row["status"] in store.OPEN}
     seen = {row["parent_id"] for row in rows}
     # whoever doesn't see the parts, a project manager, hears here that one is blocked
-    stuck = {ticket_id: part["blocked"] for ticket_id, part in store.progress(db).items() if part["blocked"] and ticket_id not in seen}
+    parts_of = store.progress(db)
+    unfinished = {ticket_id for ticket_id, part in parts_of.items() if part["done"] < part["total"]}
+    stuck = {ticket_id: part["blocked"] for ticket_id, part in parts_of.items() if part["blocked"] and ticket_id not in seen}
     groups = {"✅ <b>Finished today</b>": [], "⛔ <b>Blocked</b>": [], "⏰ <b>Late</b>": [], "❓ <b>Nobody has these yet</b>": [], "🙋 <b>Engineers added for themselves today</b>": [],
-              "▶️ <b>Started today</b>": [], f"💤 <b>No news for {QUIET_DAYS} days or more</b>": []}  # fmt: skip
-    done, blocked, late, nobody, added, started, quiet = groups.values()
+              "▶️ <b>Started today</b>": [], f"💤 <b>No news for {QUIET_DAYS} days or more</b>": [],
+              f"⏳ <b>Not started for {QUIET_DAYS} days or more</b>": []}  # fmt: skip
+    done, blocked, late, nobody, added, started, quiet, waiting = groups.values()
+    earlier, ends_week = [], is_workday(db, today) and not any(is_workday(db, today + timedelta(n)) for n in range(1, 7 - today.weekday()))
+    if ends_week:  # what was finished on the other days of this week
+        monday = (today - timedelta(today.weekday())).isoformat()
+        found = db.execute(f"SELECT * FROM tickets WHERE status = 'done' AND done_at >= ? AND done_at < ? AND {store.sees(viewer)}", (monday, day))
+        earlier = [(row, tk.Ticket.model_validate_json(row["ticket"])) for row in found.fetchall()]
+    begun = {part[0] for part in db.execute("SELECT parent_id FROM tickets WHERE parent_id IS NOT NULL AND (started_at IS NOT NULL OR status = 'done')")}
     engineers = store.engineers(db)
+    since = {row["id"]: at for row in rows if (at := blocked_since(db, row))}
     for row in rows:
         ticket = tk.Ticket.model_validate_json(row["ticket"])
         if row["status"] == "done":
@@ -301,11 +372,24 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
             added.append((row, ticket))
         elif (row["started_at"] or "").startswith(day):
             started.append((row, ticket))
-        elif row["status"] == "in_progress" and workdays_since(db, last.get(row["id"], row["created_at"]), today) >= QUIET_DAYS:
-            quiet.append((row, ticket))
+        elif row["status"] == "assigned" and not row["started_at"] and row["id"] not in begun:
+            # a main ticket whose parts are listed for this viewer waits for them
+            if not (row["id"] in seen and row["id"] in unfinished) and workdays_since(db, row["assigned_at"] or row["created_at"], today) >= QUIET_DAYS:
+                waiting.append((row, ticket))
+        elif row["status"] in ("assigned", "in_progress") and workdays_since(db, last.get(row["id"], row["created_at"]), today) >= QUIET_DAYS:
+            quiet.append((row, ticket))  # put back on To do, or its parts have begun
     still_open = sum(row["id"] in open_ids and row["parent_id"] not in open_ids for row in rows)
     if not still_open and not done:
         return None
+    asked = []
+    if viewer["role"] == "manager":  # a line for each request no group names, so the recap can be passed on as a status report
+        named = {row["id"] for tickets in groups.values() for row, _ in tickets}
+        title = f"📋 <b>Your {'other ' * bool(named)}requests</b>"
+        asked = [row for row in rows if row["id"] in open_ids and row["id"] not in named and row["requester_id"] == viewer["id"] and not row["parent_id"]]
+        groups[title] = [(row, tk.Ticket.model_validate_json(row["ticket"])) for row in asked]
+
+    this_week = len(done) + len(earlier)
+    groups["🏁 <b>Finished earlier this week</b>"] = earlier
 
     def line(row: sqlite3.Row, ticket: tk.Ticket) -> str:
         who = row["owner_id"] and store.name(db, row["owner_id"]) + ", self-added" * store.self_added(row, engineers)
@@ -317,33 +401,48 @@ def recap(db: sqlite3.Connection, viewer: sqlite3.Row, now: datetime) -> Message
         elif row["status"] != "done" and ticket.due_date and ticket.due_date < today:
             why = f"due {ticket.due_date.day} {ticket.due_date:%b}"
         about = " · ".join(filter(None, [store.number(row), ticket.priority]))
-        text = f"{MARKS.get(ticket.priority, '▫️')} {about} · {_short(ticket.title, 60)}"
-        return escape(text + (f" ({who})" if who else "") + (f": {_short(why, 60)}" if why else ""), quote=False)
+        text = f"{MARKS.get(ticket.priority, '▫️')} {about} · {_short(ticket.title, 60)}" + (f" ({who})" if who else "")
+        if row in asked:
+            part = parts_of.get(row["id"])
+            text += f" · {_state(db, row, ticket, today)}" + (f" · {part['done']} of {part['total']} parts done" if part else "")
+        elif days := blocked_days(db, row, today):
+            text += f", blocked for {days} day{'s' * (days != 1)}"
+        return escape(text + (f": {_short(why, 60)}" if why else ""), quote=False)
 
+    theirs = store.branch(db, viewer["id"]) if store.directs(viewer) else set()  # a super admin hears about everybody
+    gone = [f"{one['name']} (till {store.said_day(last)})" for one in store.people(db)
+            if one["id"] != viewer["id"] and (store.full(viewer) or one["id"] in theirs) and (last := store.away(one, today))]  # fmt: skip
     for most in range(MOST, 0, -1):  # fewer of each on a busy day, or Telegram refuses the whole message
-        parts = [f"📊 <b>Recap, {now:%a} {today.day} {now:%b}</b>\n{len(done)} finished · {still_open} open · {len(blocked)} blocked · {len(late)} late"]
+        parts = [f"📊 <b>Recap, {now:%a} {today.day} {now:%b}</b>\n{len(done)} finished · {still_open} open · {len(blocked)} blocked · {len(late)} late" + (f"\nFinished this week: {this_week}" if ends_week and this_week else "")]
+        if gone:
+            parts[0] += f"\nAway today: {escape(', '.join(gone), quote=False)}"
         for title, tickets in groups.items():
             if tickets:
-                tickets.sort(key=lambda pair: (pair[1].priority or "P9", pair[1].due_date or date.max))
+                tickets.sort(key=lambda pair: (pair[1].priority or "P9", since.get(pair[0]["id"], "~"), pair[1].due_date or date.max))  # blocked longest first
                 more = [f"+ {len(tickets) - most} more"] if len(tickets) > most else []
                 parts.append("\n".join([title, *(line(*pair) for pair in tickets[:most]), *more]))
         if len("".join(parts).encode("utf-16-le", "replace")) < 2 * 3800:  # the way Telegram counts, of 4096
             break
     if len(parts) == 1:
         parts.append("A quiet day: nothing is late, blocked or waiting for an owner.")
-    if blocked or late or quiet:
+    if blocked or late or quiet or waiting:
         parts.append("💬 To know more, ask in the ticket's messages on the /dashboard. The engineer gets it here.")
+    if store.full(viewer) and (trouble := _in_trouble(today)):
+        parts.append(trouble)
     return "\n\n".join(parts), []
 
 
-def write(db: sqlite3.Connection, person: sqlite3.Row, kind: str, now: datetime) -> tuple[Message, list[int]] | None:
-    """Today's message for this person and the tickets in it, or None if there is nothing to say."""
+def write(db: sqlite3.Connection, person: sqlite3.Row, kind: str, now: datetime, asked: bool = False) -> tuple[Message, list[int]] | None:
+    """Today's message for this person and the tickets in it, or None if there is nothing to say. `asked`: they want it now."""
     if kind == "recap":
         message = recap(db, person, now) if store.may_raise(person) else None
         return message and (message, [])
     ids = (in_order if kind == "morning" else to_ask_about)(db, person["id"], now.date())[:MOST]
     if not ids and not (kind == "morning" and store.directs(person) and nobody_has(db, person)):
-        return None
+        drafts = never_sent(db, person["id"], now) if kind == "morning" else []
+        # never a message of its own on a day that already brings the draft back
+        if not drafts or not asked and any(_reminder_today(db, row, now.date()) for row in drafts):
+            return None
     return again(db, person, kind, ids, now), ids
 
 

@@ -1,16 +1,20 @@
 """People, tickets, history and unsent messages in one SQLite file, shared by the bot and the dashboard."""
 
+import contextlib
 import csv
 import functools
+import os
 import re
 import secrets
 import shutil
 import sqlite3
+import unicodedata
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import guard
-from ticket import IST, Part, Ticket, Words, _code, _has, _letters, changes, load_words, not_a_deadline
+import moves
+from ticket import IST, Part, Ticket, Words, _code, _has, _letters, changes, load_words, not_a_deadline, one_line
 
 HERE = Path(__file__).parent
 DB_FILE = HERE / "tickets.db"
@@ -60,10 +64,13 @@ CREATE TABLE IF NOT EXISTS daily (  -- the last morning message, evening questio
 CREATE TABLE IF NOT EXISTS misheard (heard TEXT PRIMARY KEY COLLATE NOCASE, program TEXT NOT NULL);  -- put right with a tap, so it is known next time
 CREATE TABLE IF NOT EXISTS programs (name TEXT PRIMARY KEY COLLATE NOCASE, now TEXT);  -- added on the dashboard, or an old name and what it is called now
 CREATE TABLE IF NOT EXISTS imported (name TEXT PRIMARY KEY);  -- names already taken from people.csv
+CREATE TABLE IF NOT EXISTS unfinished (  -- what someone sent that is being worked on; still here after a start: it was cut off
+    person_id INTEGER NOT NULL REFERENCES people(id), message_id INTEGER NOT NULL, PRIMARY KEY (person_id, message_id)) WITHOUT ROWID;
 """
 ADDED = {  # columns that older databases lack; `session` is part of every sign-in, so a new value signs the person out
+    # away_from, away_to: the first and last day of their leave, and never why
     # reports_to: the admin above them; reads: "all" or "own" where a super admin chose something else than what the level reads
-    "people": {name: "TEXT NOT NULL DEFAULT ''" for name in ("role", "team", "also_called", "session", "reads")} | {"reports_to": "INTEGER"},
+    "people": {name: "TEXT NOT NULL DEFAULT ''" for name in ("role", "team", "also_called", "session", "reads", "away_from", "away_to")} | {"reports_to": "INTEGER"},
     # note: what to check before sending it; parent_id: the main ticket of a subticket
     "tickets": {"revision": "TEXT", "started_at": "TEXT", "done_at": "TEXT", "note": "TEXT", "parent_id": "INTEGER"},
     "outbox": {"history_id": "INTEGER", "read_at": "TEXT", "silent": "INTEGER NOT NULL DEFAULT 0"},  # what the news is, when the person saw it, and whether the phone stays quiet
@@ -78,8 +85,9 @@ PROGRAM_HINTS = 10  # so many of the last used programs are named to the speech 
 BUSY, OVERLOADED = 4, 7  # open tickets at which a person is shown as busy, and as overloaded
 PENDING_SHOWN = 200  # more requests than this is someone playing with the bot
 OPEN = ("new", "assigned", "in_progress", "blocked")
-LABELS = {"new": "No owner", "assigned": "To do", "in_progress": "In progress", "blocked": "Blocked", "done": "Done", "cancelled": "Cancelled"}
+LABELS = {"new": "No owner", "assigned": "To do", "in_progress": "In progress", "blocked": "Blocked", "done": "Done", "cancelled": "Deleted"}
 ALL_DONE = "closed the last open subticket"
+BACK = "brought it back"
 WITH_LAST = " with the last subticket"  # behind "moved it to Done"
 ROLES = ("super", "admin", "manager", "")  # empty: engineer
 
@@ -137,14 +145,43 @@ def open_db(path: str | Path = DB_FILE, *, again: bool = False) -> sqlite3.Conne
     return db
 
 
-def back_up(db: sqlite3.Connection) -> None:
-    """One copy a day, the last 14 kept. It is on the same disk, so it helps after a mistake, not after a dead PC."""
+BACKUPS = "tickets-????-??-??.db"  # the daily ones; a copy somebody made by hand has another name and is left alone
+
+
+def _whole(file: Path) -> bool:
+    """Not empty and not cut short: its first bytes say how long a database is."""
+    with file.open("rb") as copy:
+        head = copy.read(32)
+    pages = int.from_bytes(head[16:18]) * int.from_bytes(head[28:32])
+    return head.startswith(b"SQLite format 3\0") and file.stat().st_size >= pages > 0
+
+
+def backups() -> list[Path]:
+    """The daily copies that are whole, the oldest first."""
+    return [file for file in sorted((HERE / "backups").glob(BACKUPS)) if _whole(file)]
+
+
+def back_up(source: Path = DB_FILE) -> None:
+    """One copy a day, the last 14 kept. It is on the same disk, so it helps after a mistake, not after a dead PC.
+    It has its own connection, so it can run beside the bot."""
     file = HERE / "backups" / f"tickets-{now()[:10]}.db"
-    if not file.exists():
-        file.parent.mkdir(exist_ok=True)
-        db.execute("VACUUM INTO ?", (str(file),))
-        for old in sorted(file.parent.glob("tickets-*.db"))[:-14]:
-            old.unlink()
+    if file.exists() and _whole(file):
+        return
+    file.parent.mkdir(exist_ok=True)
+    part = file.with_suffix(".part")  # it gets the real name only when it is complete
+    for left in file.parent.glob("tickets-*.part"):  # from a copy that a stop cut off
+        left.unlink()
+    try:
+        with contextlib.closing(sqlite3.connect(source)) as db:
+            db.execute("VACUUM INTO ?", (str(part),))
+        with part.open("r+b") as copy:
+            os.fsync(copy.fileno())  # on the disk before it counts, or a power cut leaves an empty one
+        part.replace(file)
+    finally:
+        part.unlink(missing_ok=True)
+    good = backups()
+    for old in [*set(file.parent.glob(BACKUPS)) - set(good), *good[:-14]]:
+        old.unlink()
 
 
 def setting(db: sqlite3.Connection, name: str, default: str) -> str:
@@ -155,6 +192,16 @@ def setting(db: sqlite3.Connection, name: str, default: str) -> str:
 def set_setting(db: sqlite3.Connection, name: str, value: str) -> None:
     with db:
         db.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value", (name, value))
+
+
+def note_unfinished(db: sqlite3.Connection, person_id: int, message_id: int) -> None:
+    with db:  # saved at once: the program may be ended at any moment
+        db.execute("INSERT OR IGNORE INTO unfinished VALUES (?, ?)", (person_id, message_id))
+
+
+def finished(db: sqlite3.Connection, person_id: int, message_id: int) -> None:
+    with db:
+        db.execute("DELETE FROM unfinished WHERE person_id = ? AND message_id = ?", (person_id, message_id))
 
 
 # --- people -----------------------------------------------------------------
@@ -170,9 +217,9 @@ NOT_THEM = "You can't give this ticket to that person."  # without a name, or tr
 def import_people(db: sqlite3.Connection, file: Path = PEOPLE_FILE) -> None:
     """Add anyone in people.csv who isn't in the database yet. After that the Team page is in charge of them."""
     with file.open(encoding="utf-8-sig", newline="") as lines:  # utf-8-sig: Excel adds a BOM
-        rows = [{key: (value or "").strip() for key, value in row.items() if isinstance(key, str)} for row in csv.DictReader(lines)]
+        rows = [{key: one_line(value or "") for key, value in row.items() if isinstance(key, str)} for row in csv.DictReader(lines)]
     # `imported` too, or someone renamed on the Team page would come back under the old name
-    known = {row["name"] for row in db.execute("SELECT name FROM people UNION SELECT name FROM imported")}
+    known = {one_line(row["name"]) for row in db.execute("SELECT name FROM people UNION SELECT name FROM imported")}  # older ones may have two spaces
     first_time = not db.execute("SELECT 1 FROM people WHERE active AND role = 'super'").fetchone()
     for row in rows:
         name = row.get("name")
@@ -191,6 +238,7 @@ def import_people(db: sqlite3.Connection, file: Path = PEOPLE_FILE) -> None:
 
 def add_person(db: sqlite3.Connection, name: str, role: str = "", team: str = "", also_called: str = "", reports_to: int | None = None, reads: str = "") -> int:
     """Add someone, with a one-time link. Whoever had this name before and left keeps their own tickets, under a longer name."""
+    name, team = one_line(name), one_line(team)
     _can_report(db, None, reports_to)
     old = db.execute("SELECT * FROM people WHERE name = ?", (name,)).fetchone()
     if old and old["active"]:
@@ -207,10 +255,11 @@ def add_person(db: sqlite3.Connection, name: str, role: str = "", team: str = ""
 
 
 def _rename_on_tickets(db: sqlite3.Connection, person_id: int, name: str) -> None:
-    for row in db.execute("SELECT id, ticket FROM tickets WHERE owner_id = ?", (person_id,)).fetchall():
+    for row in db.execute("SELECT id, status, ticket FROM tickets WHERE owner_id = ?", (person_id,)).fetchall():
         ticket = Ticket.model_validate_json(row["ticket"]).model_copy(update={"owner": name})
         db.execute("UPDATE tickets SET ticket = ? WHERE id = ?", (ticket.model_dump_json(), row["id"]))
-        _changed(db, row["id"])
+        if row["status"] not in ("done", "cancelled"):  # years of closed ones would be hundreds of edits in Telegram
+            _changed(db, row["id"])
 
 
 # true while someone else could still sign in and manage the team
@@ -239,6 +288,7 @@ def plural(count: int, one: str, many: str) -> str:
 
 @whole
 def change_person(db: sqlite3.Connection, person_id: int, name: str, role: str, team: str, also_called: str, reports_to: int | None = None, reads: str = "") -> None:
+    name, team = one_line(name), one_line(team)
     _can_report(db, person_id, reports_to)
     if role not in ("super", "admin"):
         _leads_nobody(db, person_id)
@@ -253,7 +303,11 @@ def change_person(db: sqlite3.Connection, person_id: int, name: str, role: str, 
         if not done:
             raise NotAllowed(LAST_ADMIN)
         # they may have lost sight of some tickets, and so may the admin they had
-        db.execute("UPDATE cards SET stale = 1 WHERE person_id = ? OR person_id IN (SELECT id FROM people WHERE role = 'admin')", (person_id,))
+        db.execute(
+            f"""UPDATE cards SET stale = 1 WHERE (person_id = ? OR person_id IN (SELECT id FROM people WHERE role = 'admin'))
+                AND ticket_id IN (SELECT id FROM tickets WHERE status IN {OPEN} OR status = 'draft')""",
+            (person_id,),
+        )
         _rename_on_tickets(db, person_id, name)
 
 
@@ -288,6 +342,14 @@ def open_count(db: sqlite3.Connection, person_id: int) -> int:
     return db.execute(f"SELECT count(*) FROM tickets WHERE owner_id = ? AND status IN {OPEN}", (person_id,)).fetchone()[0]
 
 
+def _no_links(words: str) -> str:
+    """A stranger chooses their Telegram name, and Telegram makes links, commands and phone numbers out of what looks like one."""
+    words = re.sub(r"[/\\@#$:]+", " ", re.sub(r"([.。])(?=\S)", r"\1 ", unicodedata.normalize("NFKC", words)))
+    if sum(letter.isdigit() for letter in words) >= 7:
+        words = re.sub(r"\d", "", words)
+    return one_line(words) or "Someone"
+
+
 def ask_to_join(db: sqlite3.Connection, telegram_id: int, name: str, username: str | None) -> None:
     """A stranger sent /start: remember them and tell the admins, once."""
     waiting, latest = db.execute("SELECT count(*), max(at) FROM pending WHERE NOT refused").fetchone()
@@ -295,12 +357,13 @@ def ask_to_join(db: sqlite3.Connection, telegram_id: int, name: str, username: s
         return
     if guard.bad_words(f"{name} {username or ''}"):
         name, username = "Someone (name hidden)", None
+    name = _no_links(name)
     with db:
         new = db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?, 0)", (telegram_id, name, username, now())).rowcount
     # when the whole company joins in one morning, the admins get one message and not fifty
     if new and (not waiting or latest < (datetime.now(IST) - timedelta(hours=1)).isoformat(timespec="seconds")):
         for admin in db.execute("SELECT id FROM people WHERE active AND role = 'super'").fetchall():
-            tell(db, admin["id"], None, 0, f"“{name}”{f' (@{username})' if username else ''} wants to use the bot. Approve or decline on the Team page. Anyone else who asks shows up there too.")
+            tell(db, admin["id"], None, 0, f"“{name}”{f' (username {username})' if username else ''} wants to use the bot. Approve or decline on the Team page. Anyone else who asks shows up there too.")
 
 
 @whole
@@ -352,7 +415,7 @@ def join(db: sqlite3.Connection, code: str, telegram_id: int, telegram_name: str
         telegram_name, username = "(name hidden)", None
     if joined:  # a link works for whoever opens it first, so a wrong person must be noticed
         for admin in db.execute("SELECT id FROM people WHERE active AND role = 'super'").fetchall():
-            account = f"{telegram_name}{f' (@{username})' if username else ''}"
+            account = f"{_no_links(telegram_name)}{f' (username {username})' if username else ''}"
             tell(db, admin["id"], None, someone["id"], f"👋 {someone['name']} joined, from the Telegram account {account}. Not them? Tap Disconnect phone on the Team page.")
     return someone
 
@@ -409,6 +472,8 @@ def rename_program(db: sqlite3.Connection, old: str, new: str, by: int, join: bo
     if not (known := next((program for program in words(db).projects if _code(program) == _code(old)), None)):
         raise NotAllowed(f"There is no program called {old} any more.")
     old = known  # as the word list writes it
+    if join and not full(person(db, by)):  # it can't be undone, and reaches into every team's tickets
+        raise NotAllowed("Only a super admin can join two programs into one.")
     new = _program_name(db, new, old, join)
     for row in db.execute("SELECT * FROM tickets WHERE ticket != ''").fetchall():
         ticket = Ticket.model_validate_json(row["ticket"])
@@ -437,6 +502,7 @@ def _in_use(db: sqlite3.Connection, new: str) -> None:
 def _program_name(db: sqlite3.Connection, new: str, old: str = "", join: bool = False) -> str:
     """The name to give, or why it can't be given."""
     _decent(new)
+    new = one_line(new)
     if not _code(new):
         raise NotAllowed("A program needs a name with letters or numbers.")
     taken = next((program for program in words(db).projects if _code(program) == _code(new) != _code(old)), None)
@@ -459,6 +525,69 @@ def match(everyone: list[sqlite3.Row], spoken: str | None) -> sqlite3.Row | None
     # a surname alone is enough when only one person has it
     found = full or named or [p for p in everyone if said & set(parts[p["id"]])]
     return found[0] if len(found) == 1 else None
+
+
+# --- on leave ---------------------------------------------------------------
+
+
+def said_day(day: date) -> str:
+    return f"{day:%a} {day.day} {day:%b}"
+
+
+def said_days(first: date, last: date) -> str:
+    return f"on {said_day(first)}" if first == last else f"from {said_day(first)} to {said_day(last)}"
+
+
+def leave(someone: sqlite3.Row) -> tuple[date, date] | None:
+    """The first and last day of the leave that is on or still to come. It ends by itself: after the last day this is None."""
+    if someone["away_to"] < now()[:10]:
+        return None
+    return date.fromisoformat(someone["away_from"]), date.fromisoformat(someone["away_to"])
+
+
+def away(someone: sqlite3.Row, day: date | None = None) -> date | None:
+    """Their last day away, if they are away on that day (today unless said)."""
+    day = day.isoformat() if day else now()[:10]
+    return date.fromisoformat(someone["away_to"]) if someone["away_from"] <= day <= someone["away_to"] else None
+
+
+def away_note(someone: sqlite3.Row, due: date | None = None) -> str:
+    """For whoever is about to give them work, which it never stops."""
+    if last := away(someone):
+        return f"{someone['name']} is away till {said_day(last)}."
+    if due and away(someone, due):
+        return f"{someone['name']} is away {said_days(*leave(someone))}."
+    return ""
+
+
+def may_set_away(db: sqlite3.Connection, viewer: sqlite3.Row, person_id: int) -> bool:
+    """Say when someone is away: they themselves, their admin, or a super admin."""
+    return viewer["id"] == person_id or full(viewer) or viewer["role"] == "admin" and person_id in branch(db, viewer["id"])
+
+
+@whole
+def set_away(db: sqlite3.Connection, person_id: int, first: date | None, last: date | None, by: int) -> None:
+    """A new leave takes the place of the old one; none of both days ends it."""
+    someone = person(db, person_id)
+    if not someone or not may_set_away(db, person(db, by), person_id):
+        raise NotAllowed("Only they, their admin or a super admin can say when someone is away.")
+    if first or last:
+        if not (first and last):
+            raise NotAllowed("Choose the first and the last day.")
+        if last.isoformat() < now()[:10]:
+            raise NotAllowed(f"{said_day(last)} is already over, so nothing was changed.")
+        if last < first:
+            raise NotAllowed("The last day is before the first one.")
+        if why := not_a_deadline(last, date.fromisoformat(now()[:10])):
+            raise NotAllowed(f"{why}, so nothing was changed.")
+    days = (first.isoformat(), last.isoformat()) if first else ("", "")
+    if days == (someone["away_from"], someone["away_to"]):
+        return
+    with db:
+        db.execute("UPDATE people SET away_from = ?, away_to = ? WHERE id = ?", (*days, person_id))
+    if by != person_id:
+        marked = f"marked you as away {said_days(first, last)}. If that's wrong, say “I'm back”." if first else "ended your leave, so you are not away."
+        tell(db, person_id, None, by, f"{name(db, by)} {marked}")
 
 
 # --- tickets ----------------------------------------------------------------
@@ -505,7 +634,7 @@ def _changed(db: sqlite3.Connection, ticket_id: int) -> None:
 
 
 def progress(db: sqlite3.Connection) -> dict[int, dict[str, int]]:
-    """For each ticket with subtickets: how many it has, and how many are done or blocked. Cancelled ones don't count."""
+    """For each ticket with subtickets: how many it has, and how many are done or blocked. Deleted ones don't count."""
     rows = db.execute(
         """SELECT parent_id, count(*) AS total, sum(status = 'done') AS done, sum(status = 'blocked') AS blocked FROM tickets
            WHERE parent_id IS NOT NULL AND status NOT IN ('draft', 'cancelled') GROUP BY parent_id"""
@@ -565,23 +694,76 @@ def tell(db: sqlite3.Connection, person_id: int | None, ticket_id: int | None, b
         )
 
 
-def thread(db: sqlite3.Connection, ticket_id: int) -> list[sqlite3.Row]:
-    """Everyone in the conversation: who raised it, who does it, and anyone who has joined in and may still see it."""
+def thread(db: sqlite3.Connection, ticket_id: int, writer: int) -> list[sqlite3.Row]:
+    """Everyone in the conversation: who raised it, who does it, who gave it to them, the admin above them, and anyone who has joined in and may still see it.
+    An admin who passed it on also reaches whoever had given it to them, because "this is for another team" is for that person."""
     row = get(db, ticket_id)
     joined = db.execute("SELECT DISTINCT person_id FROM history WHERE ticket_id = ? AND kind IN ('comment', 'file')", (ticket_id,))
-    everyone = sorted({row["requester_id"], row["owner_id"], *(line["person_id"] for line in joined)} - {None})
+    given = db.execute("SELECT person_id, text FROM history WHERE ticket_id = ? AND kind = 'assigned' ORDER BY id DESC", (ticket_id,)).fetchall()
+    mine = f"assigned it to {name(db, writer)}"
+    gave = [line["person_id"] for line in [*given[:1], *[line for line in given if line["text"].split(", back to")[0] == mine][:1]]]
+    everyone = sorted({row["requester_id"], row["owner_id"], lead_of(db, row["owner_id"]), *gave, *(line["person_id"] for line in joined)} - {None})
     return [someone for person_id in everyone if (someone := person(db, person_id)) and may_see(db, someone, row)]
 
 
+def aside(db: sqlite3.Connection, ticket_id: int, person_id: int) -> bool:
+    """The admin above its owner who has had no hand in it: what is written there reaches them without sound."""
+    row = get(db, ticket_id)
+    if person_id != lead_of(db, row["owner_id"]) or person_id == row["requester_id"] or person_id in _handed_on(db, ticket_id):
+        return False
+    return not db.execute("SELECT 1 FROM history WHERE ticket_id = ? AND person_id = ? AND kind IN ('comment', 'file')", (ticket_id, person_id)).fetchone()
+
+
+def waited_for(db: sqlite3.Connection, row: sqlite3.Row) -> list[sqlite3.Row]:
+    """The tickets that the reason of a blocked one calls by their number: "K7-12", "#12" or "ticket 12", never a bare number."""
+    if row["status"] != "blocked" or not row["blocked_reason"]:
+        return []
+    reason = re.sub(r"\b(?:sub[- ]?)?(ticket|task)s?\b", r"\1", row["blocked_reason"], flags=re.I)
+    found = []
+    for one in moves.named(reason, programs(db)):
+        other = not one.alone and one.id != row["id"] and get(db, one.id)
+        if other and other["ticket"] and (not one.program or number(other) == f"{now_called(db, one.program).upper()}-{one.id}"):
+            found.append(other)
+    return found
+
+
+def _waiter(db: sqlite3.Connection, done: sqlite3.Row, row: sqlite3.Row) -> int | None:
+    """Who hears that the wait is over: the owner of the waiting ticket, or their admin if the owner may not see the finished one."""
+    for person_id in (row["owner_id"], lead_of(db, row["owner_id"])):
+        someone = person(db, person_id)
+        if someone and may_see(db, someone, done) and may_see(db, someone, row):
+            return person_id
+    return None
+
+
+def freed(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> str:
+    """"K7-12 is done. K7-1 was waiting for it.", for the one who hears it, while nothing newer has happened to K7-1."""
+    done = [other for other in waited_for(db, row) if other["status"] == "done" and _waiter(db, other, row) == viewer["id"]]
+    if not done:
+        return ""
+    # by the order things happened in, as two can fall into the same second
+    when = lambda ticket_id, which: db.execute(f"SELECT max(id) FROM history WHERE ticket_id = ? AND {which}", (ticket_id,)).fetchone()[0] or 0
+    finished, other = max(((when(other["id"], "text LIKE 'moved it to Done%'"), other) for other in done), key=lambda pair: pair[0])
+    return f"{number(other)} is done. {number(row)} was waiting for it." if finished > when(row["id"], "kind NOT IN ('subtickets', 'renamed')") else ""
+
+
+def _tell_waiting(db: sqlite3.Connection, done_id: int, by: int) -> None:
+    """Tell whoever is blocked until this ticket is done."""
+    done = get(db, done_id)
+    for row in db.execute("SELECT * FROM tickets WHERE status = 'blocked' AND blocked_reason IS NOT NULL").fetchall():
+        if any(other["id"] == done_id for other in waited_for(db, row)):
+            tell(db, _waiter(db, done, row), row["id"], by)
+
+
 def tell_thread(db: sqlite3.Connection, ticket_id: int, by: int) -> None:
-    for someone in thread(db, ticket_id):
-        tell(db, someone["id"], ticket_id, by)
+    for someone in thread(db, ticket_id, by):
+        tell(db, someone["id"], ticket_id, by, silent=aside(db, ticket_id, someone["id"]))
 
 
 def unread(db: sqlite3.Connection, person_id: int) -> list[sqlite3.Row]:
     """News this person hasn't seen yet, newest first."""
     return db.execute(
-        """SELECT outbox.id, outbox.ticket_id, outbox.created_at AS at, outbox.text AS message, history.person_id AS who, history.kind, history.text
+        """SELECT outbox.id, outbox.ticket_id, outbox.created_at AS at, outbox.text AS message, history.id AS history_id, history.person_id AS who, history.kind, history.text
            FROM outbox LEFT JOIN history ON history.id = history_id WHERE outbox.person_id = ? AND read_at IS NULL ORDER BY outbox.id DESC""",
         (person_id,),
     ).fetchall()
@@ -654,12 +836,17 @@ def _same_program(db: sqlite3.Connection, row: sqlite3.Row, ticket: Ticket) -> T
 
 
 @whole
-def confirm(db: sqlite3.Connection, ticket_id: int) -> bool:
-    """Turn a draft into a ticket. False if it already was one, so a double tap sends nothing twice."""
+def confirm(db: sqlite3.Connection, ticket_id: int, reopens: bool = False) -> bool:
+    """Turn a draft into a ticket. False if it already was one, so a double tap sends nothing twice.
+    `reopens`: they are adding a part to a finished ticket while looking at it, not tapping Send under an old message."""
     row = get(db, ticket_id)
     by, main = row["requester_id"], get(db, row["parent_id"])
     if row["status"] != "draft":
         return False
+    if main and not runs(db, person(db, by), main):
+        raise NotAllowed("That ticket is no longer yours to divide, so nothing was sent.")
+    if main and (main["status"] == "cancelled" or main["status"] == "done" and not reopens):
+        raise NotAllowed(f"Ticket {number(main)} is closed, so nothing was sent. Reopen it first.")
     _decent(row["ticket"], row["source"])
     due = Ticket.model_validate_json(row["ticket"]).due_date
     _can_be_due(due)
@@ -700,13 +887,22 @@ def _refuse(db: sqlite3.Connection, by: int, why: str, about: sqlite3.Row) -> No
     raise NotAllowed(why if may_read(db, person(db, by), about) and may_raise(person(db, by)) else "This ticket can't be opened again like this. Please ask an admin.")
 
 
+def _gone_with(db: sqlite3.Connection, row: sqlite3.Row) -> list[sqlite3.Row]:
+    """The subtickets that were deleted together with this ticket, and not before it. They come back with it, except to someone who has left."""
+    if row["status"] != "cancelled":
+        return []
+    last = "(SELECT MAX(id) FROM history WHERE kind = 'status' AND ticket_id = {})"
+    parts = db.execute(f"SELECT * FROM tickets WHERE parent_id = ? AND status = 'cancelled' AND {last.format('tickets.id')} > {last.format('?')} ORDER BY id", (row["id"], row["id"]))
+    return [part for part in parts.fetchall() if not part["owner_id"] or person(db, part["owner_id"])]
+
+
 def _main_follows(db: sqlite3.Connection, row: sqlite3.Row, status: str, by: int) -> None:
     """What a subticket's coming status means for its main ticket. Called before the change, so a refusal changes nothing."""
     main = get(db, row["parent_id"])
     if not main or status == "cancelled":
         return
     if main["status"] == "cancelled":
-        _refuse(db, by, f"Ticket {number(main)}, which this is part of, was cancelled. Reopen that one first.", main)
+        _refuse(db, by, f"Ticket {number(main)}, which this is part of, was deleted. Bring that one back first.", main)
     if main["status"] == "done" and status in OPEN:
         set_status(db, main["id"], "in_progress", by)
     elif main["status"] == "assigned" and status in ("in_progress", "blocked", "done"):
@@ -721,6 +917,7 @@ def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) 
     other = row["owner_id"] and row["owner_id"] != owner["id"]
     if other and row["status"] == "done":
         raise NotAllowed(f"Ticket {number(row)} is finished. Reopen it first, then give it to {owner['name']}.")
+    gone_with_it = _gone_with(db, row)
     if row["status"] == "cancelled":
         _main_follows(db, row, "assigned", by)
     ticket = Ticket.model_validate_json(row["ticket"])
@@ -734,6 +931,11 @@ def assign(db: sqlite3.Connection, ticket_id: int, owner: sqlite3.Row, by: int) 
     if other:
         tell(db, row["owner_id"], ticket_id, by, f"➡️ Ticket {number(row)} moved to {owner['name']}. You don't need to do it: {ticket.title}")
     tell(db, owner["id"], ticket_id, by)
+    lead = lead_of(db, owner["id"])
+    if owner["id"] != by and lead != row["owner_id"]:  # it is their team's work now, whoever gave it out
+        _tell_if_seen(db, lead, get(db, ticket_id), by, silent=True)
+    for part in gone_with_it:
+        set_status(db, part["id"], "assigned", by)
 
 
 def _parts_of_others(db: sqlite3.Connection, ticket_id: int, by: int) -> None:
@@ -772,6 +974,8 @@ def _tell_if_seen(db: sqlite3.Connection, person_id: int | None, row: sqlite3.Ro
 @whole
 def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, reason: str | None = None, quiet: bool = False, how: str = "") -> bool:
     row = get(db, ticket_id)
+    if row["status"] == "cancelled" and status == "assigned" and not row["owner_id"]:
+        status = "new"  # brought back as it was
     if row["status"] == status:
         return False
     _decent(reason)
@@ -784,12 +988,13 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
         raise NotAllowed(f"Finish the other subtickets first: {parts['done']} of {parts['total']} done.")
     main = get(db, row["parent_id"])
     _main_follows(db, row, status, by)
+    gone_with_it = _gone_with(db, row) if status in OPEN else []
     if status == "cancelled":
         _parts_of_others(db, ticket_id, by)
         update(db, ticket_id, revision=None)  # saving a half-made change would bring it back
     started = row["started_at"] or (now() if status == "in_progress" else None)
     update(db, ticket_id, status=status, blocked_reason=reason, started_at=started, done_at=now() if status == "done" else None)
-    log(db, ticket_id, by, "status", f"moved it to {LABELS[status]}{how}" + (f": {reason}" if reason else ""))
+    log(db, ticket_id, by, "status", BACK if row["status"] == "cancelled" else f"moved it to {LABELS[status]}{how}" + (f": {reason}" if reason else ""))
     if quiet:
         return True
     if by != row["owner_id"]:
@@ -828,6 +1033,10 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     if status == "cancelled":  # nobody should go on working on a part of it
         for part in db.execute(f"SELECT id FROM tickets WHERE parent_id = ? AND status IN {OPEN}", (ticket_id,)).fetchall():
             set_status(db, part["id"], "cancelled", by)
+    for part in gone_with_it:
+        set_status(db, part["id"], "assigned", by)
+    if status == "done":
+        _tell_waiting(db, ticket_id, by)
     return True
 
 
@@ -888,7 +1097,7 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
         after = after.model_copy(update={"project_code": before.project_code})  # the dashboard shows and sends it in capitals
     different = changes(before, after)
     if different and row["status"] == "cancelled" and not moved:
-        raise NotAllowed(f"Ticket {number(row)} was cancelled. Reopen it first.")
+        raise NotAllowed(f"Ticket {number(row)} was deleted. Bring it back first.")
     if after.project_code != before.project_code:
         _parts_of_others(db, ticket_id, by)
     if different:
@@ -989,12 +1198,13 @@ def may_edit(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> b
 
 
 def may_move(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row, status: str) -> bool:
-    """Say how far a ticket is: its owner or whoever runs it. Whoever raised it can cancel it, and put a finished or cancelled one back."""
+    """Say how far a ticket is: only whoever does it, or a super admin. Whoever may change it can delete it, and put a finished or
+    deleted one back. What was finished stays in the log, unless a super admin deletes it."""
     if status == "cancelled":
-        return may_edit(db, viewer, row)
-    if row["status"] in OPEN or status != "assigned":
-        return runs(db, viewer, row) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled"
-    return may_edit(db, viewer, row) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled"
+        return may_edit(db, viewer, row) and (row["status"] != "done" or full(viewer))
+    if full(viewer) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled":
+        return True
+    return status == "assigned" and row["status"] not in OPEN and may_edit(db, viewer, row)
 
 
 def engineers(db: sqlite3.Connection) -> set[int]:

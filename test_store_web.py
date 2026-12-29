@@ -135,13 +135,49 @@ def test_database_from_before_the_roles_is_upgraded_without_losing_anything(tmp_
 def test_daily_backup_holds_the_tickets_and_old_ones_go(db, tmp_path):
     add(db)
     folder = tmp_path / "backups"
-    folder.mkdir()
+    store.back_up(tmp_path / "tickets.db")
+    [made] = folder.iterdir()
     for day in range(1, 21):
-        (folder / f"tickets-2020-01-{day:02}.db").touch()
-    store.back_up(db)
-    store.back_up(db)
+        (folder / f"tickets-2020-01-{day:02}.db").write_bytes(made.read_bytes())
+    store.back_up(tmp_path / "tickets.db")
+    made.unlink()
+    store.back_up(tmp_path / "tickets.db")
     files = sorted(folder.iterdir())
-    assert len(files) == 14 and sqlite3.connect(files[-1]).execute("SELECT count(*) FROM tickets").fetchone()[0] == 1
+    assert len(files) == 14 and files[0].name == "tickets-2020-01-08.db"
+    assert sqlite3.connect(files[-1]).execute("SELECT count(*) FROM tickets").fetchone()[0] == 1
+
+
+def test_an_empty_or_broken_backup_never_counts_and_today_is_made_again(db, tmp_path):
+    add(db)
+    folder = tmp_path / "backups"
+    store.back_up(tmp_path / "tickets.db")
+    [made] = folder.iterdir()
+    good = made.read_bytes()
+    for day in range(1, 14):
+        (folder / f"tickets-2020-01-{day:02}.db").write_bytes(good)
+    (folder / "tickets-2020-02-01.db").touch()
+    (folder / "tickets-2020-02-02.db").write_bytes(good[: len(good) // 2])  # ended halfway, by an earlier version
+    (folder / "tickets-before-the-repair.db").touch()  # somebody's own copy is left alone
+    made.write_bytes(b"")
+    assert len(store.backups()) == 13
+    store.back_up(tmp_path / "tickets.db")
+    assert len(store.backups()) == 14 and store.backups()[-1] == made
+    assert sorted(file.name for file in folder.iterdir())[-2:] == [made.name, "tickets-before-the-repair.db"] and len(list(folder.iterdir())) == 15
+
+
+def test_a_backup_that_fails_leaves_nothing_behind(db, tmp_path):
+    (tmp_path / "damaged.db").write_bytes(b"not a database " * 1000)
+    with pytest.raises(sqlite3.DatabaseError):
+        store.back_up(tmp_path / "damaged.db")
+    assert list((tmp_path / "backups").iterdir()) == []
+
+
+def test_a_copy_that_a_stop_cut_off_on_an_earlier_day_is_removed(db, tmp_path):
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    (folder / "tickets-2020-01-01.part").write_bytes(b"SQLite format 3" * 100)
+    store.back_up(tmp_path / "tickets.db")
+    assert [file.suffix for file in folder.iterdir()] == [".db"]
 
 
 def test_people_file_adds_new_names_but_never_overrides_the_team_page(db, tmp_path):
@@ -151,6 +187,13 @@ def test_people_file_adds_new_names_but_never_overrides_the_team_page(db, tmp_pa
     store.change_person(db, who(db, "Ben")["id"], "Benjamin", "", "", "")
     people_file(db, tmp_path, "Asha,", "Ben,", "Esha,")
     assert who(db, "Ben") is None  # renamed, so the old name must not come back as a second person
+
+
+def test_a_name_with_two_spaces_saved_before_is_not_added_a_second_time(db, tmp_path):
+    for table in ("people (name)", "imported"):  # as an older version took it from people.csv
+        db.execute(f"INSERT INTO {table} VALUES (?)", ("Meera  Rao",))
+    people_file(db, tmp_path, "Meera  Rao,")
+    assert [row["name"] for row in db.execute("SELECT name FROM people WHERE name LIKE 'Meera%'")] == ["Meera  Rao"]
 
 
 def test_there_is_always_one_admin_who_can_sign_in(db):
@@ -186,6 +229,18 @@ def test_when_a_senior_leaves_another_hears_about_their_open_tickets(db):
     assert lines(db, "Asha") == ["Ben marked this blocked: No clock board"]
 
 
+def test_saving_a_person_marks_only_the_messages_about_open_tickets(db):
+    ben, over, going = who(db, "Ben")["id"], add(db), add(db)
+    store.set_status(db, over, "done", ben)
+    for ticket_id in (over, going):
+        store.set_card(db, ticket_id, ben, message_id=ticket_id), store.set_card(db, ticket_id, who(db, "Asha")["id"], message_id=ticket_id + 10)
+    for name in ("Ben", "Benjamin"):  # as they were, and renamed
+        db.execute("UPDATE cards SET stale = 0"), db.commit()
+        store.change_person(db, ben, name, "", "", "")
+        assert {row["ticket_id"] for row in db.execute("SELECT ticket_id FROM cards WHERE stale")} == {going}
+    assert Ticket.model_validate_json(store.get(db, over)["ticket"]).owner == "Benjamin"
+
+
 def test_joining_by_link_clears_an_earlier_request(db):
     store.ask_to_join(db, 999, "Esha Rao", None)
     store.add_person(db, "Esha")
@@ -210,6 +265,18 @@ def test_a_crowd_that_joins_is_one_message_to_each_admin(db, monkeypatch):
     monkeypatch.setattr(store, "datetime", type("Later", (store.datetime,), {"now": classmethod(lambda cls, tz=None: later)}))
     store.ask_to_join(db, 2000, "Late one", None)  # nobody has dealt with the others, so say it again
     assert len(db.execute(messages).fetchall()) == 2
+
+
+@pytest.mark.parametrize("name", ["Check at https://evil.example/login", "evil.example", "tg://resolve?domain=x", "/remove Ben", "／start", "ask @someone_else", "a@evil.example", "evil。example", "#now $AB", "call +91 98765 43210", "Line\nbreak"])
+def test_a_strangers_telegram_name_is_no_link_and_no_command(db, name):
+    code = store.add_person(db, "Esha") and who(db, "Esha")["invite_code"]
+    store.ask_to_join(db, 999, name, "asha_r")
+    store.join(db, code, 4242, name, "asha_r")
+    told = [row["text"] for row in db.execute("SELECT text FROM outbox WHERE text LIKE '%Telegram account%' OR text LIKE '%use the bot%'")]
+    asking = db.execute("SELECT name FROM pending").fetchone()
+    assert len(told) == 2 and all("asha_r" in text for text in told)
+    for words in [*told, *asking] if asking else told:
+        assert not re.search(r"[/\\@#$\n]|://|[.。]\S|\d{5}", words), words
 
 
 def test_the_normal_link_and_who_someone_probably_is(db, monkeypatch):
@@ -281,7 +348,7 @@ EVERYONE = {
     ("POST", "/logout"), ("GET", "/api/board"), ("GET", "/api/ticket/{ticket_id}"), ("GET", "/api/file/{file_id}"), ("POST", "/api/ticket"),
     ("PUT", "/api/ticket/{ticket_id}"), ("POST", "/api/ticket/{ticket_id}/status"), ("POST", "/api/ticket/{ticket_id}/comment"),
     ("POST", "/api/ticket/{ticket_id}/file"), ("POST", "/api/read"), ("GET", "/export.csv"),
-    ("GET", "/api/older"), ("POST", "/api/elsewhere"),
+    ("GET", "/api/older"), ("POST", "/api/elsewhere"), ("POST", "/api/away/{person_id}"),
 }  # fmt: skip
 
 
@@ -515,6 +582,12 @@ def test_cancelled_ticket_without_an_owner_can_still_be_reopened(db):
     assert [t["id"] for t in browser(db, "Asha").get("/api/board").json()["tickets"]] == [ticket_id]
 
 
+def test_a_deleted_ticket_without_an_owner_comes_back_without_one(db):
+    ticket_id, asha = add(db, owner=None), browser(db, "Asha")
+    for status, now in (("cancelled", "cancelled"), ("assigned", "new")):
+        assert asha.post(f"/api/ticket/{ticket_id}/status", json={"status": status}).status_code == 200 and store.get(db, ticket_id)["status"] == now
+
+
 # --- changes made on the dashboard ------------------------------------------
 
 
@@ -629,6 +702,18 @@ def test_news_is_one_line_per_ticket_newest_first_in_plain_words(db):
     assert lines(db, "Asha") == ["Ben added plan.pdf", "Ben finished this"]
 
 
+def test_news_of_a_message_or_file_says_which_line_of_the_ticket_it_is(db):
+    first, second = add(db, title="Clock"), add(db, title="Board")
+    say(db, "Asha", first, "Which clock?")
+    store.add_file(db, second, "plan.pdf", b"x", who(db, "Asha")["id"])
+    ben = browser(db, "Ben")
+    talk = {item["ticket"]: item["talk"] for item in ben.get("/api/board").json()["news"]}
+    for ticket_id, text in ((first, "Which clock?"), (second, "plan.pdf")):
+        assert [line["text"] for line in ben.get(f"/api/ticket/{ticket_id}").json()["history"] if line["id"] == talk[ticket_id]] == [text]
+    store.set_status(db, first, "done", who(db, "Ben")["id"])
+    assert [item["talk"] for item in browser(db, "Asha").get("/api/board").json()["news"]] == [None]  # other news opens at the top
+
+
 def test_reading_a_ticket_clears_it_for_that_person_only_and_looking_up_does_not(db):
     manager(db, "Chitra")
     first, second = add(db, by="Chitra"), add(db, by="Chitra")
@@ -675,9 +760,9 @@ def test_an_admin_who_joined_the_thread_hears_the_answer_and_nobody_else_does(db
 
 def test_page_names_only_those_who_will_get_the_message_in_telegram(db):
     manager(db, "Chitra")
-    ticket_id = add(db, by="Chitra")
+    ticket_id = add(db, by="Chitra")  # Asha gives it to Ben
     tells = lambda name: browser(db, name).get(f"/api/ticket/{ticket_id}").json()["tells"]
-    assert tells("Ben") == ["Chitra"]
+    assert tells("Ben") == ["Asha", "Chitra"]
     say(db, "Asha", ticket_id, "Looking")
     assert tells("Ben") == ["Asha", "Chitra"]
     db.execute("UPDATE people SET telegram_id = NULL WHERE name = 'Chitra'")
@@ -768,7 +853,7 @@ def test_an_admin_reads_the_whole_board_and_changes_only_what_they_raised_or_wer
     assert not page["may_edit"] and not page["may_split"] and not page["may_write"]
     assert give(tree, "Jaya", chandras, "Ben") == 403 and move(tree, "Jaya", chandras, "done").status_code == 403
     raise_it(tree, "Jaya", "Ben", parent=chandras, expect=403), raise_it(tree, "Jaya", "Chandra", expect=409)
-    assert give(tree, "Jaya", bens, "Chitra") == 200 and rings(tree, "Tara") == [], "looking is not hearing about it"
+    assert give(tree, "Jaya", bens, "Chitra") == 200 and rings(tree, "Tara") == [False], "one quiet word that her engineer was given work"
     for ticket_id in (own, heads):  # their team's work, but somebody else arranged it
         page = jaya.get(f"/api/ticket/{ticket_id}").json()
         assert page["may_write"] and not page["may_edit"] and not page["may_split"]
@@ -776,7 +861,7 @@ def test_an_admin_reads_the_whole_board_and_changes_only_what_they_raised_or_wer
         raise_it(tree, "Jaya", "Ben", parent=ticket_id, expect=403)
         assert jaya.post(f"/api/ticket/{ticket_id}/comment", json={"text": "How far is this?"}).status_code == 200
     assert give(tree, "Hema", heads, "Jaya") == 200 and give(tree, "Jaya", heads, "Chitra") == 200, "given to them, so theirs to hand out"
-    assert move(tree, "Jaya", heads, "blocked").status_code == 200, "and it stays theirs to arrange"
+    assert give(tree, "Jaya", heads, "Ben") == 200 and move(tree, "Jaya", heads, "blocked").status_code == 403, "it stays theirs to arrange, not to say how far it is"
     assert give(tree, "Hema", heads, "Chandra") == 200 and give(tree, "Jaya", heads, "Ben") == 403, "until it goes to another team"
     assert jaya.get("/api/team").status_code == 403
 
@@ -788,7 +873,7 @@ def test_an_admin_names_programs_and_the_others_do_not(tree):
         assert page.get("/api/programs").status_code == allowed and page.post("/api/programs", json={"name": f"Vega {name}"}).status_code == allowed
         assert page.put("/api/programs", json={"old": "K7", "name": "K7"}).status_code in ((200, 409) if allowed == 200 else (403,))
     joined = browser(tree, "Jaya").put("/api/programs", json={"old": "K7", "name": "Vega Jaya", "join": True})
-    assert joined.status_code == 403 and "super admin" in joined.json()["detail"], "nobody could take them apart again"
+    assert joined.status_code == 409 and "super admin" in joined.json()["detail"], "nobody could take them apart again"
     assert browser(tree, "Hema").put("/api/programs", json={"old": "K7", "name": "Vega Jaya", "join": True}).status_code == 200
 
 
@@ -806,7 +891,7 @@ def test_a_super_admin_can_show_an_admin_only_their_own_team(tree):
     assert jaya.get("/export.csv").text.count("\n") == 4 and jaya.get("/api/team").status_code == 403
     assert give(tree, "Jaya", bens, "Chitra") == 200 and give(tree, "Jaya", bens, "Chandra") == 409 and give(tree, "Jaya", bens, "Hema") == 409
     assert give(tree, "Jaya", chandras, "Ben") == 404 and move(tree, "Jaya", chandras, "done").status_code == 404
-    assert move(tree, "Jaya", bens, "in_progress").status_code == 200 and move(tree, "Jaya", own, "blocked").status_code == 403
+    assert move(tree, "Chitra", bens, "in_progress").status_code == 200 and move(tree, "Jaya", own, "blocked").status_code == 403
     raise_it(tree, "Jaya", "Ben", parent=bens), raise_it(tree, "Jaya", "Ben", parent=main, expect=404), raise_it(tree, "Jaya", "Chandra", expect=409)
     assert {p["name"] for p in jaya.get("/api/board").json()["people"] if p["id"] in jaya.get("/api/board").json()["me"]["gives"]} == {"Jaya", "Ben", "Chitra"}
 
@@ -836,11 +921,97 @@ def test_a_ticket_goes_down_the_tree_and_everyone_hears_once_how_it_ends(tree):
 def test_the_admin_hears_about_a_ticket_that_a_super_admin_gave_straight_to_an_engineer(tree):
     given, own = raise_it(tree, "Hema", "Ben"), raise_it(tree, "Ben")
     move(tree, "Ben", given, "in_progress"), move(tree, "Ben", own, "in_progress")
-    assert rings(tree, "Jaya") == rings(tree, "Hema") == []
+    assert rings(tree, "Jaya") == [False] and rings(tree, "Hema") == [], "quietly, that he was given it"
     move(tree, "Ben", given, "blocked")
-    assert rings(tree, "Jaya") == [True] and rings(tree, "Hema") == [True]
+    assert rings(tree, "Jaya") == [False, True] and rings(tree, "Hema") == [True]
     move(tree, "Ben", given, "done"), move(tree, "Ben", own, "done")
-    assert rings(tree, "Jaya") == [True, False, False] and rings(tree, "Hema") == [True, True] and rings(tree, "Tara") == []
+    assert rings(tree, "Jaya") == [False, True, False, False] and rings(tree, "Hema") == [True, True] and rings(tree, "Tara") == []
+
+
+def test_whoever_gave_the_ticket_to_its_owner_hears_what_is_written_on_it(tree):
+    ticket_id, says = raise_it(tree, "Mohan", "Hema"), lambda name: browser(tree, name).post(f"/api/ticket/{ticket_id}/comment", json={"text": "This needs somebody from another team."})
+    give(tree, "Hema", ticket_id, "Jaya")
+    for name in ("Hema", "Jaya", "Mohan"):
+        store.mark_read(tree, who(tree, name)["id"])
+    assert says("Jaya").status_code == 200 and rings(tree, "Hema") == rings(tree, "Mohan") == [True] and rings(tree, "Jaya") == []
+    give(tree, "Jaya", ticket_id, "Ben"), store.mark_read(tree, who(tree, "Hema")["id"])
+    assert says("Ben").status_code == 200 and rings(tree, "Jaya") == [True] and rings(tree, "Hema") == [], "it is between the admin and their engineer now"
+
+
+def test_the_admin_above_the_owner_hears_what_is_written_on_the_ticket_with_sound_only_if_it_passed_their_hands(tree):
+    heads, jayas = raise_it(tree, "Hema", "Ben"), raise_it(tree, "Jaya", "Ben")
+    for name in ("Jaya", "Hema", "Ben"):
+        store.mark_read(tree, who(tree, name)["id"])
+    store.comment(tree, heads, "Which board revision?", who(tree, "Ben")["id"])
+    assert (rings(tree, "Jaya"), rings(tree, "Hema"), rings(tree, "Tara"), rings(tree, "Ben")) == ([False], [True], [], [])
+    assert browser(tree, "Ben").get(f"/api/ticket/{heads}").json()["tells"] == ["Hema", "Jaya"]
+    store.mark_read(tree, who(tree, "Jaya")["id"])
+    store.add_file(tree, jayas, "log.txt", b"a log", who(tree, "Ben")["id"])
+    assert rings(tree, "Jaya") == [True], "once, and hers to hear as she raised it"
+    store.mark_read(tree, who(tree, "Jaya")["id"])
+    store.comment(tree, heads, "Use B", who(tree, "Jaya")["id"])
+    assert rings(tree, "Jaya") == [], "nobody hears their own words"
+    store.comment(tree, heads, "B it is", who(tree, "Ben")["id"])
+    assert rings(tree, "Jaya") == [True], "she is in the talk now"
+
+
+def waiting(db, reason, owner="Ben", giver="Jaya"):
+    """A ticket that its engineer has marked blocked for this reason, and nothing unread."""
+    ticket_id = raise_it(db, giver, owner)
+    store.set_status(db, ticket_id, "blocked", who(db, owner)["id"], reason)
+    db.execute("UPDATE outbox SET read_at = 'seen'")
+    db.commit()
+    return ticket_id
+
+
+def told(db, name, ticket_id):
+    return rings(db, name) if any(row["ticket_id"] == ticket_id for row in store.unread(db, who(db, name)["id"])) else []
+
+
+@pytest.mark.parametrize("reason", ["waiting for K7-{}", "needs #{} first", "after ticket {}", "k7 {} is not in yet", "tickets {} and 999"])
+def test_whoever_waits_for_a_ticket_hears_once_when_it_is_done(tree, reason):
+    first = raise_it(tree, "Jaya", "Ben", title="Make the board")
+    second = waiting(tree, reason.format(first))
+    move(tree, "Ben", first, "in_progress")
+    assert told(tree, "Ben", second) == []
+    store.set_status(tree, first, "done", who(tree, "Jaya")["id"])
+    assert told(tree, "Ben", second) == [True, True]  # the finished ticket, and the one that waited
+    assert store.get(tree, second)["status"] == "blocked", "the status never changes by itself"
+    line = f"K7-{first} is done. K7-{second} was waiting for it."
+    assert store.freed(tree, who(tree, "Ben"), store.get(tree, second)) == line
+    assert line in [item["line"] for item in board(tree, "Ben") and browser(tree, "Ben").get("/api/board").json()["news"]]
+    store.comment(tree, second, "Thanks", who(tree, "Jaya")["id"])
+    assert store.freed(tree, who(tree, "Ben"), store.get(tree, second)) == "", "newer news takes its place"
+
+
+@pytest.mark.parametrize("reason", ["waiting for {} days", "pin {} is loose", "waiting for ORION-{}", "for the vendor"])
+def test_a_bare_number_or_another_program_is_not_the_ticket(tree, reason):
+    store.add_program(tree, "Orion")
+    first = raise_it(tree, "Jaya", "Ben")
+    second = waiting(tree, reason.format(first))
+    move(tree, "Ben", first, "done")
+    assert told(tree, "Ben", second) == []
+
+
+def test_only_someone_who_may_see_both_tickets_hears_that_the_wait_is_over(tree):
+    teams, others = raise_it(tree, "Jaya", "Chitra"), raise_it(tree, "Tara", "Chandra")
+    near, far = waiting(tree, f"waiting for K7-{teams}"), waiting(tree, f"waiting for K7-{others}")
+    move(tree, "Chitra", teams, "done")
+    assert told(tree, "Ben", near) == [] and told(tree, "Jaya", near), "Ben may not see Chitra's ticket, their admin may see both"
+    assert store.freed(tree, who(tree, "Ben"), store.get(tree, near)) == ""
+    store.mark_read(tree, who(tree, "Jaya")["id"])
+    move(tree, "Chandra", others, "done")
+    assert told(tree, "Ben", far) == told(tree, "Jaya", far) == told(tree, "Tara", far) == []
+
+
+def test_nobody_else_gets_their_news_replaced_by_the_end_of_a_wait(tree):
+    first = raise_it(tree, "Jaya", "Ben", title="Make the board")
+    second = waiting(tree, f"waiting for K7-{first}")
+    store.tell(tree, who(tree, "Hema")["id"], second, who(tree, "Ben")["id"])  # unread: that it is blocked
+    move(tree, "Ben", first, "done")
+    for name in ("Hema", "Jaya"):  # Ben may see both, so the notice is his alone
+        assert store.freed(tree, who(tree, name), store.get(tree, second)) == ""
+    assert [item["line"] for item in browser(tree, "Hema").get("/api/board").json()["news"] if item["ticket"] == second][0].startswith("Ben marked this blocked")
 
 
 def test_cancelling_a_divided_ticket_tells_its_admin_once(tree):
@@ -963,6 +1134,15 @@ def test_two_programs_become_one_only_when_they_say_so(office):
     assert numbers(office, one, two) == [f"4U 8CH-{one}", f"4U 8CH-{two}"]
 
 
+def test_only_a_super_admin_makes_two_programs_into_one(office):
+    one, two = raise_it(office, "Lata", project="Orion"), raise_it(office, "Lata", project="Nova")
+    store.change_person(office, who(office, "Lata")["id"], "Lata", "admin", "", "")
+    assert program(office, "Lata", old="Orion", name="Nova", join=True, expect=409) == "Only a super admin can join two programs into one."
+    assert numbers(office, one, two) == [f"ORION-{one}", f"NOVA-{two}"]
+    assert program(office, "Lata", old="Orion", name="Vega") == {"NOVA": 1, "VEGA": 1}, "another name is theirs to give"
+    assert program(office, "Hema", old="Vega", name="Nova", join=True) == {"NOVA": 2}
+
+
 def test_a_program_is_known_before_it_has_a_ticket(office):
     page = browser(office, "Mohan").get("/api/board").json()
     assert program(office, "Lata", "POST", name=" Garuda ") == {"GARUDA": 0} and "Garuda" in store.words(office).projects
@@ -1025,7 +1205,7 @@ def test_a_closed_ticket_is_opened_again_before_it_is_changed(office):
     assert give(office, "Lata", ticket_id, "Chitra") == 409 and store.get(office, ticket_id)["owner_id"] == who(office, "Ben")["id"]
     move(office, "Lata", ticket_id, "cancelled")
     renamed = lata.put(f"/api/ticket/{ticket_id}", json=FIELDS | {"title": "Another title", "owner": who(office, "Ben")["id"]})
-    assert renamed.status_code == 409 and "was cancelled" in renamed.json()["detail"]
+    assert renamed.status_code == 409 and "was deleted" in renamed.json()["detail"]
     nobody = raise_it(office, "Lata")
     with pytest.raises(store.NotAllowed, match="Choose who"):
         store.set_status(office, nobody, "done", who(office, "Lata")["id"])
@@ -1221,6 +1401,21 @@ def test_reopening_or_adding_a_subticket_reopens_the_main_ticket(office):
     assert store.get(office, main)["status"] == "in_progress"
 
 
+def test_an_unsent_subticket_is_not_sent_once_the_main_ticket_is_closed_or_gone_elsewhere(office):
+    main, lata = raise_it(office, "Lata", "Lata"), who(office, "Lata")["id"]
+    part = store.add_draft(office, lata, "Test the board", 0, main)
+    store.update(office, part, ticket=Ticket(title="Test the board", details="", owner=None, project_code="K7", priority="P1", due_date=None).model_dump_json())
+    for status in ("done", "cancelled"):
+        office.execute("UPDATE tickets SET status = ? WHERE id = ?", (status, main))
+        with pytest.raises(store.NotAllowed, match="is closed, so nothing was sent"):
+            store.confirm(office, part)
+    office.execute("UPDATE tickets SET status = 'assigned' WHERE id = ?", (main,))
+    store.change_person(office, lata, "Lata", "", "", "")  # an engineer by now
+    with pytest.raises(store.NotAllowed, match="no longer yours to divide"):
+        store.confirm(office, part)
+    assert store.get(office, part)["status"] == "draft" and store.get(office, main)["status"] == "assigned"
+
+
 def test_cancelled_subtickets_do_not_count(office):
     main, first, second = split(office, "Ben", "Chitra")
     move(office, "Ben", first, "done"), move(office, "Lata", second, "cancelled")
@@ -1249,10 +1444,59 @@ def test_cancelling_the_main_ticket_stops_the_work_on_its_parts(office):
     store.mark_read(office, who(office, "Chitra")["id"])
     assert move(office, "Mohan", main, "cancelled").status_code == 200
     assert [store.get(office, one)["status"] for one in (main, first, second)] == ["cancelled", "done", "cancelled"]
-    assert lines(office, "Chitra") == ["Mohan cancelled this"]
+    assert lines(office, "Chitra") == ["Mohan deleted this"]
     assert move(office, "Lata", second, "assigned").status_code == 409  # the main ticket comes first
     assert give(office, "Lata", second, "Ben") == 409 and store.get(office, second)["status"] == "cancelled"
     raise_it(office, "Lata", "Ben", parent=main, expect=403)
+
+
+def test_bringing_back_a_deleted_ticket_brings_back_what_went_with_it(office):
+    main, first, second = split(office, "Ben", "Chitra")
+    third, free = raise_it(office, "Lata", "Ben", parent=main), raise_it(office, "Lata", None, parent=main)
+    move(office, "Ben", first, "done"), move(office, "Lata", third, "cancelled")  # finished, and deleted for itself before
+    move(office, "Mohan", main, "cancelled")
+    assert move(office, "Mohan", main, "assigned").status_code == 200
+    assert [store.get(office, one)["status"] for one in (main, first, second, third, free)] == ["assigned", "done", "assigned", "cancelled", "new"]
+    move(office, "Mohan", main, "cancelled")
+    assert give(office, "Hema", main, "Asha") == 200 and store.get(office, second)["status"] == "assigned", "giving it to somebody brings it back too"
+
+
+def test_a_finished_ticket_can_only_be_deleted_by_a_super_admin(tree):
+    ticket_id = raise_it(tree, "Jaya", "Ben")
+    move(tree, "Ben", ticket_id, "done")
+    assert move(tree, "Jaya", ticket_id, "cancelled").status_code == 403 and store.get(tree, ticket_id)["status"] == "done"
+    assert move(tree, "Hema", ticket_id, "cancelled").status_code == 200
+
+
+def test_a_deleted_ticket_is_not_in_the_excel_file(office):
+    kept, gone = raise_it(office, "Lata", "Ben"), raise_it(office, "Lata", "Ben")
+    move(office, "Lata", gone, "cancelled")
+    sheet = browser(office, "Lata").get("/export.csv").text
+    assert f"-{kept}," in sheet and f"-{gone}," not in sheet
+
+
+def test_what_a_lead_writes_reaches_whoever_gave_them_the_ticket_even_after_they_passed_it_on(tree):
+    ticket_id, seen = raise_it(tree, "Mohan"), lambda: store.mark_read(tree, who(tree, "Hema")["id"])
+    give(tree, "Hema", ticket_id, "Jaya"), give(tree, "Jaya", ticket_id, "Ben"), seen()
+    assert "Hema" in browser(tree, "Jaya").get(f"/api/ticket/{ticket_id}").json()["tells"]
+    say(tree, "Ben", ticket_id, "Which board?")
+    assert lines(tree, "Hema") == [], "the team's own talk stays with the team"
+    say(tree, "Jaya", ticket_id, "This is for the other team")
+    assert lines(tree, "Hema") == ["Jaya: This is for the other team"]
+
+
+def test_an_admin_hears_quietly_that_a_super_admin_gave_their_engineer_work(tree):
+    heard = lambda: [tuple(row) for row in tree.execute("SELECT ticket_id, silent FROM outbox WHERE person_id = ?", (who(tree, "Jaya")["id"],))]
+    ticket_id = raise_it(tree, "Hema", "Ben")
+    assert heard() == [(ticket_id, 1)]
+    raise_it(tree, "Ben", "Ben"), raise_it(tree, "Jaya", "Ben")
+    assert heard() == [(ticket_id, 1)], "not of what engineers add for themselves, nor of what Jaya gives out"
+
+
+def test_a_ticket_that_comes_back_says_so(tree):
+    ticket_id = raise_it(tree, "Mohan", "Jaya")
+    move(tree, "Mohan", ticket_id, "cancelled"), move(tree, "Mohan", ticket_id, "assigned")
+    assert lines(tree, "Jaya") == ["Mohan brought it back"]
 
 
 def test_an_engineer_sees_a_subticket_as_an_ordinary_ticket(office):
@@ -1321,6 +1565,28 @@ def test_the_dashboard_refuses_what_does_not_belong_there(office, monkeypatch):
     assert ben.post(f"{page}/status", json={"status": "in_progress"}).status_code == 200, "but work goes on"
 
 
+def test_titles_programs_names_and_teams_are_one_line(office):
+    broken, plain = " Clock\r\n\n⛔\tBlocked\x00K7\u2028now ", "Clock ⛔ Blocked K7 now"
+    ticket = lambda ticket_id: Ticket.model_validate_json(store.get(office, ticket_id)["ticket"])
+    made = raise_it(office, "Lata", "Ben", title=broken, project="Ne\nw")
+    assert (ticket(made).title, ticket(made).project_code) == (plain, "Ne w")
+    assert browser(office, "Lata").put(f"/api/ticket/{made}", json=FIELDS | {"title": "Two\nlines", "owner": who(office, "Ben")["id"]}).status_code == 200
+    assert ticket(made).title == "Two lines"
+    raise_it(office, "Lata", "Ben", title="\x01\x02", expect=422)
+    # what the writing model writes, and what was saved before, comes out as one line too
+    assert Ticket(title="A\nB", details="x\ny", owner=None, project_code="K\n7", priority=None, due_date=None).model_dump(include={"title", "details", "project_code"}) == {"title": "A B", "details": "x\ny", "project_code": "K 7"}
+    hema = browser(office, "Hema")
+    program(office, "Lata", "POST", name="Or\nion")
+    assert "Or ion" in store.words(office).projects
+    assert hema.post("/api/person", json={"name": "Meera\nRao", "team": "R\tF"}).status_code == 200
+    assert hema.put(f"/api/person/{who(office, 'Meera Rao')['id']}", json={"name": "Meera\r\nR", "team": "RF\nlab"}).status_code == 200
+    assert who(office, "Meera R")["team"] == "RF lab"
+    store.add_person(office, "Asha\nK", team="VL\nSI")  # people.csv and approvals come this way
+    assert who(office, "Asha K")["team"] == "VL SI"
+    store.ask_to_join(office, 999, "x", None)
+    assert hema.post("/api/asking/999", json={"name": "Nila\nS"}).status_code == 200 and who(office, "Nila S")
+
+
 def test_the_program_and_the_names_are_checked_too(office, monkeypatch):
     read, hema = [], browser(office, "Hema")
     monkeypatch.setattr(guard, "judge", lambda text: read.append(text) or "work")
@@ -1333,7 +1599,37 @@ def test_the_program_and_the_names_are_checked_too(office, monkeypatch):
     assert "(name hidden)" in told and "whore" not in told and "sexy" not in told
 
 
-def test_only_the_owner_and_admins_say_how_far_a_ticket_is(office):
+def test_one_person_has_at_most_two_texts_checked_at_once(office, monkeypatch):
+    ticket_id = raise_it(office, "Lata", "Ben")
+    page, inside, go = f"/api/ticket/{ticket_id}/comment", [], threading.Event()
+    monkeypatch.setattr(guard, "judge", lambda text: (text == "slow" and (inside.append(1), go.wait(10))) and "work" or "work")
+    ben, hema, answers = browser(office, "Ben"), browser(office, "Hema"), []
+    waiting = [threading.Thread(target=lambda: answers.append(browser(office, "Ben").post(page, json={"text": "slow"}).status_code)) for _ in range(2)]
+    for one in waiting:
+        one.start()
+    until(lambda: len(inside) == 2)
+    third = ben.post(page, json={"text": "slow"})
+    assert (third.status_code, third.json()["detail"]) == (429, "That's a lot at once. Please wait a moment.") and len(inside) == 2
+    assert hema.post(page, json={"text": "quick"}).status_code == 200 == hema.get(f"/api/ticket/{ticket_id}").status_code
+    go.set()
+    for one in waiting:
+        one.join()
+    assert answers == [200, 200] and ben.post(page, json={"text": "slow"}).status_code == 200
+
+
+def test_whoever_gave_a_ticket_does_not_say_how_far_it_is(tree):
+    bens = raise_it(tree, "Jaya", "Ben")
+    say = lambda name, *steps: [move(tree, name, bens, status).status_code for status in steps]
+    assert say("Jaya", "in_progress", "blocked", "done") == [403] * 3 and store.get(tree, bens)["status"] == "assigned"
+    assert "Only Ben can say" in move(tree, "Jaya", bens, "in_progress").json()["detail"]
+    assert say("Ben", "in_progress", "blocked", "assigned", "done") == [200] * 4
+    assert say("Jaya", "in_progress", "assigned") == [403, 200], "not good yet, so it goes back to Ben"
+    assert say("Hema", "in_progress", "done", "assigned") == [200] * 3, "a super admin can do everything"
+    assert give(tree, "Jaya", bens, "Jaya") == 200 and say("Ben", "done") == [404], "it isn't Ben's any more"
+    assert say("Jaya", "in_progress", "done") == [200] * 2, "now the work is hers"
+
+
+def test_only_the_owner_and_super_admins_say_how_far_a_ticket_is(office):
     ticket_id = raise_it(office, "Mohan")
     move = lambda name, status: browser(office, name).post(f"/api/ticket/{ticket_id}/status", json={"status": status}).status_code
     assert store.get(office, ticket_id)["owner_id"] == who(office, "Hema")["id"]
@@ -1389,6 +1685,16 @@ def test_the_last_gate_does_not_trust_its_callers(office):
     assert store.get(office, ticket_id)["status"] == "assigned"
 
 
+def test_the_page_gets_how_many_working_days_a_ticket_has_been_blocked(db):
+    ticket_id, client = add(db), browser(db, "Asha")
+    store.set_status(db, ticket_id, "blocked", who(db, "Ben")["id"], "the board")
+    assert client.get(f"/api/ticket/{ticket_id}").json()["stuck"] == 0
+    db.execute("UPDATE history SET at = ? WHERE text LIKE 'moved it to Blocked%'", ((date.fromisoformat(store.now()[:10]) - timedelta(days=7)).isoformat() + "T10:00:00+05:30",))
+    db.commit()
+    assert client.get(f"/api/ticket/{ticket_id}").json()["stuck"] == 5
+    assert client.get("/api/board").json()["tickets"][0]["stuck"] == 5
+
+
 def test_a_flood_of_changes_is_stopped_but_reading_is_not(office):
     ticket_id, ben = raise_it(office, "Hema", "Ben"), browser(office, "Ben")
     codes = [ben.post("/api/read", json={"ticket": None}).status_code for _ in range(web.CHANGES_A_MINUTE + 3)]
@@ -1402,6 +1708,79 @@ def test_the_page_gets_the_order_the_morning_message_has(office):
     raise_it(office, "Hema", "Ben", parent=main)
     first = lambda name: browser(office, name).get("/api/board").json()["first"]
     assert first("Ben")[:2] == [late, critical] and first("Hema") == []
+
+
+# --- on leave ----------------------------------------------------------------
+
+
+def day_from_now(days):
+    return date.fromisoformat(store.now()[:10]) + timedelta(days)
+
+
+@pytest.mark.parametrize(("by", "whom", "may"), [
+    ("Ben", "Ben", True), ("Jaya", "Ben", True), ("Jaya", "Jaya", True), ("Hema", "Ben", True), ("Jaya", "Chandra", False), ("Ben", "Chitra", False),
+    ("Ben", "Jaya", False), ("Mohan", "Ben", False),
+])  # fmt: skip
+def test_leave_is_set_by_the_person_their_admin_or_a_super_admin(tree, by, whom, may):
+    person, days = who(tree, whom), {"first": str(day_from_now(1)), "last": str(day_from_now(3))}
+    answer = browser(tree, by).post(f"/api/away/{person['id']}", json=days)
+    assert answer.status_code == (200 if may else 409)
+    assert (store.leave(who(tree, whom)) == (day_from_now(1), day_from_now(3))) == may
+    if may:
+        assert browser(tree, by).post(f"/api/away/{person['id']}", json={}).status_code == 200 and store.leave(who(tree, whom)) is None
+
+
+def test_leave_ends_by_itself_a_new_one_replaces_the_old_and_being_set_away_is_told_once(tree):
+    ben, hema = who(tree, "Ben")["id"], who(tree, "Hema")["id"]
+    news = lambda: [row[0] for row in tree.execute("SELECT text FROM outbox WHERE person_id = ?", (ben,))]
+    store.set_away(tree, ben, day_from_now(0), day_from_now(2), hema)
+    store.set_away(tree, ben, day_from_now(0), day_from_now(2), hema)  # saved twice
+    [told] = news()
+    assert told.startswith("Hema marked you as away from ") and "I'm back" in told
+    person = who(tree, "Ben")
+    assert [bool(store.away(person, day_from_now(n))) for n in (-1, 0, 2, 3)] == [False, True, True, False]
+    store.set_away(tree, ben, day_from_now(5), day_from_now(6), ben)
+    assert store.leave(who(tree, "Ben")) == (day_from_now(5), day_from_now(6)) and not store.away(who(tree, "Ben")) and len(news()) == 1
+    store.set_away(tree, ben, None, None, hema)  # taken back by whoever may set it: they would still believe they are away
+    assert news()[1:] == ["Hema ended your leave, so you are not away."]
+    for first, last in ((day_from_now(3), day_from_now(2)), (day_from_now(-9), day_from_now(-1)), (day_from_now(1), None)):
+        with pytest.raises(store.NotAllowed):
+            store.set_away(tree, ben, first, last, ben)
+    with pytest.raises(store.NotAllowed, match="already over"):  # "till 28 December", said on the 29th
+        store.set_away(tree, ben, day_from_now(0), day_from_now(-1), ben)
+
+
+def test_a_database_from_before_gets_the_leave_columns_and_keeps_everyone(tmp_path):
+    old = sqlite3.connect(tmp_path / "old.db")
+    old.executescript("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1, telegram_id INTEGER UNIQUE, invite_code TEXT UNIQUE);"
+                      "INSERT INTO people (name, telegram_id) VALUES ('Ben', 5);")
+    old.commit(), old.close()
+    [ben] = store.people(store.open_db(tmp_path / "old.db"))
+    assert ben["name"] == "Ben" and ben["telegram_id"] == 5 and store.leave(ben) is None
+
+
+def test_the_page_shows_others_no_more_than_that_someone_is_away_till_a_date(tree):
+    raise_it(tree, "Hema", "Ben"), raise_it(tree, "Hema", "Chitra")
+    ben = who(tree, "Ben")["id"]
+    store.set_away(tree, ben, day_from_now(0), day_from_now(4), ben)
+    seen = lambda name: next(p for p in browser(tree, name).get("/api/board").json()["people"] if p["id"] == ben)
+    for name in ("Ben", "Jaya", "Hema"):
+        assert seen(name)["away"] == str(day_from_now(4)) and seen(name)["leave"] == [str(day_from_now(0)), str(day_from_now(4))] and seen(name)["sets"]
+    tara = seen("Tara")  # reads the whole board, but Ben is not on their team
+    assert tara["away"] == str(day_from_now(4)) and tara["leave"] is None and not tara["sets"]
+
+
+def test_the_page_counts_what_each_person_finished_of_a_program_from_what_the_viewer_sees(tree):
+    bens, old, chandras = raise_it(tree, "Jaya", "Ben"), raise_it(tree, "Jaya", "Ben"), raise_it(tree, "Hema", "Chandra")
+    raise_it(tree, "Jaya", "Ben")  # still open
+    for ticket_id, name in ((bens, "Ben"), (old, "Ben"), (chandras, "Chandra")):
+        store.set_status(tree, ticket_id, "done", who(tree, name)["id"])
+    tree.execute("UPDATE tickets SET done_at = '2020-01-01T10:00:00+05:30' WHERE id = ?", (old,))  # too old to be sent with the page
+    tree.commit()
+    assert change(tree, "Jaya", reads="own").status_code == 200
+    done = lambda name: browser(tree, name).get("/api/board").json()["done"]
+    ben, chandra = str(who(tree, "Ben")["id"]), str(who(tree, "Chandra")["id"])
+    assert done("Hema") == {ben: {"K7": 2}, chandra: {"K7": 1}} and done("Jaya") == {ben: {"K7": 2}}
 
 
 # --- finished work, and who is told about a change ---------------------------

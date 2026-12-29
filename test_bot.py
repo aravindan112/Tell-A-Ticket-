@@ -4,6 +4,8 @@ import asyncio
 import json
 import re
 import socket
+import sqlite3
+import threading
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -14,7 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from telegram import Update
-from telegram.error import BadRequest, Forbidden, TimedOut
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 from telegram.ext import ApplicationHandlerStop
 
 import bot
@@ -454,7 +456,7 @@ def test_correction_that_arrives_after_cancelling_is_not_kept(chat):
     chat.voice()
     chat.tap("Cancel", chat.last(LEAD))
     asyncio.run(bot.draft(chat.context, store.by_telegram(chat.db, LEAD), 1, "Pin 40"))
-    assert "was cancelled" in chat.see(LEAD)[-1] and chat.row()["revision"] is None and chat.now().title == "Check pin 14"
+    assert "was deleted" in chat.see(LEAD)[-1] and chat.row()["revision"] is None and chat.now().title == "Check pin 14"
 
 
 def test_ticket_cancelled_or_changed_during_a_correction_stays_that_way(sent, monkeypatch):
@@ -466,7 +468,7 @@ def test_ticket_cancelled_or_changed_during_a_correction_stays_that_way(sent, mo
     sent.text("Give it to Anand", sent.receipt)  # a comment, not a change
     sent.tap("Edit", sent.receipt)
     sent.text("Give it to Anand", sent.last(LEAD))
-    assert "cancelled while I was writing" in sent.last(LEAD).text and sent.row()["revision"] is None
+    assert "deleted while I was writing" in sent.last(LEAD).text and sent.row()["revision"] is None
     assert "Save changes" not in sent.receipt.buttons and sent.row()["status"] == "cancelled"
 
 
@@ -510,6 +512,102 @@ def test_drafts_that_were_never_shown_are_shown_by_themselves_at_start_up(chat, 
     cards = chat.bot.visible(LEAD)
     assert [c.text.split("\n")[0].split(":")[0] for c in cards] == ["Ticket K7-3", "Heard, for ticket #4", "Ticket K7-1", "Ticket K7-2"]
     assert all("Send to Meera" in c.buttons for c in cards if c.text.startswith("Ticket"))
+
+
+def stop(*_):
+    """The bot is ended right here, as by a restart or the watchdog."""
+    raise asyncio.CancelledError
+
+
+def start_again(chat):
+    chat.context.bot_data["unfinished"] = bot.asked_again(chat.db)
+    chat.deliver()
+
+
+AGAIN = "I was restarted before I finished this one. Please send it again."
+
+
+@pytest.mark.parametrize("kind, slow", [("voice", "transcribe"), ("text", "judge"), ("file", "file_problem")])
+def test_what_was_being_worked_on_at_a_restart_is_asked_for_again(sent, monkeypatch, kind, slow):
+    def stopped(*_):
+        assert not sent.db.in_transaction and sent.db.execute("SELECT count(*) FROM unfinished").fetchone()[0] == 1, "saved before the slow work"
+        stop()
+
+    module = bot.tk if slow == "transcribe" else bot.guard
+    works, before = getattr(module, slow), len(sent.sent)
+    monkeypatch.setattr(module, slow, stopped)
+    with pytest.raises(asyncio.CancelledError):
+        if kind == "voice":
+            message = sent.voice(who=MEERA)
+        elif kind == "text":
+            message = sent.text("The clock is fine", reply_to=sent.ping, who=MEERA)
+        else:
+            message = sent.bot.put(MEERA, voice=None, audio=None, caption=None, photo=None, reply_to_message=sent.ping.message,
+                                   document=NS(file_size=1, file_name="a.txt", get_file=AsyncMock(return_value=NS(download_to_memory=AsyncMock()))))
+            asyncio.run(bot.on_file(NS(effective_message=message, effective_user=NS(id=MEERA)), sent.context))
+    monkeypatch.setattr(module, slow, works)
+    start_again(sent)
+    [answer] = sent.sent[before:]
+    theirs = max(key for key, entry in sent.bot.chats[MEERA].items() if entry.mine)
+    assert (answer.to, answer.text) == (MEERA, AGAIN) and answer.message.reply_to_message.message_id == theirs, "as a reply to that very message"
+    start_again(sent)
+    assert len(sent.sent) == before + 1, "once"
+
+
+def test_what_was_finished_or_failed_is_not_asked_for_again(sent, monkeypatch):
+    sent.text("The clock is fine", reply_to=sent.ping, who=MEERA)
+    sent.text("K7-1 is blocked, no board", who=MEERA)
+    sent.voice()
+    monkeypatch.setattr(bot.tk, "write_ticket", stop)  # the words are saved as a draft by now, and start-up writes it
+    with pytest.raises(asyncio.CancelledError):
+        sent.voice()
+    with pytest.raises(ZeroDivisionError):
+        monkeypatch.setattr(bot.guard, "judge", lambda text: 1 / 0)
+        sent.text("Still fine", reply_to=sent.ping, who=MEERA)
+    assert bot.asked_again(sent.db) == []
+
+
+def test_a_change_that_was_saved_is_not_asked_for_again_while_the_card_is_updated(sent, monkeypatch):
+    sent.ticket.title = "Check pin 40"
+    sent.tap("Edit", sent.receipt)
+    question = sent.last(LEAD)
+    monkeypatch.setattr(bot, "show", stop)  # saved; only the card is left to show
+    with pytest.raises(asyncio.CancelledError):
+        sent.text("Pin 40, not 14", reply_to=question)
+    assert sent.row()["revision"] and bot.asked_again(sent.db) == [], "sending it again would add the change twice"
+
+
+def test_a_name_that_was_taken_is_not_asked_for_again_while_the_news_goes_out(chat, monkeypatch):
+    chat.ticket.owner = None
+    chat.voice()
+    card = chat.last(LEAD)
+    chat.tap("Confirm", card)
+    monkeypatch.setattr(bot, "send_news", stop)  # theirs now; only the message to them is left
+    with pytest.raises(asyncio.CancelledError):
+        chat.text("Meera", card)
+    assert chat.row(1)["status"] == "assigned" and bot.asked_again(chat.db) == []
+
+
+def test_many_unfinished_messages_get_five_answers_and_one_line(chat):
+    notes = [chat.bot.put(LEAD, "new ticket").message_id for _ in range(7)]
+    for message_id in notes:
+        store.note_unfinished(chat.db, 1, message_id)
+    chat.offline.add(LEAD)
+    start_again(chat)
+    assert chat.see(LEAD) == []
+    chat.offline.clear()
+    chat.deliver()
+    assert chat.see(LEAD) == [AGAIN] * 5 + ["I didn't finish 2 more messages of yours either. Please send them again too."]
+    assert bot.asked_again(chat.db) == []
+
+
+def test_start_up_looks_for_unfinished_messages_before_new_ones_arrive(chat, monkeypatch):
+    store.note_unfinished(chat.db, 1, chat.bot.put(LEAD, "new ticket").message_id)
+    monkeypatch.setattr(bot, "background", AsyncMock()), monkeypatch.setattr(bot, "pulse", AsyncMock())
+    monkeypatch.setattr(bot.web, "base_url", lambda: "http://127.0.0.1:8000")
+    chat.bot.set_my_commands, chat.bot.set_chat_menu_button, chat.bot.bot = AsyncMock(), AsyncMock(), NS(has_main_web_app=False)
+    asyncio.run(bot.after_connect(NS(bot=chat.bot, bot_data=chat.context.bot_data)))
+    assert [one[2] for one in chat.context.bot_data["unfinished"]] == [AGAIN]
 
 
 def test_buttons_work_even_if_telegram_never_confirmed_showing_them(chat):
@@ -677,6 +775,42 @@ def test_a_change_made_while_a_card_is_being_sent_is_not_lost(sent, monkeypatch)
     assert "finished this" in sent.last(MEERA).text and len(sent.bot.visible(MEERA)) == 1
 
 
+def test_a_backup_that_failed_is_tried_again_after_an_hour_and_off_the_bots_loop(chat, monkeypatch):
+    tried = []
+
+    def fails():
+        tried.append(threading.current_thread() is threading.main_thread())
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    clock = [1000.0]
+    monkeypatch.setattr(store, "back_up", fails)
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    for later in (0, 3, 3599, 3601):
+        clock[0] = 1000.0 + later
+        asyncio.run(bot.back_up(chat.context))
+    assert tried == [False, False]
+
+
+def test_too_many_requests_makes_the_queue_wait_as_long_as_it_was_told(sent, monkeypatch):
+    clock, tried, real = [1000.0], [], sent.bot.send_message
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+
+    async def flooded(*args, **options):
+        tried.append(clock[0])
+        raise RetryAfter(60)
+
+    sent.bot.send_message = flooded
+    store.tell(sent.db, 2, None, 1, "Hello")
+    for later in (0, 3, 59, 61):
+        clock[0] = 1000.0 + later
+        sent.deliver()
+    assert tried == [1000.0, 1061.0]
+    sent.bot.send_message = real
+    clock[0] += 61
+    sent.deliver()
+    assert sent.to(MEERA)[-1] == "Hello"
+
+
 def test_news_while_telegram_is_down_becomes_one_card(sent):
     sent.offline.add(MEERA)
     store.comment(sent.db, 1, "First", 1)
@@ -723,6 +857,18 @@ def test_words_that_reply_to_nothing_answer_the_comment_at_the_bottom(sent):
     assert sent.row(2)["status"] == "draft"
 
 
+def test_a_comment_that_an_admin_only_overhears_does_not_catch_what_they_type_next(sent):
+    boss = store.add_person(sent.db, "Tara", "admin")
+    sent.db.execute("UPDATE people SET telegram_id = 444 WHERE id = ?", (boss,))
+    sent.db.execute("UPDATE people SET reports_to = ? WHERE name = 'Meera'", (boss,))
+    sent.db.commit()
+    sent.text("Which revision?", sent.ping, MEERA)
+    heard = sent.last(444)
+    assert heard.silent and first_line(heard) == "💬 Meera: Which revision?"
+    sent.text("Order the new cable", who=444)
+    assert not sent.db.execute("SELECT 1 FROM history WHERE person_id = ?", (boss,)).fetchone()
+
+
 def test_words_that_reply_to_nothing_get_help_when_nothing_is_waiting(sent):
     sent.text("hello", who=MEERA)
     assert "reply to its message" in sent.last(MEERA).text and sent.row()["status"] == "assigned"
@@ -765,6 +911,60 @@ def test_the_number_of_a_ticket_says_which_one_is_meant(chat, words, told, typed
         assert chat.last(LEAD).text.startswith("Ticket K7-1") and "K7-1, " not in chat.row()["source"]
     else:
         assert corrected(chat)[0] != "Check pin 14"  # not one of our numbers
+
+
+def test_a_date_that_can_mean_two_things_is_asked_for_in_words(chat):
+    chat.ticket = chat.ticket.model_copy(update={"due_date": None})
+    says(chat, "Meera, check pin 14 on the K7 board by 5/1, high priority")
+    card = chat.last(LEAD).text
+    assert "I heard “by 5/1”. That can be 5 January or 1 May, so there is no due date yet. Say the month in words: “K7-1, by 5 January” or “K7-1, by 1 May”." in card
+    assert "when it's due" not in card
+
+
+def test_a_date_that_can_mean_two_things_changes_nothing_on_a_sent_ticket(sent):
+    says(sent, "K7-1, due by 5/1", typed=True)
+    assert "I heard “by 5/1”. That can be 5 January or 1 May, so nothing is different. Say the month in words." in sent.last(LEAD).text
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("words", [
+    "status of K7-1", "Any update on K7-1?", "How is ticket 1 going?", "how is ticket 1 doing", "What's the status of ticket 1?", "Hi, what is happening with K7-1 now?",
+])  # fmt: skip
+def test_asking_how_a_ticket_is_doing_shows_its_card(sent, words, typed):
+    for who in (LEAD, MEERA):
+        before, asked = len(sent.asked), len(sent.to(who))
+        says(sent, words, who=who, typed=typed)
+        assert "Ticket K7-1: Check pin 14\n" in sent.last(who).text and "❓" not in sent.last(who).text
+        assert len(sent.to(who)) == asked + 1 and len(sent.asked) == before and sent.row(2) is None
+
+
+def test_asking_about_a_finished_or_unknown_ticket(sent):
+    store.set_status(sent.db, 1, "done", store.by_telegram(sent.db, MEERA)["id"])
+    says(sent, "how is ticket 1 doing", typed=True)
+    assert "Ticket K7-1: Check pin 14" in sent.last(LEAD).text and "changed nothing" not in sent.last(LEAD).text
+    says(sent, "status of ticket 99", typed=True)
+    assert "can't find a ticket #99" in sent.last(LEAD).text
+
+
+def test_a_reply_that_asks_how_it_is_going_stays_a_comment(sent):
+    sent.text("how is it going?", reply_to=sent.receipt)
+    assert any("how is it going?" in line["text"] for line in bot.history(sent.db, 1))
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("words", ["How are my requests doing?", "how are my tickets going", "How's my ticket doing?", "any update on my requests?", "status of all my tickets"])
+def test_asking_how_my_tickets_are_doing_gives_the_recap_or_today(sent, words, typed):
+    says(sent, words, typed=typed)
+    assert sent.last(LEAD).text.startswith("📊 Recap") and sent.row(2) is None
+    says(sent, words, who=MEERA, typed=typed)
+    assert "Start with:" in sent.last(MEERA).text or "Your tickets, Meera" in sent.last(MEERA).text
+
+
+def test_asking_when_everything_was_finished_before_today_does_not_say_there_were_no_tickets(sent):
+    store.set_status(sent.db, 1, "done", MEERA)
+    sent.db.execute("UPDATE tickets SET done_at = '2026-01-05T10:00:00+05:30'")
+    says(sent, "How are my requests doing?")
+    assert sent.last(LEAD).text == "Nothing is open right now."
 
 
 def test_details_without_a_number_go_into_the_ticket_that_waits(chat):
@@ -1181,10 +1381,49 @@ def test_the_owner_is_told_when_a_ticket_is_cancelled_on_the_dashboard(sent):
     old = NS(message=sent.ping.message, buttons=dict(sent.ping.buttons))
     store.set_status(sent.db, 1, "cancelled", 1)
     sent.deliver()
-    assert sent.row()["status"] == "cancelled" and first_line(sent.last(MEERA)) == "✖️ Lead cancelled this"
+    assert sent.row()["status"] == "cancelled" and first_line(sent.last(MEERA)) == "🗑 Lead deleted this"
     assert len(sent.see(LEAD)) == 1 == len(sent.see(MEERA))
     sent.tap("In progress", old, MEERA)
     assert sent.row()["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_whoever_raised_a_ticket_deletes_it_by_its_number_after_one_question(sent, typed):
+    says(sent, "Please delete K7-1, it was a mistake", typed=typed)
+    question = sent.last(LEAD)
+    assert "Delete K7-1, “Check pin 14”? Meera will be told." in question.text and sent.row()["status"] == "assigned"
+    sent.tap("Delete", question)
+    assert sent.row()["status"] == "cancelled" and sent.toast == "K7-1 is deleted."
+    assert first_line(sent.last(MEERA)) == "🗑 Lead deleted this" and not sent.last(MEERA).buttons
+    assert question not in sent.bot.visible(LEAD)
+
+
+def test_a_ticket_that_comes_back_says_so_in_telegram(sent):
+    store.set_status(sent.db, 1, "cancelled", 1), store.set_status(sent.db, 1, "assigned", 1)
+    sent.deliver()
+    assert first_line(sent.last(MEERA)) == "↩️ Lead brought it back" and "In progress" in sent.last(MEERA).buttons
+
+
+def test_a_ticket_is_kept_when_they_think_better_of_it(sent):
+    says(sent, "Cancel K7-1", typed=True)
+    question = sent.last(LEAD)
+    sent.tap("Keep it", question)
+    assert sent.row()["status"] == "assigned" and question not in sent.bot.visible(LEAD)
+
+
+def test_replying_delete_it_to_a_ticket_asks_too(sent):
+    sent.text("Delete this ticket", sent.receipt)
+    assert "Delete K7-1" in sent.last(LEAD).text and sent.row()["status"] == "assigned" and not sent.db.execute("SELECT 1 FROM history WHERE kind = 'comment'").fetchone()
+
+
+def test_only_whoever_may_change_a_ticket_can_delete_it(sent):
+    says(sent, "Delete K7-1", MEERA, typed=True)
+    assert "isn't yours to delete" in sent.last(MEERA).text and "Delete" not in sent.last(MEERA).buttons
+    says(sent, "Delete K7-1", typed=True)
+    question = sent.last(LEAD)
+    sent.db.execute("UPDATE people SET role = '' WHERE id = 1"), store.update(sent.db, 1, requester_id=2)
+    sent.tap("Delete", question)
+    assert sent.row()["status"] == "assigned"
 
 
 def test_file_sent_as_a_reply_is_kept_with_the_ticket(sent, tmp_path):
@@ -1302,7 +1541,7 @@ def test_stranger_waits_for_an_admin_and_gets_in_only_when_approved(chat):
     assert "not registered" in chat.to(STRANGER)[-1]
     chat.knock("/start")
     chat.knock("/start")
-    assert [t for t in chat.to(LEAD) if "“Asha R” (@asha) wants to use the bot" in t] and len(chat.to(LEAD)) == 1  # told once
+    assert [t for t in chat.to(LEAD) if "“Asha R” (username asha) wants to use the bot" in t] and len(chat.to(LEAD)) == 1  # told once
     assert store.by_telegram(chat.db, STRANGER) is None
     store.approve(chat.db, STRANGER, store.add_person(chat.db, "Asha R"))
     chat.deliver()
@@ -1727,6 +1966,140 @@ def test_an_admin_divides_by_voice_among_their_own_people(with_team):
     assert [store.name(with_team.db, row["owner_id"]) for row in subtickets(with_team)] == ["Meera", "Meera"]
 
 
+def today_plus(days):
+    return datetime.now(bot.tk.IST).date() + timedelta(days)
+
+
+def leave_of(chat, telegram_id):
+    return store.leave(store.by_telegram(chat.db, telegram_id))
+
+
+def undo(chat, on, who):
+    query = NS(data=on.buttons["Undo"], from_user=NS(id=who), message=on.message, answer=AsyncMock())
+    asyncio.run(bot.on_away(NS(callback_query=query), chat.context))
+    return query.answer.await_args.args[0] if query.answer.await_args.args else None
+
+
+@pytest.mark.parametrize("spoken", [False, True])
+def test_leave_by_voice_or_text_is_repeated_in_days_with_one_button_to_undo(chat, spoken):
+    day = store.said_day(today_plus(1))
+    chat.heard = "I'm on leave tomorrow"
+    chat.voice(who=MEERA) if spoken else chat.text(chat.heard, who=MEERA)
+    answer = chat.last(MEERA)
+    assert answer.text == f"You're away on {day}." and list(answer.buttons) == ["Undo"] and chat.row() is None
+    assert leave_of(chat, MEERA) == (today_plus(1), today_plus(1)) and chat.see(LEAD) == []
+    undo(chat, answer, MEERA)
+    assert leave_of(chat, MEERA) is None and chat.last(MEERA).text == "Undone. You're not marked as away."
+
+
+def test_a_new_leave_replaces_the_old_one_undo_brings_it_back_and_im_back_ends_it(chat):
+    chat.text("I'm on leave tomorrow", who=MEERA)
+    first = chat.last(MEERA)
+    chat.text("I'm on leave today and tomorrow", who=MEERA)
+    second = chat.last(MEERA)
+    assert leave_of(chat, MEERA) == (today_plus(0), today_plus(1))
+    assert "changed since" in undo(chat, first, MEERA) and leave_of(chat, MEERA) == (today_plus(0), today_plus(1))
+    undo(chat, second, MEERA)
+    assert leave_of(chat, MEERA) == (today_plus(1), today_plus(1))
+    chat.text("I'm back", who=MEERA)
+    assert leave_of(chat, MEERA) is None and chat.last(MEERA).text == f"You're back. I removed your leave on {store.said_day(today_plus(1))}."
+    undo(chat, chat.last(MEERA), MEERA)
+    assert leave_of(chat, MEERA) == (today_plus(1), today_plus(1))
+
+
+def test_an_unclear_end_is_asked_for_and_never_guessed(chat):
+    chat.text("I'm on leave from tomorrow", who=MEERA)
+    question = chat.last(MEERA)
+    assert question.text == f"You're away from {store.said_day(today_plus(1))}. Until which day?" and leave_of(chat, MEERA) is None
+    chat.text("a few days", question, MEERA)
+    assert chat.last(MEERA).text == question.text and leave_of(chat, MEERA) is None
+    last = today_plus(3)
+    chat.text(f"till {last.day} {last:%B}", chat.last(MEERA), MEERA)
+    assert leave_of(chat, MEERA) == (today_plus(1), last)
+    chat.text("I'm away next week", who=MEERA)
+    assert chat.last(MEERA).text.startswith("Which days are you away?")
+
+
+@pytest.mark.parametrize(("words", "whose"), [("I'm on leave tomorrow", LATA), ("Anand is on leave tomorrow", None)])
+def test_an_answer_that_names_somebody_else_is_not_taken_for_the_person_asked_about(with_team, words, whose):
+    says(with_team, "Meera is on leave from tomorrow", LATA)
+    with_team.text(words, with_team.last(LATA), LATA)
+    assert leave_of(with_team, MEERA) is None and not with_team.to(MEERA)
+    assert bool(leave_of(with_team, LATA)) == (whose == LATA)
+
+
+def test_an_admin_sets_leave_for_their_own_people_only_and_they_are_told_once(with_team):
+    says(with_team, "Meera is on leave tomorrow", LATA)
+    assert with_team.last(LATA).text == f"Meera is away on {store.said_day(today_plus(1))}." and leave_of(with_team, MEERA)
+    assert with_team.last(MEERA).text.startswith("Lata marked you as away on ")
+    told = len(with_team.to(MEERA))
+    says(with_team, "Meera is on leave tomorrow", LATA)
+    assert len(with_team.to(MEERA)) == told
+    says(with_team, "Anand is on leave tomorrow", LATA)
+    assert "their admin or a super admin" in with_team.last(LATA).text
+    assert store.leave(with_team.db.execute("SELECT * FROM people WHERE name = 'Anand'").fetchone()) is None
+
+
+def test_a_reply_about_a_ticket_and_words_with_work_in_them_go_as_before(sent):
+    sent.text("I'm on leave tomorrow", sent.ping, MEERA)
+    assert leave_of(sent, MEERA) is None and sent.db.execute("SELECT text FROM history ORDER BY id DESC").fetchone()[0] == "I'm on leave tomorrow"
+    sent.heard = "Meera is on leave tomorrow, Anand please check pin 14"
+    sent.ticket.owner = "Anand"
+    sent.voice()
+    assert leave_of(sent, MEERA) is None and sent.row(2)["status"] == "draft"
+
+
+def test_the_away_command(chat):
+    def away(words, who=MEERA):
+        message = chat.bot.put(who, words)
+        asyncio.run(bot.on_away_command(NS(effective_message=message, effective_user=NS(id=who)), chat.context))
+        return chat.last(who)
+
+    last = today_plus(3)
+    assert away(f"/away tomorrow to {last.day} {last:%B}").text.startswith("You're away from ") and leave_of(chat, MEERA) == (today_plus(1), last)
+    assert away("/away off").text.startswith("You're back.") and leave_of(chat, MEERA) is None
+    assert "/away off" in away("/away").text and "/away off" in away("/away soon then").text and leave_of(chat, MEERA) is None
+
+
+def test_someone_away_comes_last_and_is_not_called_free_and_the_draft_says_so(with_team):
+    lata, meera = (store.by_telegram(with_team.db, who)["id"] for who in (LATA, MEERA))
+    store.set_away(with_team.db, meera, today_plus(0), today_plus(2), lata)
+    away = f"Meera (away till {store.said_day(today_plus(2))})"
+    lead = store.by_telegram(with_team.db, LEAD)
+    names = [name for row in bot.name_buttons(with_team.db, lead, "give:1") for name, _ in row]
+    assert names[-1] == away and len(names) == 6
+    assert "Free now" not in bot.dividing(with_team.db, store.by_telegram(with_team.db, LATA), with_team.row())
+    with_team.ticket.owner = "Meera"
+    with_team.voice()
+    card = with_team.last(LEAD)
+    assert f"Meera is away till {store.said_day(today_plus(2))}." in card.text and "Send to Meera" in card.buttons
+    with_team.tap("Send to Meera", card)
+    assert store.get(with_team.db, 2)["status"] == "assigned", "it never blocks"
+
+
+def test_leave_that_starts_later_is_noted_when_the_ticket_is_due_in_it(chat):
+    meera = store.by_telegram(chat.db, MEERA)["id"]
+    store.set_away(chat.db, meera, today_plus(3), today_plus(5), meera)
+    chat.ticket.due_date = today_plus(4)
+    chat.voice()
+    assert f"Meera is away from {store.said_day(today_plus(3))} to {store.said_day(today_plus(5))}." in chat.last(LEAD).text
+    chat.ticket.due_date = today_plus(8)
+    chat.voice()
+    assert "is away" not in chat.last(LEAD).text
+
+
+def test_news_arrives_without_sound_while_someone_is_away(sent):
+    meera, lead = (store.by_telegram(sent.db, who)["id"] for who in (MEERA, LEAD))
+    store.set_away(sent.db, meera, today_plus(0), today_plus(1), meera)
+    store.tell(sent.db, meera, 1, lead), sent.deliver()
+    assert sent.last(MEERA).silent
+    store.tell(sent.db, meera, None, lead, "Some news"), sent.deliver()
+    assert sent.last(MEERA).text == "Some news" and sent.last(MEERA).silent
+    store.set_away(sent.db, meera, None, None, meera)
+    store.tell(sent.db, meera, 1, lead), sent.deliver()
+    assert not sent.last(MEERA).silent
+
+
 def test_only_what_asks_for_something_rings(with_team):
     with_team.tap("Send 2 subtickets", say_who(with_team), LATA)
     with_team.tap("Meera (1 open)", with_team.last(LATA), LATA)
@@ -1893,6 +2266,19 @@ def test_a_ticket_said_twice_is_pointed_out(chat):
     assert "looks the same" not in draft_of(chat, title="Check pin 15").text and "looks the same" not in draft_of(chat, project_code="ORION").text
 
 
+def test_a_ticket_that_was_finished_already_is_pointed_out(chat):
+    draft_of(chat, title="Check pin 14 on the clock board")
+    store.update(chat.db, 1, status="done", owner_id=2, done_at="2026-12-22T17:00:00+05:30")
+    told = "⚠️ K7-1 looks the same and was finished by Meera on 22 Dec 2026. Cancel this one if nothing new has to be done."
+    assert told in draft_of(chat, title="Check pin 14").text  # said in fewer words
+    assert "K7-2 looks the same and was not sent yet" in draft_of(chat, title="Check pin 14").text  # what is still open comes first
+    assert "looks the same" not in draft_of(chat, title="Check pin").text  # two words can mean anything
+    store.update(chat.db, 1, requester_id=2)
+    chat.db.execute("DELETE FROM tickets WHERE id > 1")
+    chat.db.execute("UPDATE people SET role = '' WHERE id = 1")
+    assert "looks the same" not in draft_of(chat, title="Check pin 14").text  # and never one they may not see
+
+
 def test_a_list_for_a_main_ticket_without_a_program_says_where_to_add_it(dividing):
     store.update(dividing.db, 1, ticket=dividing.now().model_copy(update={"project_code": None}).model_dump_json())
     dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Meera", project_code="ORION")], [])
@@ -1968,6 +2354,31 @@ def test_nothing_is_sent_when_the_main_ticket_was_closed_meanwhile(dividing):
     assert subtickets(dividing) == [] and len(dividing.to(MEERA)) == told
 
 
+@pytest.mark.parametrize("meanwhile, told", [("done", "is closed, so nothing was sent. Reopen it first."), ("given away", "That ticket has already been dealt with.")])
+def test_an_old_send_button_adds_nothing_under_a_ticket_that_is_closed_or_no_longer_theirs(dividing, meanwhile, told):
+    card = say_who(dividing)
+    db, lata = dividing.db, store.by_telegram(dividing.db, LATA)["id"]
+    if meanwhile == "done":
+        store.set_status(db, 1, "done", lata)
+    else:  # somebody else's arrangement now: Lata still sees it, in her team, but may not divide it
+        db.execute("UPDATE people SET reports_to = ? WHERE name = 'Anand'", (lata,))
+        db.execute("UPDATE tickets SET owner_id = (SELECT id FROM people WHERE name = 'Anand'), requester_id = 1 WHERE id = 1")
+        db.execute("DELETE FROM history WHERE kind = 'assigned'"), db.execute("UPDATE people SET role = 'admin' WHERE id = ?", (lata,)), db.commit()
+    before = [tuple(row) for table in ("tickets", "history", "outbox") for row in db.execute(f"SELECT * FROM {table}")]
+    dividing.tap("Send 2 subtickets", card, LATA)
+    assert told in dividing.toast
+    assert [tuple(row) for table in ("tickets", "history", "outbox") for row in db.execute(f"SELECT * FROM {table}")] == before
+
+
+def test_an_old_send_button_for_one_subticket_says_why_it_sends_nothing(adding):
+    says(adding, f"Ticket 1, {ASK_ONE}", LATA)
+    card = adding.last(LATA)
+    store.set_status(adding.db, 1, "done", store.by_telegram(adding.db, LATA)["id"])
+    send = next(label for label in card.buttons if label.startswith("Send"))
+    adding.tap(send, card, LATA)
+    assert adding.toast.startswith("Ticket K7-1 is closed, so nothing was sent.") and adding.row(4) is None and adding.row(1)["status"] == "done"
+
+
 @pytest.fixture
 def adding(with_lead):
     """As `dividing`, but with the real rules. Lata has #1 of K7; #2 of VEGA is open too, and #3 is a subticket of it."""
@@ -2034,7 +2445,7 @@ def test_a_subticket_of_a_closed_ticket_or_by_someone_else_is_refused(adding):
     assert "Only an admin can add subtickets" in adding.last(MOHAN).text
     adding.db.execute("UPDATE tickets SET status = 'cancelled' WHERE id = 1")
     says(adding, f"Ticket 1, {ASK_ONE}", LATA)
-    assert "Ticket K7-1 is cancelled, so I changed nothing." in adding.last(LATA).text
+    assert "Ticket K7-1 is deleted, so I changed nothing." in adding.last(LATA).text
     adding.db.execute("UPDATE tickets SET status = 'done'")
     says(adding, ASK_ONE, LATA)
     assert "There is no open ticket to put a subticket under." in adding.last(LATA).text and adding.row(4) is None
@@ -2109,6 +2520,22 @@ def test_each_message_comes_once_a_day_even_after_a_restart(day):
     day.round("morning"), day.round("morning"), day.round("morning")
     assert [text.count("K7-1 · P1 High") for text in day.see(MEERA)] == [0, 1] and "Check pin 14" in day.last(MEERA).text
     assert len(day.see(LEAD)) == 1  # nothing for the lead to do
+
+
+def test_a_card_sent_again_makes_no_sound_while_someone_is_away(sent):
+    meera = store.by_telegram(sent.db, MEERA)["id"]
+    store.set_away(sent.db, meera, today_plus(0), today_plus(1), meera)
+    asyncio.run(bot.ring(sent.context, store.person(sent.db, meera), 1))  # as refresh() does when a card can't be edited
+    assert sent.last(MEERA).silent
+
+
+def test_no_morning_and_no_evening_message_while_away(day):
+    meera = store.by_telegram(day.db, MEERA)["id"]
+    today = datetime.now(bot.tk.IST).date()
+    store.set_away(day.db, meera, today, today, meera)
+    before = day.see(MEERA)
+    day.round("morning"), day.round("evening")
+    assert day.see(MEERA) == before
 
 
 def left(chat, ticket_id=2, minutes=40):
@@ -2234,6 +2661,7 @@ def test_only_an_admin_changes_the_times(day):
     day.db.execute("UPDATE people SET role = 'admin' WHERE telegram_id = ?", (LEAD,))
     day.command("/reminders morning 8:00", who=LEAD)
     assert "Morning, each person's most important tickets: 08:00" in day.last(LEAD).text
+    assert "Changed by Lead on " in day.last(LEAD).text
     day.command("/reminders sometimes", who=LEAD)
     assert "I didn't understand “sometimes”" in day.last(LEAD).text
 
@@ -2309,7 +2737,7 @@ def test_a_flood_is_stopped_with_one_answer(chat):
 def test_admins_hear_who_used_a_join_link(chat):
     code = chat.db.execute("SELECT invite_code FROM people WHERE name = 'Anand'").fetchone()[0]
     chat.knock(f"/start {code}", who=ANAND, name="Somebody Else")
-    assert "👋 Anand joined, from the Telegram account Somebody Else (@asha)" in chat.last(LEAD).text
+    assert "👋 Anand joined, from the Telegram account Somebody Else (username asha)" in chat.last(LEAD).text
 
 
 def test_a_strangers_rude_name_is_not_shown(chat):
@@ -2493,7 +2921,16 @@ def test_nobody_moves_or_even_sees_a_colleagues_ticket(two):
     assert two.status() == ["assigned", "assigned"] and "can't find" in two.last(ANAND).text and "pin 14" not in two.last(ANAND).text
 
 
-def test_an_admin_can_say_it_too_but_a_note_with_more_in_it_stays_a_new_ticket(two):
+def test_an_admin_does_not_say_how_far_their_engineer_is_but_can_send_finished_work_back(two):
+    two.db.execute("UPDATE people SET role = 'admin' WHERE name = 'Lead'")
+    two.says("Ticket 1 is done.", who=LEAD)
+    assert two.status() == ["assigned", "assigned"] and "only Meera can say how far it is" in two.last(LEAD).text
+    two.says("Ticket 1 is done.", who=MEERA)
+    two.says("Put ticket 1 back to to do", who=LEAD)
+    assert two.status() == ["assigned", "assigned"]
+
+
+def test_a_super_admin_can_say_it_too_but_a_note_with_more_in_it_stays_a_new_ticket(two):
     two.says("Ticket 1 is done.", who=LEAD)
     assert two.status() == ["done", "assigned"] and two.row(3) is None
     two.says("Ticket 2 is done. Meera, write the test report.", who=LEAD)
@@ -2503,7 +2940,7 @@ def test_an_admin_can_say_it_too_but_a_note_with_more_in_it_stays_a_new_ticket(t
 def test_a_project_manager_does_not_move_someone_elses_work(two):
     two.db.execute("UPDATE people SET role = 'manager' WHERE name = 'Lead'")
     two.says("Ticket 1 is done.", who=LEAD)
-    assert two.status() == ["assigned", "assigned"] and "only the person who does it, or the admin who handed it out" in two.last(LEAD).text
+    assert two.status() == ["assigned", "assigned"] and "only Meera can say how far it is" in two.last(LEAD).text
 
 
 def test_done_said_by_someone_else_is_a_comment(two):
@@ -2532,12 +2969,88 @@ def test_unclear_sound_is_checked_before_anything_changes(two):
     assert two.row(3)["status"] == "draft" and "⚠️ The sound wasn't clear" in two.last(LEAD).text
 
 
-def test_words_that_fit_no_ticket_are_answered_with_what_is_missing(two):
-    two.says("The board came today")
+def comments(chat):
+    return [tuple(row) for row in chat.db.execute("SELECT ticket_id, text FROM history WHERE kind = 'comment'")]
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_words_that_fit_no_ticket_go_on_the_one_they_tap(two, typed):
+    words = "My board is dead, I cannot continue"
+    two.text(words, who=MEERA) if typed else two.says(words)
     question = two.last(MEERA)
-    assert "I need two things: which ticket, and how far it is" in question.text and two.status() == ["assigned", "assigned"]
+    assert "Which ticket is this for?" in question.text and two.status() == ["assigned", "assigned"] and comments(two) == []
+    assert list(question.buttons) == ["Add to K7-1: Check pin 14", "Add to K7-2: Close timing", "➕ New ticket for me"]
+    again = NS(buttons=question.buttons, message=question.message)
+    two.pick("Add to K7-2: Close timing", question)
+    two.pick("Add to K7-2: Close timing", again)  # a second tap before the buttons are gone
+    assert comments(two) == [(2, words)] and two.status() == ["assigned", "assigned"]
+    assert question.text == "💬 Added to ticket K7-2: Close timing\nLead gets it in Telegram." and question.buttons == {}
+    assert f"💬 Meera: {words}" in two.last(LEAD).text
+
+
+def test_a_few_words_only_show_the_ticket_they_tap(two):
+    two.says("Thanks a lot")
+    question = two.last(MEERA)
+    assert "I need two things: which ticket, and how far it is" in question.text
     two.pick("K7-1 Check pin 14", question)
-    assert "Ticket K7-1: Check pin 14" in two.last(MEERA).text and "In progress" in two.last(MEERA).buttons
+    assert "Ticket K7-1: Check pin 14" in two.last(MEERA).text and "In progress" in two.last(MEERA).buttons and comments(two) == []
+
+
+def test_what_does_not_belong_on_the_board_is_not_added_by_a_tap(two):
+    two.says("The fucking board is dead again")
+    question = two.last(MEERA)
+    two.pick("Add to K7-1: Check pin 14", question)
+    assert comments(two) == [] and guard.OFFENSIVE in two.see(MEERA)
+
+
+@pytest.mark.parametrize(("words", "button"), [("My board is dead, I cannot continue", "Add to K7-1: Check pin 14"), ("I am stuck, the licence expired", "Blocked: K7-1 Check pin 14")])
+def test_the_buttons_still_work_after_words_that_could_not_be_checked(two, monkeypatch, words, button):
+    two.says(words)
+    question, judge = two.last(MEERA), guard.judge
+    tapped = NS(buttons=question.buttons, message=question.message)
+    monkeypatch.setattr(bot, "CHECK_AGAIN", [0])
+    monkeypatch.setattr(guard, "judge", lambda text: "unchecked")
+    two.pick(button, tapped)
+    assert guard.UNCHECKED in two.see(MEERA) and question in two.bot.visible(MEERA) and comments(two) == [] and two.status() == ["assigned", "assigned"]
+    monkeypatch.setattr(guard, "judge", judge)
+    two.pick(button, tapped)
+    assert comments(two) == [(1, words)] or two.row()["blocked_reason"] == "The licence expired"
+    assert question not in two.bot.visible(MEERA) or question.buttons == {}
+
+
+def test_a_status_said_with_the_words_of_one_title_is_confirmed_with_one_tap(two):
+    two.says("I finished the close timing")
+    question = two.last(MEERA)
+    assert "Mark K7-2 as done?" in question.text and two.status() == ["assigned", "assigned"]
+    assert list(question.buttons) == ["Done: K7-2 Close timing", "Just a message on K7-2"]
+    two.pick("Done: K7-2 Close timing", question)
+    assert two.status() == ["assigned", "done"] and comments(two) == []
+
+
+def test_what_else_they_said_stays_with_the_status_they_confirm(two):
+    two.says("I am stuck on the close timing, the licence expired")
+    two.pick("Blocked: K7-2 Close timing", two.last(MEERA))
+    assert two.status() == ["assigned", "blocked"] and two.row(2)["blocked_reason"] == "The licence expired"
+    assert "What are you waiting for?" not in two.last(MEERA).text
+
+
+def test_the_reason_stays_when_the_bot_asks_which_ticket_is_blocked(two):
+    two.says("I am stuck, the licence expired")
+    question = two.last(MEERA)
+    assert "Which ticket is blocked?" in question.text
+    two.pick("Blocked: K7-1 Check pin 14", question)
+    assert two.row()["blocked_reason"] == "The licence expired"
+
+
+def test_the_card_of_a_ticket_that_waited_comes_back_with_its_buttons(two):
+    two.pick("Blocked: K7-1 Check pin 14", (two.says("I am stuck, waiting for K7-2"), two.last(MEERA))[1])
+    two.says("Ticket 2 is done", who=MEERA)
+    store.set_status(two.db, 2, "in_progress", 2), store.set_status(two.db, 2, "done", 1)
+    two.deliver()
+    card = next(entry for entry in reversed(two.bot.visible(MEERA)) if "K7-1:" in entry.text)
+    assert first_line(card) == "✅ K7-2 is done. K7-1 was waiting for it." and not card.silent
+    two.tap("In progress", card, MEERA)
+    assert two.row(1)["status"] == "in_progress"
 
 
 def test_saying_it_updates_the_evening_message(day):

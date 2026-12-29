@@ -3,9 +3,10 @@ whatever isn't clearly about the status of a ticket is left alone, so it can sti
 
 import re
 from collections.abc import Iterable
+from datetime import date, timedelta
 from typing import NamedTuple
 
-from ticket import _MONTH, MEASURES, TENS, UNITS, _capital, _plain, _spellings
+from ticket import _MONTH, MEASURES, TENS, UNITS, WEEKDAYS, _capital, _coming, _plain, _spellings, spoken_date
 
 
 class Move(NamedTuple):
@@ -116,6 +117,40 @@ GOES_ON = re.compile(
 ONLY_BUTTONS = re.compile(r"\W*(?:(?:please|ok|okay|now|yes|and|just|can you|go ahead)\W+)*(?:(?:send|confirm|cancel|delete|discard|save|open|show)(?: me)?(?: (?:it|that|this|the (?:last |same )?(?:ticket|one)))?(?: now| please| to \w+)*)?\W*", re.I)
 
 
+_HOW = (r"\W*(?:(?:hi|hello|hey|ok|okay|please|sir|so|and|can you|could you)\W+)*(?:how(?:['’]s| is| are) {0} (?:going|doing|coming along)"
+        r"|(?:(?:what(?:['’]s| is) )?(?:the )?(?:status|progress|update) (?:of|on|for)|any (?:update|news|progress) (?:on|about|of|for)"
+        r"|what(?:['’]s| is) happening (?:with|on|to)) {0})(?: (?:now|today|please|sir))*\W*")
+# "delete ATLAS-19, it was a mistake" takes back a ticket that was sent. The number is read as "it" first
+ASKS_DELETE = re.compile(
+    r"\W*(?:(?:hi|hello|please|ok|okay|sorry|sir|now|just|can you|could you|and)\W+)*(?:delete|cancel|remove|withdraw|discard|scrap) "
+    r"(?:(?:the |this |that )?(?:ticket|task|one)(?: it)?|it|this|that)(?: (?:now|please|sir|for me))*"
+    r"(?:[\s,.;:]+(?:(?:it|this|that)(?:['’]s| is| was)|because|as|since|sorry)\b.*)?\W*", re.I | re.S)  # fmt: skip
+# "status of ATLAS-19" asks to see it. The number is read as "it" first
+ASKS_HOW = re.compile(_HOW.format(r"(?:(?:the )?(?:ticket |task ))?(?:the )?it"), re.I)
+ASKS_HOW_ALL = re.compile(_HOW.format(r"(?:all )?(?:of )?(?:my|our) (?:requests?|tickets?|tasks?|work)"), re.I)
+
+
+_SMALL = {"the", "a", "an", "of", "on", "in", "for", "to", "and", "is", "it", "its", "at", "with", "my"}
+
+
+def by_title(words: str, titles: dict[int, str]) -> tuple[int, Move] | None:
+    """"I finished the loopback test": a status clearly said of exactly one of these titles, named by two of its words, or its only one."""
+    found = []
+    for ticket_id, title in titles.items():
+        own = set(re.findall(r"\w+", title.lower())) - _SMALL
+        one = "|".join(map(re.escape, own | _SMALL))
+        for run in re.finditer(rf"(?<!\w)(?:{one})(?:[ -](?:{one}))*(?!\w)", words, re.I):
+            named = [word for word in re.finditer(r"\w+", run[0]) if word[0].lower() in own]
+            if not own or len({word[0].lower() for word in named}) < min(2, len(own)):
+                continue
+            before = re.sub(r"(?:\b(?:the|my|that|this) )+$", "", words[: run.start() + named[0].start()], flags=re.I)
+            after = re.sub(r"^ (?:ticket|task|work|job)\b", "", words[run.start() + named[-1].end() :], flags=re.I)
+            moves = said(f"{before}the zzz ticket{after}")  # it has to be what the status is said of
+            if len(moves) == 1 and moves[0].about == "zzz":
+                found.append((ticket_id, moves[0]))
+    return found[0] if len(found) == 1 else None
+
+
 # --- a new ticket -----------------------------------------------------------
 
 _AGAIN = r"(?:new|sudden|quick|urgent|small|extra|separate|own)"
@@ -139,6 +174,98 @@ def without_opening(words: str) -> str:
 def asks_new(words: str) -> bool:
     """They say themselves that this is a new ticket: "New ticket, Ravi asked me to ..." or "add this to my list"."""
     return bool(_NEW.search(words))
+
+
+# --- away on leave -----------------------------------------------------------
+# Only when the whole message says that and nothing else. With anything more in it, it goes the way it always does.
+
+
+class Leave(NamedTuple):
+    who: str = ""  # the name they said. Empty: themselves
+    first: date | None = None
+    last: date | None = None  # empty: which days isn't clear
+    back: bool = False
+
+
+_ME = r"(?:i ?am|i'm|im|i will be|i'll be|i shall be)"
+_WHO = r"(?P<who>[a-z][a-z.']*(?: [a-z][a-z.']*){0,2})"
+_WEEKDAY = rf"(?:{'|'.join(WEEKDAYS)}|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)"
+_NTH = r"(?:the )?\d{1,2}(?:st|nd|rd|th)"
+_A_DAY = (rf"(?:day after tomorrow|tomorrow|today|(?:(?:next|this|coming) )?{_WEEKDAY}\b(?: next week)?"
+          rf"|(?:the )?\d{{1,2}}(?:st|nd|rd|th)?(?: of)? (?:{_MONTH})\b\.?(?:,? 20\d\d\b)?|(?:{_MONTH})\b\.? \d{{1,2}}(?:st|nd|rd|th)?\b(?:,? 20\d\d\b)?|{_NTH}\b|\d{{1,2}}\b)")  # fmt: skip
+_DAYS = re.compile(
+    rf"(?:(?P<till>till|until|upto|up to) (?P<end>{_A_DAY})|(?:(?:on|from|for|between) )?(?P<first>{_A_DAY})"
+    rf"(?:(?P<to> (?:to|till|until|through|upto|up to) | ?[-–] ?| (?P<and>and) )(?P<last>{_A_DAY}))?)", re.I)
+# nothing but words about when: then they mean leave, and which days is asked
+_VAGUE = re.compile(
+    rf"(?:(?:{_WEEKDAY}|{_MONTH}|from|to|till|until|upto|up|through|on|for|and|between|next|this|coming|week|weeks|month|months|day|days|a|an|the|few|some|couple|of|while|end"
+    rf"|soon|after|before|morning|afternoon|evening|half|today|tomorrow|one|two|three|four|five|six|seven|eight|nine|ten|\d+(?:st|nd|rd|th)?)\b[ ,./–-]*)*", re.I)
+_HI = r"(?:(?:hi|hello|hey|ok|okay|sir|fyi|please note|good (?:morning|afternoon|evening))\b[\s,.!:-]*)*"
+_BYE = re.compile(r"(?:[\s,.!;-]+(?:thanks?(?: you)?|please|sir|all|guys|fyi))*[\s.!]*$", re.I)
+_ON_LEAVE = r"on (?:(?:sick|casual|annual) )?(?:leave|holiday|vacation)\b"
+_AWAY = re.compile(
+    rf"{_HI}(?P<lead>(?:from )?{_A_DAY}(?: (?:to|till|until) {_A_DAY})?[, ]+)?"
+    rf"(?:(?:{_ME}|{_WHO} (?:is|will be)) (?:also )?(?:(?:going to be|going) )?(?:away\b(?: {_ON_LEAVE})?|{_ON_LEAVE})|{_ON_LEAVE})(?P<when>.*)", re.I)
+_BACK = re.compile(rf"{_HI}(?:{_ME}|{_WHO} is) back(?: (?:now|today))?(?: (?:at work|in (?:the )?office|from (?:my )?(?:leave|holiday|vacation)))?", re.I)
+
+
+def _day(said: str, today: date, after: date) -> date | None:
+    """`after`: the first day of the leave when this is its last one, so "Monday to Wednesday" is that week's Wednesday."""
+    said = re.sub(r"^(?:the|this|coming) ", "", said, flags=re.I).title()
+    said = re.sub(rf"\b(Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat|Sun)\b", lambda m: next(day for day in WEEKDAYS if day.startswith(m[1][:3])), said)
+    if re.fullmatch(r"\d+(?:st|nd|rd|th)?", said, re.I):
+        return _coming(after, int(re.match(r"\d+", said)[0]), None)
+    if re.match(r"(?:next|today|tomorrow|day after)\b", said, re.I):
+        return spoken_date(f"by {said}", today)
+    weekday = said.split()[0] in WEEKDAYS
+    return spoken_date(f"by {said}", after - timedelta(1) if weekday and after != today else after)
+
+
+def _days(when: str, today: date) -> tuple[date | None, date | None]:
+    """The first and last day that were said, as far as they are clear."""
+    m = _DAYS.fullmatch(when)
+    if not m:
+        return None, None
+    bare = lambda day: re.fullmatch(r"\d{1,2}", day)
+    if m["till"]:  # "till 5" may be five o'clock
+        return today, None if bare(m["end"]) else _day(m["end"], today, today)
+    first, last = m["first"], m["last"]
+    if not last:
+        starts = re.match(r"from\b", when, re.I)  # "from Monday": the end is still to be said
+        return (None, None) if bare(first) else (_day(first, today, today), None if starts else _day(first, today, today))
+    if bare(first) and not bare(last):  # "2 to 5 January": the month of the last day, or the one before it
+        end = _day(last, today, today)
+        if not end or not re.search(_MONTH, last, re.I):
+            return None, None
+        month = end.replace(day=1)
+        if int(first) > end.day:
+            month = (month - timedelta(1)).replace(day=1)
+        try:
+            return month.replace(day=int(first)), end
+        except ValueError:
+            return None, None
+    if bare(first):
+        return None, None
+    start = _day(first, today, today)
+    end = start and _day(last, today, start)
+    if not end or end < start or m["and"] and (end - start).days != 1 and not re.match(r"between\b", when, re.I):
+        return start, None
+    return start, end
+
+
+def leave(words: str, today: date) -> Leave | None:
+    """"I'm on leave tomorrow", "Ravi is away from 2 to 5 January", "I'm back". None if the message says anything else too."""
+    text = _BYE.sub("", " ".join(words.replace("’", "'").split()))
+    if back := _BACK.fullmatch(text):
+        return Leave(back["who"] or "", back=True)
+    m = _AWAY.fullmatch(text)
+    if not m or "?" in text:
+        return None
+    when = " ".join(filter(None, [(m["lead"] or "").strip(" ,"), m["when"].strip(" ,:")]))
+    first, last = _days(when, today)
+    if not first and not _VAGUE.fullmatch(when):
+        return None
+    return Leave(m["who"] or "", first, last)
 
 
 def _clause(text: str) -> Move | None:
