@@ -511,8 +511,8 @@ def _program_name(db: sqlite3.Connection, new: str, old: str = "", join: bool = 
     return taken or new
 
 
-def match(everyone: list[sqlite3.Row], spoken: str | None, near: set[int] | None = None) -> sqlite3.Row | None:
-    """The one person this name can mean, or None if it is unknown or fits several people. `near`: whose ids decide between people with the same name."""
+def fits(everyone: list[sqlite3.Row], spoken: str | None) -> list[sqlite3.Row]:
+    """Everyone this one name can mean: two people if both are called Ravi. Nobody if it is unknown, or two names."""
     said = set(re.findall(r"\w+", (spoken or "").lower()))
     parts = {p["id"]: p["name"].lower().split() for p in everyone}
     full = [p for p in everyone if set(parts[p["id"]]) <= said]
@@ -521,9 +521,14 @@ def match(everyone: list[sqlite3.Row], spoken: str | None, near: set[int] | None
     rest = said - {word for p in full for word in parts[p["id"]]}
     named = [p for p in everyone if p in full or parts[p["id"]][0] in rest]
     if len({parts[p["id"]][0] for p in named}) > 1:
-        return None  # two different people, such as "Meera and Anand"
+        return []  # two different people, such as "Meera and Anand"
     # a surname alone is enough when only one person has it
-    found = full or named or [p for p in everyone if said & set(parts[p["id"]])]
+    return full or named or [p for p in everyone if said & set(parts[p["id"]])]
+
+
+def match(everyone: list[sqlite3.Row], spoken: str | None, near: set[int] | None = None) -> sqlite3.Row | None:
+    """The one person this name can mean, or None if it is unknown or fits several people. `near`: whose ids decide between people with the same name."""
+    found = fits(everyone, spoken)
     if len(found) > 1:
         found = [p for p in found if p["id"] in (near or ())]
     return found[0] if len(found) == 1 else None
@@ -1247,6 +1252,12 @@ def may_give(db: sqlite3.Connection, viewer: sqlite3.Row, someone: sqlite3.Row) 
 def meant(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> sqlite3.Row | None:
     """Whom they name for a ticket. When two people are called Ravi, an admin means the one in their own team."""
     return match(people(db), spoken, branch(db, viewer["id"]) if viewer["role"] == "admin" else None)
+
+
+def could_be(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> list[sqlite3.Row]:
+    """The people this name can mean, of those they may give a ticket to."""
+    named = {person["id"] for person in fits(people(db), spoken)}
+    return [someone for someone in takers(db, viewer) if someone["id"] in named]
 
 
 def owner_for(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> sqlite3.Row | None:

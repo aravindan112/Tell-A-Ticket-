@@ -858,6 +858,13 @@ def test_a_name_two_people_have_is_the_one_in_the_admins_own_team(two_ravis, spe
     assert (found and found["name"]) == name
 
 
+def test_who_is_asked_about_when_a_name_is_shared(two_ravis):
+    could = lambda speaker, spoken: [one["name"] for one in store.could_be(two_ravis, who(two_ravis, speaker), spoken)]
+    assert could("Hema", "Ravi") == ["Ravi Rao", "Ravi Sen"] and could("Jaya", "Ravi") == ["Ravi Rao"]
+    store.change_person(two_ravis, who(two_ravis, "Ravi Rao")["id"], "Ravi Rao", "", "", "", who(two_ravis, "Tara")["id"])
+    assert could("Jaya", "Ravi") == [] and could("Hema", "Ben and Ravi") == [] and could("Hema", None) == []
+
+
 def test_a_shared_name_reaches_the_admins_own_engineer_in_every_way(two_ravis):
     db, jaya = two_ravis, who(two_ravis, "Jaya")
     assert store.owner_for(db, jaya, "Ravi")["name"] == "Ravi Rao" and store.owner_for(db, jaya, "Ravi Sen") is None

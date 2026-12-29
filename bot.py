@@ -320,7 +320,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
         buttons.append(("Edit", f"change:{ticket_id}"))
     if row["status"] == "new" and store.may_edit(db, viewer, row):
         extra.append(f"{WHO} Tap a name, or reply with one.")
-        rows += name_buttons(db, viewer, f"give:{ticket_id}")
+        rows += name_buttons(db, viewer, f"give:{ticket_id}", t.owner)
     if buttons:
         rows.append(buttons)
 
@@ -360,14 +360,20 @@ def other_program(said: str | None, main: tk.Ticket, number: str) -> str:
     return f"⚠️ A subticket has the same program as its main ticket, which has none yet. Say “{number}, for {clip(said, 40)}” and all of them get it."
 
 
+def several(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> str:
+    """Whom a name can mean, if that is more than one person."""
+    names = [person["name"] for person in store.could_be(db, viewer, spoken)]
+    return clip(f"“{spoken}” can be {', '.join(names[:-1])} or {names[-1]}", 200) if len(names) > 1 else ""
+
+
 def parts_text(db: sqlite3.Connection, viewer: sqlite3.Row, main: tk.Ticket, parts: list[tk.Part], room: int, number: str) -> str:
     """The subtickets to check, as HTML."""
     shown = []
     for n, part in enumerate(parts, 1):
         t, owner = part.ticket, store.meant(db, viewer, part.ticket.owner)
         busy, theirs = owner and store.open_count(db, owner["id"]), owner and store.may_give(db, viewer, owner)
-        unknown = f"⚠️ I can't tell who “{clip(t.owner, 40)}” is, so I'll ask" if t.owner else "⚠️ Nobody named, so I'll ask"
-        name = f"👤 {owner['name']} ({busy or 'nothing'} open)" if theirs else f"⚠️ You can't give tickets to {owner['name']}, so I'll ask" if owner else unknown
+        unknown = several(db, viewer, t.owner) or f"I can't tell who “{clip(t.owner, 40)}” is" if t.owner else "Nobody named"
+        name = f"👤 {owner['name']} ({busy or 'nothing'} open)" if theirs else f"⚠️ You can't give tickets to {owner['name']}, so I'll ask" if owner else f"⚠️ {unknown}, so I'll ask"
         lines = [facts(t.model_copy(update={"priority": t.priority if t.priority != main.priority else None}), name)]
         if tk._letters(t.details) != tk._letters(t.title):
             lines.append(clip(t.details, max(room // len(parts) - 160, 60), "…"))
@@ -481,6 +487,8 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
         checks.append(f"It goes to {owner['name']}, who will see that you suggested {clip(wish, 100)}.")
     elif refused:
         checks.append(f"⚠️ You can't give tickets to {named['name']}. {then}")
+    elif t.owner and not named and (names := several(db, viewer, t.owner)):
+        checks.append(f"❓ {names}. {then if is_draft else 'Say the full name, or it stays with the same person.'}")
     elif t.owner and not named:
         checks.append(f"⚠️ I can't tell who should do it from “{clip(t.owner, 100)}”. {then}")
     task = t.title != tk.NO_TASK
@@ -2005,8 +2013,9 @@ def workload(db: sqlite3.Connection, owner: sqlite3.Row, due: date | None = None
     return f"{warning}{owner['name']} has {count or 'no'} open ticket{'s' * (count != 1)} right now." + (f"\n{note}" if note else "")
 
 
-def name_buttons(db: sqlite3.Connection, me: sqlite3.Row, action: str) -> list[list[tuple[str, str]]]:
-    """Names to tap, each with their open tickets. The people this person gives work to most come first, and whoever is on leave last."""
+def name_buttons(db: sqlite3.Connection, me: sqlite3.Row, action: str, spoken: str | None = None) -> list[list[tuple[str, str]]]:
+    """Names to tap, each with their open tickets. The people this person gives work to most come first, and whoever is on leave last.
+    `spoken`: a name that several people have, so only those are asked about."""
     given = dict(
         db.execute(
             """SELECT owner_id, count(DISTINCT tickets.id) FROM tickets JOIN history ON ticket_id = tickets.id
@@ -2014,7 +2023,7 @@ def name_buttons(db: sqlite3.Connection, me: sqlite3.Row, action: str) -> list[l
             (me["id"],),
         ).fetchall()
     )
-    likely = sorted(store.takers(db, me), key=lambda person: (bool(store.away(person)), -given.get(person["id"], 0)))[:NAMES_SHOWN]
+    likely = sorted(store.could_be(db, me, spoken) or store.takers(db, me), key=lambda person: (bool(store.away(person)), -given.get(person["id"], 0)))[:NAMES_SHOWN]
     here = [(f"{person['name']} ({store.open_count(db, person['id'])} open)", f"{action}:{person['id']}") for person in likely if not store.away(person)]
     gone = [(f"{person['name']} (away till {store.said_day(last)})", f"{action}:{person['id']}") for person in likely if (last := store.away(person))]
     return [here[i : i + 2] for i in range(0, len(here), 2)] + [[button] for button in gone]  # a whole row each, or a phone cuts the day off

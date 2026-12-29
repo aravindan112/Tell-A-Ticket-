@@ -332,6 +332,37 @@ def test_a_new_ticket_is_never_taken_for_an_answer(sent):
     assert sent.row()["status"] == "assigned" and sent.row(2)["status"] == "draft"
 
 
+@pytest.fixture
+def two_ravis(chat):
+    for name in ("Ravi Rao", "Ravi Sen"):
+        store.add_person(chat.db, name)
+    return chat
+
+
+def test_a_name_two_people_have_is_asked_with_only_those_two(two_ravis):
+    chat = two_ravis
+    chat.ticket.owner = "Ravi"
+    chat.voice()
+    card = chat.last(LEAD)
+    assert "“Ravi” can be Ravi Rao or Ravi Sen. I'll ask when you confirm." in card.text
+    chat.tap("Confirm", card)
+    assert [name for name in card.buttons if "open)" in name] == ["Ravi Rao (0 open)", "Ravi Sen (0 open)"]
+    chat.tap("Ravi Sen (0 open)", card)
+    assert chat.now().owner == "Ravi Sen" and chat.row()["status"] == "assigned"
+
+
+def test_a_ticket_stays_where_it_is_until_they_say_which_of_two(two_ravis):
+    chat = two_ravis
+    chat.voice(), chat.tap("Send to Meera", chat.last(LEAD))
+    before = chat.row()["owner_id"]
+    chat.ticket.owner = "Ravi"
+    chat.tap("Edit", chat.last(LEAD)), chat.text("Give it to Ravi", chat.last(LEAD))
+    assert "“Ravi” can be Ravi Rao or Ravi Sen. Say the full name, or it stays with the same person." in chat.last(LEAD).text
+    chat.ticket.owner = "Ravi Rao"
+    chat.text("Ravi Rao", chat.last(LEAD)), chat.tap("Save changes", chat.last(LEAD))
+    assert chat.row()["owner_id"] != before and chat.now().owner == "Ravi Rao"
+
+
 @pytest.mark.parametrize("owner", [None, "Suresh", "Meera and Anand"])
 def test_unclear_owner_is_asked_not_guessed(chat, owner):
     chat.ticket.owner = owner
@@ -2324,6 +2355,17 @@ def test_a_shared_name_is_shown_as_the_one_in_the_leads_own_team(dividing):
     assert "👤 Ravi Rao (nothing open)" in card.text
     dividing.tap("Send 1 subticket", card, LATA)
     assert store.person(dividing.db, subtickets(dividing)[0]["owner_id"])["name"] == "Ravi Rao"
+
+
+def test_a_subticket_for_a_name_two_people_have_is_asked_with_only_those_two(dividing):
+    for name in ("Ravi Rao", "Ravi Sen"):
+        store.add_person(dividing.db, name)
+    dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Ravi")], [])
+    card = say_who(dividing)
+    assert "⚠️ “Ravi” can be Ravi Rao or Ravi Sen, so I'll ask" in card.text
+    dividing.tap("Send 1 subticket", card, LATA)
+    asking = next(entry for entry in dividing.bot.visible(LATA) if "Ravi Rao (0 open)" in entry.buttons)
+    assert [name for name in asking.buttons if "open)" in name] == ["Ravi Rao (0 open)", "Ravi Sen (0 open)"]
 
 
 def test_a_line_that_fits_no_subticket_is_shown_before_sending(dividing):
