@@ -486,6 +486,7 @@ async function openPrograms(list) {
     event.preventDefault();
     const wish = event.target.elements.name.value.trim(), twin = list.find((other) => other !== one && other.name === wish.toUpperCase());
     if (wish.toUpperCase() === one.name) return;
+    if (twin && !data.me.super) return void say(`${twin.name} exists already. Only a super admin can join two programs.`, true);
     if (twin && !(await sure(`${twin.name} exists already. Make ${one.name} part of it? ${one.tickets ? `${plural(one.tickets, "ticket")} will move there. ` : ""}You can't separate them again.`, "Join them", true))) return;
     const now = await send("/api/programs", "PUT", { old: one.name, name: wish, join: !!twin });
     if (now) say(twin ? `${one.name} is part of ${twin.name} now` : `${one.name} is ${wish.toUpperCase()} now`), openPrograms(now);

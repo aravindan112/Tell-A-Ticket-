@@ -762,6 +762,8 @@ def add_program(program: Program, db=Depends(database), viewer=Depends(admin)):
 
 @app.put("/api/programs")
 def rename_program(program: Renamed, db=Depends(database), viewer=Depends(admin)):
+    if program.join:
+        super_admin(viewer)  # nobody can take them apart again
     _for_work(program.name)
     store.rename_program(db, program.old, program.name, viewer["id"], program.join)
     return programs(db, viewer)

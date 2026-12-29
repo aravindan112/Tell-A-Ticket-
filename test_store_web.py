@@ -787,6 +787,9 @@ def test_an_admin_names_programs_and_the_others_do_not(tree):
         page = browser(tree, name)
         assert page.get("/api/programs").status_code == allowed and page.post("/api/programs", json={"name": f"Vega {name}"}).status_code == allowed
         assert page.put("/api/programs", json={"old": "K7", "name": "K7"}).status_code in ((200, 409) if allowed == 200 else (403,))
+    joined = browser(tree, "Jaya").put("/api/programs", json={"old": "K7", "name": "Vega Jaya", "join": True})
+    assert joined.status_code == 403 and "super admin" in joined.json()["detail"], "nobody could take them apart again"
+    assert browser(tree, "Hema").put("/api/programs", json={"old": "K7", "name": "Vega Jaya", "join": True}).status_code == 200
 
 
 def test_a_super_admin_can_show_an_admin_only_their_own_team(tree):
