@@ -763,7 +763,7 @@ def rings(db, name):
 def test_an_admin_reads_the_whole_board_and_changes_only_what_they_raised_or_were_given(tree):
     bens, chandras, own, heads = raise_it(tree, "Jaya", "Ben"), raise_it(tree, "Hema", "Chandra"), raise_it(tree, "Ben"), raise_it(tree, "Hema", "Ben")
     seen, jaya = board(tree, "Jaya"), browser(tree, "Jaya")
-    assert {n: (t["runs"], t["mine"]) for n, t in seen.items()} == {bens: (True, True), chandras: (False, False), own: (False, True), heads: (False, True)}
+    assert {n: (t["runs"], t["mine"], t["near"]) for n, t in seen.items()} == {bens: (True, True, True), chandras: (False, False, False), own: (False, False, True), heads: (False, False, True)}
     page = jaya.get(f"/api/ticket/{chandras}").json()
     assert not page["may_edit"] and not page["may_split"] and not page["may_write"]
     assert give(tree, "Jaya", chandras, "Ben") == 403 and move(tree, "Jaya", chandras, "done").status_code == 403
@@ -850,7 +850,7 @@ def test_cancelling_a_divided_ticket_tells_its_admin_once(tree):
 
 
 def test_the_tree_has_no_circles_and_nobody_is_left_without_an_admin(tree):
-    theirs = lambda name: [ticket for ticket in board(tree, name).values() if ticket["mine"]]
+    theirs = lambda name: [ticket for ticket in board(tree, name).values() if ticket["near"]]
     assert change(tree, "Tara", reports_to="Jaya").status_code == 200  # an admin below an admin
     raise_it(tree, "Hema", "Chandra")
     assert len(theirs("Jaya")) == len(theirs("Tara")) == 1

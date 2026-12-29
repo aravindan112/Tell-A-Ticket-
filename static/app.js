@@ -155,11 +155,13 @@ function place() {
 const reader = () => data.me.role === "manager";
 const lead = () => data.me.role === "admin";
 /** What they raised, do or passed on, with its subtickets. For an admin also what their team does. */
-const own = (ticket) => ticket.mine;
-/** Admins start with these and can switch to the whole board. The others have no switch. */
-const inView = () => (data.me.reads_all && !place().all ? everyTicket().filter(own) : everyTicket());
+const own = (ticket) => ticket.near;
+/** The page starts with these. `all` in the address is "1" for everyone's, and "me" where an admin leaves out their team. */
+const everyones = () => place().all === "1";
+const chosen = (ticket) => everyones() || (lead() && place().all === "me" ? ticket.mine : own(ticket));
+const inView = () => everyTicket().filter(chosen);
 /** For links that lead to somebody else's tickets. */
-const widely = () => (data.me.reads_all ? { all: "1" } : {});
+const widely = () => ({ all: data.me.reads_all ? "1" : "" });
 
 let older = null; // finished or cancelled long ago: not sent with every change, fetched for the pages that look back
 let olderAt = 0;
@@ -217,9 +219,11 @@ function shown() {
 
 /** Above the filters, for whoever may see more than their own tickets. */
 function viewSwitch() {
-  const choice = (all, text) => h("button", { "aria-pressed": String(!!place().all === all), "data-id": `all-${all}`, onclick: () => setFilter({ all: all ? "1" : "", owner: "" }) }, text);
-  return data.me.reads_all && h(".switch", h(".pick", { role: "group", "aria-label": "Whose tickets" }, choice(false, reader() ? "My requests" : lead() ? "My team's" : "Mine"), choice(true, "Everyone's")),
-    h("span.small.soft", !place().all ? (reader() ? "What you raised" : lead() ? "Your own and your team's tickets" : "What you raised, do or passed on") : `${lead() ? "Your team's" : "Yours"} are marked.${data.me.super ? "" : " The others are to look at only."}`));
+  const now = everyones() ? "1" : lead() && place().all === "me" ? "me" : "";
+  const choice = (all, text) => h("button", { "aria-pressed": String(now === all), "data-id": `all-${all}`, onclick: () => setFilter({ all, owner: "" }) }, text);
+  const says = { me: "What you raised, do or passed on", "": reader() ? "What you raised" : lead() ? "Your own and your team's tickets" : "What you raised, do or passed on", 1: `${lead() ? "Your team's" : "Yours"} are marked.${data.me.super ? "" : " The others are to look at only."}` };
+  return (data.me.reads_all || lead()) && h(".switch", h(".pick", { role: "group", "aria-label": "Whose tickets" }, lead() && choice("me", "Mine"), choice("", reader() ? "My requests" : lead() ? "My team's" : "Mine"), data.me.reads_all && choice("1", "Everyone's")),
+    h("span.small.soft", says[now]));
 }
 
 /** `log`: for the Finished page, where dates and priorities no longer matter but when it was does. */
@@ -237,7 +241,7 @@ function filterBar(log = false) {
     log && choose("when", "Any time", [["week", "This week"], ["month", "This month"], ["year", "This year"]]),
     !log && choose("priority", "Any priority", [...Object.entries(PRIORITY).map(([code, text]) => [code, `${code} ${text}`]), ["none", "Not set"]]),
     !log && choose("due", "Any due date", [["late", "Overdue"], ["week", "Due this week"], ["none", "No due date"]]),
-    (data.me.directs || now.all) && choose("raised", "Raised by anyone", [data.me.directs && ["me", "Raised by me"], ["self", "Self-added"]].filter(Boolean)),
+    (data.me.directs || everyones()) && choose("raised", "Raised by anyone", [data.me.directs && ["me", "Raised by me"], ["self", "Self-added"]].filter(Boolean)),
     active && h("button.btn", { onclick: () => go(now.view) }, icon("close"), "Clear"))];
 }
 
@@ -248,7 +252,7 @@ function heading(title, ...extra) {
 // --- the start page: one for each level --------------------------------------
 
 function overview() {
-  return !data.me.raises ? myWork() : [viewSwitch(), ...(data.me.directs || place().all ? everything() : myRequests())];
+  return !data.me.raises ? myWork() : [viewSwitch(), ...(data.me.directs || everyones() ? everything() : myRequests())];
 }
 
 /** The top of the start page: a greeting, the day in one sentence, the five numbers and the scope. */
@@ -374,7 +378,7 @@ function handOut(ticket) {
 
 /** What is wrong elsewhere, while they look at their own tickets only. */
 function elsewhere() {
-  const count = data.me.reads_all && !place().all ? outer(data.tickets.filter((ticket) => isOpen(ticket) && !own(ticket) && (isLate(ticket) || ticket.status === "blocked" || !ticket.owner))).length : 0;
+  const count = data.me.reads_all && !everyones() ? outer(data.tickets.filter((ticket) => isOpen(ticket) && !chosen(ticket) && (isLate(ticket) || ticket.status === "blocked" || !ticket.owner))).length : 0;
   return count > 0 && h("button.more", { "data-id": "elsewhere", onclick: () => setFilter({ all: "1" }) }, `${plural(count, "other ticket")} ${count === 1 ? "is" : "are"} late, blocked or without an owner`);
 }
 
@@ -544,7 +548,7 @@ function card(ticket, n) {
 /** An engineer put it on their own list. */
 const selfMark = (ticket) => ticket.self && h("span.chip", { "data-tip": `${nameOf(ticket.owner)} added this to their own list.\nIt didn't come through an admin or a project manager.` }, "Self-added");
 /** Marks their own, wherever everyone's tickets are on show. */
-const yours = (ticket) => data.me.reads_all && place().all && own(ticket) && h("span.chip.own", lead() ? "My team" : "Yours");
+const yours = (ticket) => data.me.reads_all && everyones() && own(ticket) && h("span.chip.own", lead() ? "My team" : "Yours");
 
 /** Enter and Space, for things that work as a button but aren't one. */
 const press = (act) => (event) => ["Enter", " "].includes(event.key) && (event.preventDefault(), act());
@@ -1157,7 +1161,7 @@ const mayOpen = (view) => (view === "team" ? data.me.super : view === "people" ?
 const viewName = (view, short) => (view === "overview" && !data.me.raises ? (short ? "Work" : "My work") : VIEWS[view][short ? 2 : 0]);
 
 function sideBar(view) {
-  const open = outer(data.tickets.filter((ticket) => isOpen(ticket) && (!data.me.reads_all || place().all || own(ticket)))).length;
+  const open = outer(data.tickets.filter((ticket) => isOpen(ticket) && chosen(ticket))).length;
   const waiting = data.asking > 0 && h("span.chip.count.num", { "data-tip": "Waiting for approval" }, String(data.asking));
   $("side").replaceChildren(...[
     h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),

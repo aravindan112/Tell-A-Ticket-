@@ -332,16 +332,18 @@ def _visible(db, viewer, which: str = "1", *values) -> list:
 def _cards(db, viewer, rows: list) -> list[dict]:
     """Someone who sees only a subticket isn't told that it is part of something."""
     parts, engineers, mine, runs = store.progress(db), store.engineers(db), _own(db, viewer), _run_by(db, viewer)
+    team = {row[0] for row in db.execute(f"SELECT id FROM tickets WHERE {store.sees(viewer)}")} if viewer["role"] == "admin" else set()
     seen = {row["id"]: store.number(row) for row in db.execute(f"SELECT id, ticket FROM tickets WHERE id IN (SELECT parent_id FROM tickets WHERE parent_id IS NOT NULL) AND {store.sees(viewer, reading=True)}")}
-    return [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "main": seen.get(row["parent_id"]), "parts": parts.get(row["id"]), "self": store.self_added(row, engineers),
+    cards = [_card(row) | {"parent": row["parent_id"] if row["parent_id"] in seen else None, "main": seen.get(row["parent_id"]), "parts": parts.get(row["id"]), "self": store.self_added(row, engineers),
              "mine": row["id"] in mine or row["parent_id"] in mine, "runs": runs is None or row["id"] in runs} for row in rows]
+    return [card | {"near": card["mine"] or card["id"] in team} for card in cards]  # near: what their page starts with
 
 
 def _own(db, viewer) -> set[int]:
-    """What they raised, do or passed on, for an admin also what their team does. The rest of what they see is one tap away."""
-    me, team = viewer["id"], store.sees(viewer) if viewer["role"] == "admin" else "0"
+    """What they raised, do or passed on. The rest of what they see is one tap away."""
+    me = viewer["id"]
     return {row[0] for row in db.execute(
-        f"SELECT id FROM tickets WHERE owner_id = ? OR requester_id = ? OR {team} UNION SELECT ticket_id FROM history WHERE kind = 'assigned' AND person_id = ?", (me, me, me))}  # fmt: skip
+        "SELECT id FROM tickets WHERE owner_id = ? OR requester_id = ? UNION SELECT ticket_id FROM history WHERE kind = 'assigned' AND person_id = ?", (me, me, me))}  # fmt: skip
 
 
 def _run_by(db, viewer) -> set[int] | None:
@@ -433,7 +435,7 @@ def _everything(db, viewer, version: str) -> dict:
 
 def _recent(db, viewer, tickets: list[dict]) -> list[dict]:
     """The last things that happened, and the last on their own tickets, for when they look at those only."""
-    seen = {ticket["id"]: ticket["mine"] for ticket in tickets}
+    seen = {ticket["id"]: ticket["near"] for ticket in tickets}
     recent, own = [], 0
     for row in db.execute("SELECT * FROM history WHERE kind != 'renamed' ORDER BY id DESC LIMIT 500"):
         if row["ticket_id"] in seen and (len(recent) < 15 or seen[row["ticket_id"]] and own < 15):
