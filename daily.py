@@ -175,7 +175,7 @@ def told_today(db: sqlite3.Connection, row: sqlite3.Row, today: date) -> sqlite3
 
 def to_ask_about(db: sqlite3.Connection, person_id: int, today: date) -> list[int]:
     """Not finished or blocked, and nothing heard about it today. Admins, who hand work on, are only asked about what is started or due."""
-    all_of_it = not store.full(store.person(db, person_id))
+    all_of_it = not store.directs(store.person(db, person_id))
     asked = {
         row["id"]
         for row, ticket in _open(db, person_id)
@@ -218,6 +218,11 @@ def _line(row: sqlite3.Row) -> str:
 Message = tuple[str, list[list[tuple[str, str]]]]  # HTML, and rows of buttons
 
 
+def nobody_has(db: sqlite3.Connection, person: sqlite3.Row) -> list[sqlite3.Row]:
+    """Tickets without an owner that this person can give to somebody."""
+    return db.execute(f"SELECT id, ticket FROM tickets WHERE status = 'new' AND {store.sees(person)} ORDER BY id").fetchall()
+
+
 def morning(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: datetime) -> Message:
     today, first = now.date(), person["name"].split()[0]
     shown = [row for ticket_id in ids if (row := store.get(db, ticket_id)) and row["owner_id"] == person["id"]]
@@ -228,8 +233,8 @@ def morning(db: sqlite3.Connection, person: sqlite3.Row, ids: list[int], now: da
     if others:
         also = [_line(store.get(db, ticket_id)) for ticket_id in others[:ALSO]]
         parts.append("\n".join(["<b>Then</b>", *also, *([f"+ {len(others) - ALSO} more on the dashboard"] if len(others) > ALSO else [])]))
-    if store.full(person):
-        nobody = db.execute("SELECT id, ticket FROM tickets WHERE status = 'new' ORDER BY id").fetchall()
+    if store.directs(person):
+        nobody = nobody_has(db, person)
         if nobody:
             names = [_line(row) for row in nobody[:MOST]]
             parts.append("❓ <b>Nobody has these yet</b>\n" + "\n".join(names) + (f"\n+ {len(nobody) - MOST} more" if len(nobody) > MOST else ""))
@@ -337,7 +342,7 @@ def write(db: sqlite3.Connection, person: sqlite3.Row, kind: str, now: datetime)
         message = recap(db, person, now) if store.may_raise(person) else None
         return message and (message, [])
     ids = (in_order if kind == "morning" else to_ask_about)(db, person["id"], now.date())[:MOST]
-    if not ids and not (kind == "morning" and store.full(person) and db.execute("SELECT 1 FROM tickets WHERE status = 'new'").fetchone()):
+    if not ids and not (kind == "morning" and store.directs(person) and nobody_has(db, person)):
         return None
     return again(db, person, kind, ids, now), ids
 

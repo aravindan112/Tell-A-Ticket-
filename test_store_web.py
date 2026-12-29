@@ -44,7 +44,7 @@ def db(tmp_path, monkeypatch):
     monkeypatch.delenv("DASHBOARD_URL", raising=False)
     monkeypatch.setattr(store.open_db, "__defaults__", (tmp_path / "tickets.db",))
     db = store.open_db()
-    people_file(db, tmp_path, "Asha,admin", "Ben,", "Chitra,", "Chandra,")
+    people_file(db, tmp_path, "Asha,super", "Ben,", "Chitra,", "Chandra,")
     db.execute("UPDATE people SET telegram_id = id * 100, invite_code = NULL")
     db.commit()
     return db
@@ -126,8 +126,8 @@ def test_database_from_before_the_roles_is_upgraded_without_losing_anything(tmp_
     old.commit()
     old.close()
     db = store.open_db(tmp_path / "old.db")
-    people_file(db, tmp_path, "Asha,admin", "Ben,")
-    assert [(p["name"], p["telegram_id"], p["role"]) for p in store.people(db)] == [("Asha", 100, "admin"), ("Ben", 200, "")]
+    people_file(db, tmp_path, "Asha,super", "Ben,")
+    assert [(p["name"], p["telegram_id"], p["role"]) for p in store.people(db)] == [("Asha", 100, "super"), ("Ben", 200, "")]
     assert (store.get(db, 1)["status"], store.get(db, 1)["source"]) == ("assigned", "said")
     store.open_db(tmp_path / "old.db")  # a second start changes nothing
 
@@ -145,8 +145,8 @@ def test_daily_backup_holds_the_tickets_and_old_ones_go(db, tmp_path):
 
 
 def test_people_file_adds_new_names_but_never_overrides_the_team_page(db, tmp_path):
-    people_file(db, tmp_path, "Asha,", "Ben,admin", "Esha,")
-    assert (who(db, "Asha")["role"], who(db, "Ben")["role"], who(db, "Esha")["role"]) == ("admin", "", "")
+    people_file(db, tmp_path, "Asha,", "Ben,super", "Esha,")
+    assert (who(db, "Asha")["role"], who(db, "Ben")["role"], who(db, "Esha")["role"]) == ("super", "", "")
     assert who(db, "Esha")["invite_code"] and who(db, "Chandra")["active"]
     store.change_person(db, who(db, "Ben")["id"], "Benjamin", "", "", "")
     people_file(db, tmp_path, "Asha,", "Ben,", "Esha,")
@@ -155,15 +155,15 @@ def test_people_file_adds_new_names_but_never_overrides_the_team_page(db, tmp_pa
 
 def test_there_is_always_one_admin_who_can_sign_in(db):
     asha, ben = who(db, "Asha")["id"], who(db, "Ben")["id"]
-    store.add_person(db, "Esha", "admin")  # hasn't joined, so doesn't count
+    store.add_person(db, "Esha", "super")  # hasn't joined, so doesn't count
     for attempt in (
         lambda: store.change_person(db, asha, "Asha", "", "", ""),
         lambda: store.disconnect(db, asha, ben),
         lambda: store.disconnect(db, asha, ben, leave=True),
     ):
-        with pytest.raises(store.NotAllowed, match="only admin"):
+        with pytest.raises(store.NotAllowed, match="only super admin"):
             attempt()
-    store.change_person(db, ben, "Ben", "admin", "", "")
+    store.change_person(db, ben, "Ben", "super", "", "")
     store.change_person(db, asha, "Asha", "", "", "")
     assert who(db, "Asha")["role"] == ""
 
@@ -298,13 +298,13 @@ def test_every_door_is_shut_to_strangers_and_the_team_to_all_but_admins(office):
         for name, number in numbers.items():
             path = path.replace(name, str(number))
         for outsider in (stranger, forged):
-            answer = outsider.request(method, path, json={"name": "Me", "role": "admin", "person": 1})
+            answer = outsider.request(method, path, json={"name": "Me", "role": "super", "person": 1})
             assert answer.status_code == 401 and answer.json() == {"detail": "Please sign in."}, (method, path)
     for method, path in sorted(doors - EVERYONE):
         for name, number in numbers.items():
             path = path.replace(name, str(number))
         for someone in (ben, mohan):
-            assert someone.request(method, path, json={"name": "Me", "role": "admin", "person": 1}).status_code == 403, (method, path)
+            assert someone.request(method, path, json={"name": "Me", "role": "super", "person": 1}).status_code == 403, (method, path)
     assert [tuple(row) for table in ("people", "pending", "tickets", "settings") for row in office.execute(f"SELECT * FROM {table}")] == before
     assert stranger.get("/api/no-such-page").status_code == 401 and "Secret" not in stranger.get("/").text
 
@@ -356,7 +356,7 @@ def test_a_file_opens_in_the_phones_browser_and_nothing_else_does(db):
 def test_old_work_is_left_out_of_every_change_but_never_lost(office):
     long_ago, theirs = raise_it(office, "Hema", "Ben", title="Old job"), raise_it(office, "Hema", "Chitra", title="Another old job")
     waiting, main = raise_it(office, "Hema", "Ben", title="Forgotten job"), raise_it(office, "Hema", "Hema", title="Long programme")
-    part = raise_it(office, "Hema", "Ben", parent=main, title="Its first part")
+    part, _ = raise_it(office, "Hema", "Ben", parent=main, title="Its first part"), raise_it(office, "Hema", "Hema", parent=main, title="Its second part")
     for ticket_id in (long_ago, theirs, part):
         store.set_status(office, ticket_id, "done", who(office, "Asha")["id"])
     office.execute("UPDATE tickets SET created_at = '2020-01-01T10:00:00+05:30', updated_at = '2020-02-01T10:00:00+05:30'")
@@ -364,7 +364,7 @@ def test_old_work_is_left_out_of_every_change_but_never_lost(office):
     office.commit()
     hema, ben = browser(office, "Hema"), browser(office, "Ben")
     now, old = hema.get("/api/board").json(), hema.get("/api/older").json()
-    assert {t["id"] for t in now["tickets"]} == {waiting, main} and {t["id"]: t["parent"] for t in old} == {long_ago: None, theirs: None, part: main}
+    assert {t["id"] for t in now["tickets"]} == {waiting, main, main + 2} and {t["id"]: t["parent"] for t in old} == {long_ago: None, theirs: None, part: main}
     assert now["older"] == {"K7": 2} and next(t for t in now["tickets"] if t["id"] == main)["parts"]["done"] == 1
     assert [t["id"] for t in ben.get("/api/older").json()] == [long_ago, part] and ben.get("/api/board").json()["older"] == {"K7": 1}
     assert "Old job" in hema.get("/export.csv").text and hema.get(f"/api/ticket/{main}").json()["subtickets"][0]["id"] == part
@@ -385,7 +385,7 @@ def test_approve_all_lets_in_engineers_and_nobody_with_more_rights(db):
     asha = browser(db, "Asha")
     everyone = [{"id": row["id"], "person": row["like"], "name": row["name"]} for row in asha.get("/api/team").json()["asking"]]
     everyone.append({"id": 906, "person": None, "name": "Never asked"})
-    assert asha.post("/api/asking", json=[one | {"role": "admin"} for one in everyone]).json() == {"joined": 2}
+    assert asha.post("/api/asking", json=[one | {"role": "super"} for one in everyone]).json() == {"joined": 2}
     assert (who(db, "Farah")["telegram_id"], who(db, "Gopal")["telegram_id"], who(db, "Gopal")["role"]) == (902, 903, "")
     # a possible manager, a name that is taken, one that is too short, someone whose tickets a stranger would see, and someone who isn't there
     assert {row["name"] for row in asha.get("/api/team").json()["asking"]} == {"Esha", "Chitra", "X", "Hari"}
@@ -477,8 +477,8 @@ def test_employee_is_refused_everywhere_else(db):
     ):  # fmt: skip
         assert ben.request(method, path, json=body).status_code == 404, path
     for method, path, body in (
-        ("GET", "/api/team", None), ("POST", "/api/person", {"name": "Friend", "role": "admin"}),
-        ("PUT", f"/api/person/{who(db, 'Ben')['id']}", {"name": "Ben", "role": "admin"}), ("POST", "/api/asking/5", {"name": "Friend"}),
+        ("GET", "/api/team", None), ("POST", "/api/person", {"name": "Friend", "role": "super"}),
+        ("PUT", f"/api/person/{who(db, 'Ben')['id']}", {"name": "Ben", "role": "super"}), ("POST", "/api/asking/5", {"name": "Friend"}),
         ("POST", f"/api/person/{who(db, 'Asha')['id']}/remove", None),
     ):  # fmt: skip
         assert ben.request(method, path, json=body).status_code == 403, path
@@ -499,7 +499,7 @@ def test_owner_works_on_a_ticket_but_cannot_rewrite_or_cancel_it(db):
 def test_losing_the_admin_role_works_at_once(db):
     asha = browser(db, "Asha")
     add(db, by="Ben", owner="Chitra")
-    store.change_person(db, who(db, "Ben")["id"], "Ben", "admin", "", "")
+    store.change_person(db, who(db, "Ben")["id"], "Ben", "super", "", "")
     store.change_person(db, who(db, "Asha")["id"], "Asha", "", "", "")
     assert asha.get("/api/board").json()["tickets"] == [] and asha.get("/api/team").status_code == 403
 
@@ -666,7 +666,7 @@ def test_reading_on_one_device_reaches_the_others_and_nobody_else(db):
 def test_an_admin_who_joined_the_thread_hears_the_answer_and_nobody_else_does(db):
     manager(db, "Chitra")
     ticket_id = add(db, by="Chitra")
-    store.change_person(db, who(db, "Chandra")["id"], "Chandra", "admin", "", "")  # sees it, but never joined in
+    store.change_person(db, who(db, "Chandra")["id"], "Chandra", "super", "", "")  # sees it, but never joined in
     say(db, "Asha", ticket_id, "Which clock?")
     say(db, "Ben", ticket_id, "The 100 MHz one")
     assert lines(db, "Asha") == lines(db, "Chitra") == ["Ben: The 100 MHz one"]
@@ -697,10 +697,11 @@ def test_employee_gets_the_name_of_an_admin_who_wrote_on_their_ticket(db):
 
 @pytest.fixture
 def office(db):
-    """Asha is an admin. Mohan, a project manager, sends work to Hema, the head of the department. Lata, an admin too, splits it for Ben and Chitra."""
-    for name, role in (("Hema", "head"), ("Mohan", "manager"), ("Lata", "admin")):
+    """Asha is a super admin. Mohan, a project manager, reports to Hema, a super admin too. So is Lata, who splits the work for Ben and Chitra."""
+    for name, role in (("Hema", "super"), ("Mohan", "manager"), ("Lata", "super")):
         store.add_person(db, name, role)
     db.execute("UPDATE people SET telegram_id = id * 100, invite_code = NULL")
+    db.execute("UPDATE people SET reports_to = (SELECT id FROM people WHERE name = 'Hema') WHERE name = 'Mohan'")
     db.commit()
     return db
 
@@ -727,11 +728,132 @@ def give(db, by, ticket_id, owner):
     return browser(db, by).put(f"/api/ticket/{ticket_id}", json=fields).status_code
 
 
+def change(db, name, **fields):
+    """What an admin changes on the Team page."""
+    now = who(db, name)
+    boss = fields.pop("reports_to", None)
+    body = {key: now[key] for key in ("name", "team", "also_called", "reports_to", "reads")} | {"role": now["role"]} | fields
+    return browser(db, "Hema").put(f"/api/person/{now['id']}", json=body | ({"reports_to": who(db, boss)["id"]} if boss else {}))
+
+
 def split(db, *owners):
     """A manager's ticket that Lata has, with one subticket for each owner."""
     main = raise_it(db, "Mohan")
     assert give(db, "Hema", main, "Lata") == 200
     return main, *(raise_it(db, "Lata", owner, parent=main, title=f"Part for {owner}") for owner in owners)
+
+
+@pytest.fixture
+def tree(office):
+    """Hema has two admins with a team: Jaya with Ben and Chitra, and Tara with Chandra."""
+    for name in ("Jaya", "Tara"):
+        store.add_person(office, name, "admin", reports_to=who(office, "Hema")["id"])
+    office.execute("UPDATE people SET telegram_id = id * 100, invite_code = NULL")
+    office.execute("UPDATE people SET reports_to = (SELECT id FROM people WHERE name = 'Jaya') WHERE name IN ('Ben', 'Chitra')")
+    office.execute("UPDATE people SET reports_to = (SELECT id FROM people WHERE name = 'Tara') WHERE name = 'Chandra'")
+    office.commit()
+    return office
+
+
+def rings(db, name):
+    """The news waiting for someone: True where their phone rings."""
+    return [not row["silent"] for row in db.execute("SELECT silent FROM outbox WHERE person_id = ? AND read_at IS NULL ORDER BY id", (who(db, name)["id"],))]
+
+
+def test_an_admin_reads_the_whole_board_and_changes_only_the_work_of_their_own_people(tree):
+    bens, chandras = raise_it(tree, "Hema", "Ben"), raise_it(tree, "Hema", "Chandra")
+    seen, jaya = board(tree, "Jaya"), browser(tree, "Jaya")
+    assert {n: (t["runs"], t["mine"]) for n, t in seen.items()} == {bens: (True, False), chandras: (False, False)}
+    page = jaya.get(f"/api/ticket/{chandras}").json()
+    assert not page["may_edit"] and not page["may_split"] and not page["may_write"]
+    assert give(tree, "Jaya", chandras, "Ben") == 403 and move(tree, "Jaya", chandras, "done").status_code == 403
+    raise_it(tree, "Jaya", "Ben", parent=chandras, expect=403), raise_it(tree, "Jaya", "Chandra", expect=409)
+    assert give(tree, "Jaya", bens, "Chitra") == 200 and rings(tree, "Tara") == [], "looking is not hearing about it"
+    for path in ("/api/team", "/api/programs"):
+        assert jaya.get(path).status_code == 403
+
+
+def test_a_super_admin_can_show_an_admin_only_their_own_team(tree):
+    assert change(tree, "Jaya", reads="own").status_code == change(tree, "Tara", reads="own").status_code == 200
+    bens, chandras, own = raise_it(tree, "Hema", "Ben"), raise_it(tree, "Hema", "Chandra"), raise_it(tree, "Chitra")
+    main = raise_it(tree, "Hema", "Lata")
+    part = raise_it(tree, "Hema", "Chitra", parent=main)
+    assert set(board(tree, "Jaya")) == {bens, own, part} and set(board(tree, "Tara")) == {chandras}
+    assert board(tree, "Jaya")[part]["main"] is None  # an ordinary ticket to them, as the main one isn't theirs to see
+    jaya = browser(tree, "Jaya")
+    for path in (f"/api/ticket/{chandras}", f"/api/ticket/{main}"):
+        assert jaya.get(path).status_code == 404
+    assert "Chandra" not in jaya.get("/api/board").text and "Lata" not in jaya.get("/api/board").text
+    assert jaya.get("/export.csv").text.count("\n") == 4 and jaya.get("/api/team").status_code == jaya.get("/api/programs").status_code == 403
+    assert give(tree, "Jaya", bens, "Chitra") == 200 and give(tree, "Jaya", bens, "Chandra") == 409 and give(tree, "Jaya", bens, "Hema") == 409
+    assert give(tree, "Jaya", chandras, "Ben") == 404 and move(tree, "Jaya", chandras, "done").status_code == 404
+    assert move(tree, "Jaya", bens, "in_progress").status_code == 200 and move(tree, "Jaya", own, "blocked").status_code == 200
+    raise_it(tree, "Jaya", "Ben", parent=bens), raise_it(tree, "Jaya", "Ben", parent=main, expect=404), raise_it(tree, "Jaya", "Chandra", expect=409)
+    assert {p["name"] for p in jaya.get("/api/board").json()["people"] if p["id"] in jaya.get("/api/board").json()["me"]["gives"]} == {"Jaya", "Ben", "Chitra"}
+
+
+def test_a_ticket_goes_down_the_tree_and_everyone_hears_once_how_it_ends(tree):
+    main = raise_it(tree, "Mohan", "Hema")
+    first, second = raise_it(tree, "Hema", parent=main), raise_it(tree, "Hema", parent=main)
+    assert give(tree, "Hema", main, "Jaya") == 200
+    assert set(board(tree, "Jaya")) == {main, first, second} and all(ticket["mine"] for ticket in board(tree, "Jaya").values())
+    assert give(tree, "Jaya", first, "Ben") == 200 and give(tree, "Jaya", second, "Chitra") == 200
+    assert board(tree, "Hema")[main]["mine"], "passed on, but still what she started"
+    for name in ("Hema", "Jaya", "Mohan", "Lata"):
+        store.mark_read(tree, who(tree, name)["id"])
+    move(tree, "Ben", first, "done")
+    assert (rings(tree, "Jaya"), rings(tree, "Hema"), rings(tree, "Mohan")) == ([True], [False], [])
+    move(tree, "Chitra", second, "blocked")
+    assert (rings(tree, "Jaya"), rings(tree, "Hema"), rings(tree, "Mohan")) == ([True, True], [False, True], [])
+    move(tree, "Chitra", second, "done")
+    assert store.get(tree, main)["status"] == "done"
+    assert (rings(tree, "Jaya"), rings(tree, "Hema"), rings(tree, "Mohan"), rings(tree, "Lata")) == ([True] * 3, [False, True, True], [True], [])
+    assert lines(tree, "Mohan") == ["Chitra finished this with the last subticket"]
+    assert {t["id"]: t["parent"] for t in board(tree, "Mohan").values()} == {main: None, first: main, second: main}  # how it is going
+    page = browser(tree, "Mohan").get(f"/api/ticket/{first}").json()
+    assert not page["may_write"] and not page["may_edit"] and move(tree, "Mohan", first, "assigned").status_code == 403
+
+
+def test_the_admin_hears_about_a_ticket_that_a_super_admin_gave_straight_to_an_engineer(tree):
+    given, own = raise_it(tree, "Hema", "Ben"), raise_it(tree, "Ben")
+    move(tree, "Ben", given, "in_progress"), move(tree, "Ben", own, "in_progress")
+    assert rings(tree, "Jaya") == rings(tree, "Hema") == []
+    move(tree, "Ben", given, "blocked")
+    assert rings(tree, "Jaya") == [True] and rings(tree, "Hema") == [True]
+    move(tree, "Ben", given, "done"), move(tree, "Ben", own, "done")
+    assert rings(tree, "Jaya") == [True, False, False] and rings(tree, "Hema") == [True, True] and rings(tree, "Tara") == []
+
+
+def test_cancelling_a_divided_ticket_tells_its_admin_once(tree):
+    main = raise_it(tree, "Hema", "Jaya")
+    for name in ("Ben", "Chitra"):
+        raise_it(tree, "Jaya", name, parent=main)
+    store.mark_read(tree, who(tree, "Jaya")["id"])
+    move(tree, "Hema", main, "cancelled")
+    assert [row["ticket_id"] for row in store.unread(tree, who(tree, "Jaya")["id"])] == [main]
+
+
+def test_the_tree_has_no_circles_and_nobody_is_left_without_an_admin(tree):
+    theirs = lambda name: [ticket for ticket in board(tree, name).values() if ticket["runs"]]
+    assert change(tree, "Tara", reports_to="Jaya").status_code == 200  # an admin below an admin
+    raise_it(tree, "Hema", "Chandra")
+    assert len(theirs("Jaya")) == len(theirs("Tara")) == 1
+    for name, boss in (("Jaya", "Tara"), ("Jaya", "Jaya"), ("Ben", "Chitra"), ("Ben", "Mohan")):
+        assert change(tree, name, reports_to=boss).status_code == 409, (name, boss)
+    refused = change(tree, "Tara", role="")
+    assert refused.status_code == 409 and "1 person reports to Tara" in refused.json()["detail"]
+    assert browser(tree, "Hema").post(f"/api/person/{who(tree, 'Jaya')['id']}/remove", json={}).status_code == 409
+    assert change(tree, "Chandra", reports_to="Hema").status_code == 200 and theirs("Tara") == [] == theirs("Jaya")
+    assert change(tree, "Tara", role="").status_code == 200
+
+
+def test_the_page_of_an_admin_notices_that_their_team_changed(tree):
+    page = browser(tree, "Jaya").get("/api/board").json()
+    assert change(tree, "Chandra", reports_to="Jaya").status_code == 200
+    after = browser(tree, "Jaya").get("/api/board").json()
+    assert page["me"]["scope"] != after["me"]["scope"] and page["version"] != after["version"]
+    assert change(tree, "Jaya", reads="own").status_code == 200
+    assert browser(tree, "Jaya").get("/api/board").json()["me"]["scope"] != after["me"]["scope"]
 
 
 def test_a_ticket_is_called_by_its_program_and_its_own_number(office):
@@ -834,7 +956,7 @@ def test_a_program_is_known_before_it_has_a_ticket(office):
     assert program(office, "Lata", "POST", name="Garuda") == {"GARUDA": 0, "VEGA": 0} and program(office, "Lata", old="Garuda", name="Vega", join=True) == {"VEGA": 0}
     for name in ("Mohan", "Ben"):
         for method, body in (("GET", {}), ("POST", {"name": "Nova"}), ("PUT", {"old": "Vega", "name": "Nova"})):
-            assert "admins" in program(office, name, method, expect=403, **body)
+            assert "super admin" in program(office, name, method, expect=403, **body)
     assert store.words(office).projects == ["Vega"]
 
 
@@ -890,10 +1012,11 @@ def test_a_closed_ticket_is_opened_again_before_it_is_changed(office):
         store.set_status(office, nobody, "done", who(office, "Lata")["id"])
 
 
-def test_a_managers_ticket_goes_to_the_head_and_to_nobody_else(office):
+def test_a_managers_ticket_goes_to_whom_they_report_to_or_to_the_admin_they_choose(office):
     ticket_id = raise_it(office, "Mohan")
     assert store.get(office, ticket_id)["owner_id"] == who(office, "Hema")["id"] and messages(office, "Asha") == []
-    for other in ("Lata", "Ben", "Asha"):
+    assert store.get(office, raise_it(office, "Mohan", "Lata"))["owner_id"] == who(office, "Lata")["id"]
+    for other in ("Ben", "Mohan"):
         raise_it(office, "Mohan", other, expect=409)
     assert give(office, "Hema", ticket_id, "Lata") == 200
     assert give(office, "Mohan", ticket_id, "Ben") == 409  # nor afterwards, but they can still edit what they raised
@@ -901,21 +1024,22 @@ def test_a_managers_ticket_goes_to_the_head_and_to_nobody_else(office):
     raise_it(office, "Mohan", parent=ticket_id, expect=403)
 
 
-def test_admins_and_managers_read_everything_and_engineers_only_their_own(office):
+def test_admins_read_everything_and_the_others_only_their_own(office):
     main = raise_it(office, "Mohan")
     other = raise_it(office, "Hema", "Ben")
-    for name in ("Asha", "Lata", "Hema", "Mohan"):
+    for name in ("Asha", "Lata", "Hema"):
         assert set(board(office, name)) == {main, other}, name
+    assert set(board(office, "Mohan")) == {main}
     assert set(board(office, "Ben")) == {other} and board(office, "Chitra") == {}
     assert give(office, "Ben", other, "Chitra") == 403 and move(office, "Ben", other, "cancelled").status_code == 403
 
 
-def test_an_engineer_adds_work_to_their_own_list_and_everyone_can_see_that(office):
+def test_an_engineer_adds_work_to_their_own_list_and_admins_can_see_that(office):
     own, given = raise_it(office, "Ben"), raise_it(office, "Hema", "Ben")
     raise_it(office, "Ben", "Chitra", expect=409), raise_it(office, "Ben", parent=given, expect=403)
     assert (store.get(office, own)["owner_id"], store.get(office, own)["status"]) == (who(office, "Ben")["id"], "assigned")
     assert not office.execute("SELECT 1 FROM outbox WHERE ticket_id = ?", (own,)).fetchall()  # nobody is disturbed
-    for name in ("Asha", "Mohan", "Ben"):
+    for name in ("Asha", "Ben"):
         assert {t["id"]: t["self"] for t in board(office, name).values()} == {own: True, given: False}, name
     assert board(office, "Chitra") == {}
     assert give(office, "Ben", own, "Chitra") == 409 and move(office, "Ben", own, "done").status_code == 200
@@ -928,9 +1052,12 @@ def test_an_admins_own_ticket_is_not_called_self_added(office):
     assert not board(office, "Hema")[ticket_id]["self"]
 
 
-def test_a_manager_only_reads_what_others_raised(office):
+def test_a_manager_may_be_shown_everything_and_still_only_reads_it(office):
     main, other = raise_it(office, "Mohan"), raise_it(office, "Hema", "Ben")
     mohan, ben = browser(office, "Mohan"), browser(office, "Ben")
+    assert mohan.get(f"/api/ticket/{other}").status_code == 404 and set(board(office, "Mohan")) == {main}
+    change(office, "Mohan", reads="all")
+    assert set(board(office, "Mohan")) == {main, other}
     ben.post(f"/api/ticket/{other}/file?name=plan.txt", content=b"plan")
     page = mohan.get(f"/api/ticket/{other}").json()
     assert not page["may_edit"] and not page["may_write"] and not page["may_split"]
@@ -948,35 +1075,35 @@ def test_a_manager_only_reads_what_others_raised(office):
     assert mohan.get(f"/api/ticket/{main}").json()["may_write"] and mohan.post(f"/api/ticket/{main}/comment", json={"text": "It's for the review"}).status_code == 200
 
 
-def test_one_admin_gets_the_requests(office):
-    asha, hema, lata = browser(office, "Asha"), who(office, "Hema")["id"], who(office, "Lata")["id"]
-    team = asha.get("/api/team").json()
-    assert team["requests_to"] == hema and {p["role"] for p in team["people"]} == {"admin", "manager", ""}
-    assert "head" not in {p["role"] for p in asha.get("/api/board").json()["people"]} and browser(office, "Hema").get("/api/board").json()["me"]["role"] == "admin"
-    asha.put(f"/api/person/{hema}", json={"name": "Hema R", "role": "admin"})  # a new name doesn't take the requests away
-    assert asha.get("/api/team").json()["requests_to"] == hema
-    assert asha.put("/api/requests-to", json={"person": lata}).status_code == 200
-    assert store.get(office, raise_it(office, "Mohan"))["owner_id"] == lata and who(office, "Hema R")["role"] == "admin"
-    assert asha.put("/api/requests-to", json={"person": who(office, "Ben")["id"]}).status_code == 409
-    assert browser(office, "Mohan").put("/api/requests-to", json={"person": hema}).status_code == 403
-    asha.put("/api/requests-to", json={"person": None})
-    raise_it(office, "Mohan", expect=409)
-    assert store.get(office, raise_it(office, "Mohan", "Asha"))["owner_id"] == who(office, "Asha")["id"]
-    raise_it(office, "Mohan", "Ben", expect=409)  # still only an admin
-
-
 def test_a_role_that_no_longer_exists_gives_no_rights(office):
     ticket_id = raise_it(office, "Hema", "Ben")
-    office.execute("UPDATE people SET role = 'lead' WHERE name = 'Chitra'")
+    office.execute("UPDATE people SET role = 'boss' WHERE name = 'Chitra'")
     office.commit()
     assert board(office, "Chitra") == {} and browser(office, "Chitra").get(f"/api/ticket/{ticket_id}").status_code == 404
     raise_it(office, "Chitra", expect=403)
 
 
-def test_when_the_admin_with_the_requests_steps_down_a_manager_must_choose_and_nothing_is_saved(office):
-    store.change_person(office, who(office, "Hema")["id"], "Hema", "", "", "")
+def test_a_manager_who_reports_to_nobody_must_choose_an_admin_and_nothing_is_saved(office):
+    office.execute("UPDATE people SET reports_to = NULL")
+    office.commit()
     raise_it(office, "Mohan", expect=409)
     assert office.execute("SELECT count(*) FROM tickets").fetchone()[0] == 0
+    office.execute("UPDATE people SET role = '' WHERE name IN ('Asha', 'Lata')")
+    office.commit()
+    assert store.get(office, raise_it(office, "Mohan"))["owner_id"] == who(office, "Hema")["id"], "the only super admin there is"
+
+
+def test_who_was_an_admin_before_there_were_teams_can_still_do_everything(tmp_path):
+    old = sqlite3.connect(tmp_path / "old.db")
+    old.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, telegram_id INTEGER UNIQUE, invite_code TEXT, active INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT '', reports_to INTEGER)")
+    old.executemany("INSERT INTO people (name, role) VALUES (?, ?)", [("Asha", "admin"), ("Hema", "head"), ("Mohan", "manager"), ("Ben", "")])
+    old.execute("UPDATE people SET telegram_id = id")
+    old.commit(), old.close()
+    db = store.open_db(tmp_path / "old.db")
+    assert {p["name"]: p["role"] for p in store.people(db)} == {"Asha": "super", "Hema": "super", "Mohan": "manager", "Ben": ""}
+    store.change_person(db, who(db, "Hema")["id"], "Hema", "admin", "", ""), db.close()
+    assert who(again := store.open_db(tmp_path / "old.db"), "Hema")["role"] == "admin", "only once"
+    again.close()
 
 
 def test_the_last_check_before_someone_gets_a_ticket_knows_the_rules_too(office):
@@ -990,9 +1117,10 @@ def test_the_last_check_before_someone_gets_a_ticket_knows_the_rules_too(office)
 def test_each_role_is_told_what_it_may_do(office):
     me = lambda name: browser(office, name).get("/api/board").json()["me"]
     ids = lambda *names: sorted(who(office, name)["id"] for name in names)
-    keys = ("admin", "raises", "gives")
-    assert [me("Mohan")[key] for key in keys] == [False, True, ids("Hema")]
+    keys = ("super", "raises", "gives")
+    assert [me("Mohan")[key] for key in keys] == [False, True, ids("Asha", "Hema", "Lata")]
     assert [me("Ben")[key] for key in keys] == [False, False, ids("Ben")]
+    assert (me("Mohan")["sends_to"], me("Ben")["sends_to"], me("Hema")["sends_to"]) == (who(office, "Hema")["id"], who(office, "Ben")["id"], None)
     assert [me("Hema")[key] for key in keys[:2]] == [True, True] and len(me("Hema")["gives"]) == len(me("Lata")["gives"]) == 7
     assert browser(office, "Hema").get("/api/team").status_code == 200 and browser(office, "Mohan").get("/api/team").status_code == 403
 
@@ -1009,8 +1137,22 @@ def test_main_ticket_is_done_only_after_every_subticket(office):
     assert refused.status_code == 409 and "1 of 2 done" in refused.json()["detail"]
     assert move(office, "Hema", main, "done").status_code == 409  # not even the head
     move(office, "Chitra", second, "done")
-    assert store.get(office, main)["status"] == "in_progress"  # the lead closes it, after a look
-    assert move(office, "Lata", main, "done").status_code == 200
+    assert store.get(office, main)["status"] == "done"  # Lata only handed it out, so nothing is left to do
+    move(office, "Ben", first, "in_progress")
+    assert store.get(office, main)["status"] == "in_progress"
+
+
+def test_a_main_ticket_stays_open_while_its_engineer_works_on_it_or_it_waits_for_something(office):
+    main = raise_it(office, "Hema", "Ben")
+    part = raise_it(office, "Hema", "Chitra", parent=main)
+    move(office, "Ben", main, "in_progress"), move(office, "Chitra", part, "done")
+    assert store.get(office, main)["status"] == "in_progress" and "Every subticket is done. Ready to close" in lines(office, "Ben")
+    main, part = split(office, "Ben")
+    move(office, "Lata", main, "blocked"), move(office, "Ben", part, "done")
+    assert store.get(office, main)["status"] == "blocked"
+    main, part, wrong = split(office, "Ben", "Chitra")
+    move(office, "Ben", part, "done"), move(office, "Lata", wrong, "cancelled")
+    assert store.get(office, main)["status"] == "in_progress"  # nobody finished the last one, so a person decides
 
 
 def test_whoever_split_it_hears_about_a_blocked_part_and_each_finished_one_but_not_each_step(office):
@@ -1023,8 +1165,8 @@ def test_whoever_split_it_hears_about_a_blocked_part_and_each_finished_one_but_n
     move(office, "Chitra", second, "blocked")
     assert lines(office, "Lata") == ["Chitra marked this blocked", f"Ben finished subticket K7-{first}"]
     move(office, "Chitra", second, "done")
-    assert lines(office, "Lata") == ["Every subticket is done. Ready to close", "Chitra marked this blocked"]
-    assert lines(office, "Mohan") == []
+    assert lines(office, "Lata") == ["Chitra finished this with the last subticket", "Chitra marked this blocked"]
+    assert lines(office, "Mohan") == lines(office, "Hema") == ["Chitra finished this with the last subticket"]  # who wanted it, and who passed it on
 
 
 def test_everyone_responsible_hears_once_when_the_parts_are_done(office):
@@ -1298,7 +1440,7 @@ def test_an_open_page_hears_that_the_dashboard_itself_changed(db, monkeypatch):
 
 def test_a_new_start_puts_everything_into_the_database_file_itself(tmp_path):
     running = store.open_db(tmp_path / "t.db")
-    store.add_person(running, "Asha", "admin", "")
+    store.add_person(running, "Asha", "super", "")
     store.open_db(tmp_path / "t.db")
     assert (tmp_path / "t.db-wal").stat().st_size == 0
     copied = tmp_path / "copy.db"
@@ -1430,7 +1572,7 @@ def test_an_engineers_own_ticket_is_gone_from_them_once_an_admin_gives_it_away(d
     assert ben.get(f"/api/ticket/{mine}").status_code == 404
     assert ben.put(f"/api/ticket/{mine}", json=form | {"owner": who(db, "Ben")["id"], "priority": "P0"}).status_code == 404
     assert ben.post(f"/api/ticket/{mine}/status", json={"status": "cancelled"}).status_code == 404
-    assert "Secret" not in ben.get("/api/board").text and not store.may_edit(who(db, "Ben"), store.get(db, mine))
+    assert "Secret" not in ben.get("/api/board").text and not store.may_edit(db, who(db, "Ben"), store.get(db, mine))
     assert browser(db, "Chitra").get(f"/api/ticket/{mine}").status_code == 200
 
 

@@ -18,7 +18,7 @@ def db(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "HERE", tmp_path)
     monkeypatch.setattr(daily, "due", REAL_DUE)
     db = store.open_db(":memory:")
-    for n, (name, role) in enumerate((("Asha R", "admin"), ("Mohan", "manager"), ("Ben", ""), ("Chitra", "")), 1):
+    for n, (name, role) in enumerate((("Asha R", "super"), ("Mohan", "manager"), ("Ben", ""), ("Chitra", "")), 1):
         store.add_person(db, name, role)
         db.execute("UPDATE people SET telegram_id = ? WHERE id = ?", (n * 100, n))
     db.commit()
@@ -102,7 +102,8 @@ def test_a_main_ticket_waits_quietly_for_its_parts(db, add):
     main = add(owner=ASHA, due=0)
     part = add(parent=main)
     assert daily.in_order(db, ASHA, TODAY) == [] and daily.in_order(db, BEN, TODAY) == [part]
-    store.set_status(db, part, "done", BEN)
+    wrong = add(parent=main)
+    store.set_status(db, part, "done", BEN), store.set_status(db, wrong, "cancelled", ASHA)
     assert daily.in_order(db, ASHA, TODAY) == [main]
 
 

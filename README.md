@@ -35,8 +35,9 @@ Speech recognition and ticket writing run on the team's own PC. No cloud AI is u
 
 | | Sees | Can give tickets to |
 |---|---|---|
-| **Admin** | Everything, and manages the team | Anyone |
-| **Project manager** | Everything, but changes only their own requests | An admin |
+| **Super admin** | Everything, and manages the team | Anyone |
+| **Admin** | The whole board; changes only their own team's tickets | Their own team |
+| **Project manager** | Only the tickets they raised, and how far they are | The admin they choose |
 | **Engineer** | Only their own tickets | Themselves |
 
 ## Minimum requirements
@@ -60,7 +61,7 @@ One person does this once, on that PC:
 1. Get the writing model: `ollama pull qwen3:8b`
 2. Make a bot with **@BotFather** in Telegram and copy its token.
 3. Copy `.env.example` to `.env` and paste the token there.
-4. Copy `people.example.csv` to `people.csv` and list the team, with at least one `admin`.
+4. Copy `people.example.csv` to `people.csv` and list the team, with at least one `super` (super admin).
 5. Run `uv run bot.py`. It prints a personal link for each person, which connects them to the bot.
 
 To keep it running after a restart: `powershell -ExecutionPolicy Bypass -File autostart.ps1`

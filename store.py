@@ -62,10 +62,11 @@ CREATE TABLE IF NOT EXISTS programs (name TEXT PRIMARY KEY COLLATE NOCASE, now T
 CREATE TABLE IF NOT EXISTS imported (name TEXT PRIMARY KEY);  -- names already taken from people.csv
 """
 ADDED = {  # columns that older databases lack; `session` is part of every sign-in, so a new value signs the person out
-    "people": {name: "TEXT NOT NULL DEFAULT ''" for name in ("role", "team", "also_called", "session")},
+    # reports_to: the admin above them; reads: "all" or "own" where a super admin chose something else than what the level reads
+    "people": {name: "TEXT NOT NULL DEFAULT ''" for name in ("role", "team", "also_called", "session", "reads")} | {"reports_to": "INTEGER"},
     # note: what to check before sending it; parent_id: the main ticket of a subticket
     "tickets": {"revision": "TEXT", "started_at": "TEXT", "done_at": "TEXT", "note": "TEXT", "parent_id": "INTEGER"},
-    "outbox": {"history_id": "INTEGER", "read_at": "TEXT"},  # what the news is, and when the person saw it
+    "outbox": {"history_id": "INTEGER", "read_at": "TEXT", "silent": "INTEGER NOT NULL DEFAULT 0"},  # what the news is, when the person saw it, and whether the phone stays quiet
 }
 INDEXES = """
 CREATE INDEX IF NOT EXISTS tickets_owner ON tickets(owner_id);
@@ -79,8 +80,8 @@ PENDING_SHOWN = 200  # more requests than this is someone playing with the bot
 OPEN = ("new", "assigned", "in_progress", "blocked")
 LABELS = {"new": "No owner", "assigned": "To do", "in_progress": "In progress", "blocked": "Blocked", "done": "Done", "cancelled": "Cancelled"}
 ALL_DONE = "closed the last open subticket"
-ROLES = ("admin", "manager", "")  # empty: engineer. The one admin who gets the project managers' tickets is stored as "head"
-FULL = ("admin", "head")  # see and change everything
+WITH_LAST = " with the last subticket"  # behind "moved it to Done"
+ROLES = ("super", "admin", "manager", "")  # empty: engineer
 
 
 def now() -> str:
@@ -126,6 +127,9 @@ def open_db(path: str | Path = DB_FILE, *, again: bool = False) -> sqlite3.Conne
     db.executescript(SCHEMA)
     for table, columns in ADDED.items():
         have = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
+        if table == "people" and "role" in have and "reads" not in have:  # before there were teams, every admin could do everything
+            with db:
+                db.execute("UPDATE people SET role = 'super' WHERE role IN ('admin', 'head')")
         for name, kind in columns.items():
             if name not in have:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
@@ -169,11 +173,11 @@ def import_people(db: sqlite3.Connection, file: Path = PEOPLE_FILE) -> None:
         rows = [{key: (value or "").strip() for key, value in row.items() if isinstance(key, str)} for row in csv.DictReader(lines)]
     # `imported` too, or someone renamed on the Team page would come back under the old name
     known = {row["name"] for row in db.execute("SELECT name FROM people UNION SELECT name FROM imported")}
-    first_time = not db.execute(f"SELECT 1 FROM people WHERE active AND role IN {FULL}").fetchone()
+    first_time = not db.execute("SELECT 1 FROM people WHERE active AND role = 'super'").fetchone()
     for row in rows:
         name = row.get("name")
         role = row.get("role", "").lower()
-        role = role if role in (*ROLES, "head") else ""
+        role = role if role in ROLES else ""
         if name and name not in known:
             add_person(db, name, role, row.get("team", ""), row.get("also_called", ""))
             known.add(name)
@@ -185,8 +189,9 @@ def import_people(db: sqlite3.Connection, file: Path = PEOPLE_FILE) -> None:
         db.executemany("INSERT OR IGNORE INTO imported VALUES (?)", [(row["name"],) for row in rows if row.get("name")])
 
 
-def add_person(db: sqlite3.Connection, name: str, role: str = "", team: str = "", also_called: str = "") -> int:
+def add_person(db: sqlite3.Connection, name: str, role: str = "", team: str = "", also_called: str = "", reports_to: int | None = None, reads: str = "") -> int:
     """Add someone, with a one-time link. Whoever had this name before and left keeps their own tickets, under a longer name."""
+    _can_report(db, None, reports_to)
     old = db.execute("SELECT * FROM people WHERE name = ?", (name,)).fetchone()
     if old and old["active"]:
         raise NotAllowed(f"{name} is already on the team.")
@@ -196,7 +201,8 @@ def add_person(db: sqlite3.Connection, name: str, role: str = "", team: str = ""
             db.execute("UPDATE people SET name = ? WHERE id = ?", (earlier, old["id"]))
             _rename_on_tickets(db, old["id"], earlier)
         return db.execute(
-            "INSERT INTO people (name, role, team, also_called, invite_code) VALUES (?, ?, ?, ?, ?)", (name, role, team, also_called, secrets.token_urlsafe(9))
+            "INSERT INTO people (name, role, team, also_called, reports_to, reads, invite_code) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (name, role, team, also_called, reports_to, reads, secrets.token_urlsafe(9)),
         ).lastrowid
 
 
@@ -208,32 +214,47 @@ def _rename_on_tickets(db: sqlite3.Connection, person_id: int, name: str) -> Non
 
 
 # true while someone else could still sign in and manage the team
-ANOTHER_ADMIN = f"EXISTS (SELECT 1 FROM people WHERE active AND role IN {FULL} AND telegram_id IS NOT NULL AND id != :id)"
-LAST_ADMIN = "This is the only admin who can sign in. Make someone else an admin first."
+ANOTHER_ADMIN = "EXISTS (SELECT 1 FROM people WHERE active AND role = 'super' AND telegram_id IS NOT NULL AND id != :id)"
+LAST_ADMIN = "This is the only super admin who can sign in. Make someone else a super admin first."
+
+
+def _can_report(db: sqlite3.Connection, person_id: int | None, boss_id: int | None) -> None:
+    """Refuses a line that leads nowhere, or in a circle."""
+    boss = person(db, boss_id)
+    if boss_id and not (boss and directs(boss)):
+        raise NotAllowed("People report to an admin.")
+    if person_id and boss and boss_id in branch(db, person_id):
+        raise NotAllowed(f"That would be a circle: {boss['name']} reports to them.")
+
+
+def _leads_nobody(db: sqlite3.Connection, person_id: int) -> None:
+    """Checked before an admin becomes an engineer or leaves, or their people would have nobody above them."""
+    if count := db.execute("SELECT count(*) FROM people WHERE active AND reports_to = ?", (person_id,)).fetchone()[0]:
+        raise NotAllowed(f"{plural(count, 'person', 'people')} report{'s' * (count == 1)} to {name(db, person_id)}. Choose someone else for them first.")
+
+
+def plural(count: int, one: str, many: str) -> str:
+    return f"{count} {one if count == 1 else many}"
 
 
 @whole
-def change_person(db: sqlite3.Connection, person_id: int, name: str, role: str, team: str, also_called: str) -> None:
+def change_person(db: sqlite3.Connection, person_id: int, name: str, role: str, team: str, also_called: str, reports_to: int | None = None, reads: str = "") -> None:
+    _can_report(db, person_id, reports_to)
+    if role not in ("super", "admin"):
+        _leads_nobody(db, person_id)
     if db.execute("SELECT 1 FROM people WHERE name = ? AND id != ?", (name, person_id)).fetchone():
         raise NotAllowed(f"Someone else is already called {name}.")
     with db:
         done = db.execute(
-            f"""UPDATE people SET name = :name, role = CASE WHEN role = 'head' AND :role = 'admin' THEN role ELSE :role END, team = :team, also_called = :also_called
-                WHERE id = :id AND active AND (:role IN {FULL} OR role NOT IN {FULL} OR {ANOTHER_ADMIN})""",
-            {"id": person_id, "name": name, "role": role, "team": team, "also_called": also_called},
+            f"""UPDATE people SET name = :name, role = :role, team = :team, also_called = :also_called, reports_to = :reports_to, reads = :reads
+                WHERE id = :id AND active AND (:role = 'super' OR role != 'super' OR {ANOTHER_ADMIN})""",
+            {"id": person_id, "name": name, "role": role, "team": team, "also_called": also_called, "reports_to": reports_to, "reads": reads},
         ).rowcount
         if not done:
             raise NotAllowed(LAST_ADMIN)
-        db.execute("UPDATE cards SET stale = 1 WHERE person_id = ?", (person_id,))  # they may have lost sight of some tickets
+        # they may have lost sight of some tickets, and so may the admin they had
+        db.execute("UPDATE cards SET stale = 1 WHERE person_id = ? OR person_id IN (SELECT id FROM people WHERE role = 'admin')", (person_id,))
         _rename_on_tickets(db, person_id, name)
-
-
-def give_requests_to(db: sqlite3.Connection, person_id: int | None) -> None:
-    """Project managers' tickets go to this admin. None: they choose an admin for each ticket."""
-    if person_id and not ((someone := person(db, person_id)) and full(someone)):
-        raise NotAllowed("Choose an admin.")
-    with db:
-        db.execute(f"UPDATE people SET role = CASE WHEN id = ? THEN 'head' ELSE 'admin' END WHERE role IN {FULL}", (person_id,))
 
 
 def sign_out(db: sqlite3.Connection, person_id: int) -> None:
@@ -246,10 +267,12 @@ def disconnect(db: sqlite3.Connection, person_id: int, by: int, leave: bool = Fa
     """Cut someone's phone and browser off: for a lost phone (they get a new link), or because they leave."""
     if leave and (count := open_count(db, person_id)):
         raise NotAllowed(f"Give their {count} open ticket{'s' * (count > 1)} to someone else first.")
+    if leave:
+        _leads_nobody(db, person_id)
     with db:
         done = db.execute(
             f"""UPDATE people SET telegram_id = NULL, active = :active, invite_code = :code
-                WHERE id = :id AND active AND (role NOT IN {FULL} OR {ANOTHER_ADMIN})""",
+                WHERE id = :id AND active AND (role != 'super' OR {ANOTHER_ADMIN})""",
             {"id": person_id, "active": not leave, "code": None if leave else secrets.token_urlsafe(9)},
         ).rowcount
         if done:  # the messages are in a chat that is no longer theirs
@@ -276,7 +299,7 @@ def ask_to_join(db: sqlite3.Connection, telegram_id: int, name: str, username: s
         new = db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?, 0)", (telegram_id, name, username, now())).rowcount
     # when the whole company joins in one morning, the admins get one message and not fifty
     if new and (not waiting or latest < (datetime.now(IST) - timedelta(hours=1)).isoformat(timespec="seconds")):
-        for admin in db.execute(f"SELECT id FROM people WHERE active AND role IN {FULL}").fetchall():
+        for admin in db.execute("SELECT id FROM people WHERE active AND role = 'super'").fetchall():
             tell(db, admin["id"], None, 0, f"“{name}”{f' (@{username})' if username else ''} wants to use the bot. Approve or decline on the Team page. Anyone else who asks shows up there too.")
 
 
@@ -328,7 +351,7 @@ def join(db: sqlite3.Connection, code: str, telegram_id: int, telegram_name: str
     if guard.bad_words(f"{telegram_name} {username or ''}"):
         telegram_name, username = "(name hidden)", None
     if joined:  # a link works for whoever opens it first, so a wrong person must be noticed
-        for admin in db.execute(f"SELECT id FROM people WHERE active AND role IN {FULL}").fetchall():
+        for admin in db.execute("SELECT id FROM people WHERE active AND role = 'super'").fetchall():
             account = f"{telegram_name}{f' (@{username})' if username else ''}"
             tell(db, admin["id"], None, someone["id"], f"👋 {someone['name']} joined, from the Telegram account {account}. Not them? Tap Disconnect phone on the Team page.")
     return someone
@@ -525,8 +548,9 @@ def log(db: sqlite3.Connection, ticket_id: int, by: int, kind: str, text: str) -
         return db.execute("INSERT INTO history (ticket_id, person_id, at, kind, text) VALUES (?, ?, ?, ?, ?)", (ticket_id, by, now(), kind, text)).lastrowid
 
 
-def tell(db: sqlite3.Connection, person_id: int | None, ticket_id: int | None, by: int, text: str | None = None, own: bool = False) -> None:
-    """Queue news for someone. Their message about the ticket moves to the bottom of their chat, or they get `text` instead."""
+def tell(db: sqlite3.Connection, person_id: int | None, ticket_id: int | None, by: int, text: str | None = None, own: bool = False, silent: bool = False) -> None:
+    """Queue news for someone. Their message about the ticket moves to the bottom of their chat, or they get `text` instead.
+    `silent`: good to know, but nothing for them to do, so the phone doesn't ring."""
     someone = person(db, person_id)
     if not someone or person_id == by and not own:
         return
@@ -536,8 +560,8 @@ def tell(db: sqlite3.Connection, person_id: int | None, ticket_id: int | None, b
     read = now() if person_id == by else None
     with db:
         db.execute(
-            "INSERT INTO outbox (person_id, ticket_id, text, created_at, history_id, read_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (person_id, ticket_id, text, now(), about, read),
+            "INSERT INTO outbox (person_id, ticket_id, text, created_at, history_id, read_at, silent) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (person_id, ticket_id, text, now(), about, read, silent),
         )
 
 
@@ -662,6 +686,7 @@ def add_parts(db: sqlite3.Connection, main_id: int, parts: list[Part], by: int) 
         update(db, part_id, ticket=ticket.model_dump_json())
         confirm(db, part_id)
         owner = match(everyone, ticket.owner)
+        owner = owner if owner and may_give(db, person(db, by), owner) else None  # the list said so before they sent it
         if owner:
             assign(db, part_id, owner, by)
         if not owner or not owner["telegram_id"]:
@@ -670,9 +695,9 @@ def add_parts(db: sqlite3.Connection, main_id: int, parts: list[Part], by: int) 
     return made
 
 
-def _refuse(db: sqlite3.Connection, by: int, why: str) -> None:
-    """The reason names other tickets or people, so an engineer only hears whom to ask."""
-    raise NotAllowed(why if may_raise(person(db, by)) else "This ticket can't be opened again like this. Please ask an admin.")
+def _refuse(db: sqlite3.Connection, by: int, why: str, about: sqlite3.Row) -> None:
+    """The reason names a ticket or its owner, so only those who can open that one hear it."""
+    raise NotAllowed(why if may_read(db, person(db, by), about) and may_raise(person(db, by)) else "This ticket can't be opened again like this. Please ask an admin.")
 
 
 def _main_follows(db: sqlite3.Connection, row: sqlite3.Row, status: str, by: int) -> None:
@@ -681,7 +706,7 @@ def _main_follows(db: sqlite3.Connection, row: sqlite3.Row, status: str, by: int
     if not main or status == "cancelled":
         return
     if main["status"] == "cancelled":
-        _refuse(db, by, f"Ticket {number(main)}, which this is part of, was cancelled. Reopen that one first.")
+        _refuse(db, by, f"Ticket {number(main)}, which this is part of, was cancelled. Reopen that one first.", main)
     if main["status"] == "done" and status in OPEN:
         set_status(db, main["id"], "in_progress", by)
     elif main["status"] == "assigned" and status in ("in_progress", "blocked", "done"):
@@ -720,8 +745,32 @@ def _parts_of_others(db: sqlite3.Connection, ticket_id: int, by: int) -> None:
         raise NotAllowed("Others work on subtickets of this ticket. Ask an admin to change that.")
 
 
+def _handed_on(db: sqlite3.Connection, ticket_id: int) -> set[int]:
+    """Everyone who gave it to somebody: a super admin who passed a project manager's ticket to an admin still wants to know how it ends."""
+    return {row[0] for row in db.execute("SELECT DISTINCT person_id FROM history WHERE ticket_id = ? AND kind = 'assigned'", (ticket_id,))}
+
+
+def lead_of(db: sqlite3.Connection, person_id: int | None) -> int | None:
+    someone = person(db, person_id)
+    boss = someone and person(db, someone["reports_to"])
+    return boss["id"] if boss and boss["role"] == "admin" else None  # a super admin has the recap
+
+
+def _hears(db: sqlite3.Connection, row: sqlite3.Row) -> set[int]:
+    """Who wants to know that this ticket is blocked or over."""
+    return ({row["requester_id"], lead_of(db, row["owner_id"])} | _handed_on(db, row["id"])) - {None}
+
+
+def _tell_if_seen(db: sqlite3.Connection, person_id: int | None, row: sqlite3.Row, by: int, silent: bool = False) -> bool:
+    someone = person(db, person_id)
+    if not someone or not may_see(db, someone, row):
+        return False
+    tell(db, person_id, row["id"], by, silent=silent)
+    return True
+
+
 @whole
-def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, reason: str | None = None, quiet: bool = False) -> bool:
+def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, reason: str | None = None, quiet: bool = False, how: str = "") -> bool:
     row = get(db, ticket_id)
     if row["status"] == status:
         return False
@@ -729,7 +778,7 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     if status not in ("new", "cancelled") and not row["owner_id"]:
         raise NotAllowed("Choose who should do it first.")
     if status in OPEN and row["owner_id"] and not person(db, row["owner_id"]):
-        _refuse(db, by, f"{name(db, row['owner_id'])} has left. Choose a new owner first.")
+        _refuse(db, by, f"{name(db, row['owner_id'])} has left. Choose a new owner first.", row)
     parts = progress(db).get(ticket_id)
     if status == "done" and parts and parts["done"] < parts["total"]:
         raise NotAllowed(f"Finish the other subtickets first: {parts['done']} of {parts['total']} done.")
@@ -740,7 +789,7 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
         update(db, ticket_id, revision=None)  # saving a half-made change would bring it back
     started = row["started_at"] or (now() if status == "in_progress" else None)
     update(db, ticket_id, status=status, blocked_reason=reason, started_at=started, done_at=now() if status == "done" else None)
-    log(db, ticket_id, by, "status", f"moved it to {LABELS[status]}" + (f": {reason}" if reason else ""))
+    log(db, ticket_id, by, "status", f"moved it to {LABELS[status]}{how}" + (f": {reason}" if reason else ""))
     if quiet:
         return True
     if by != row["owner_id"]:
@@ -748,20 +797,34 @@ def set_status(db: sqlite3.Connection, ticket_id: int, status: str, by: int, rea
     step = main and status in ("done", "cancelled") and row["status"] in OPEN and main["status"] in OPEN
     parts = progress(db).get(main["id"]) if step else None
     over = parts and parts["done"] == parts["total"]
-    if step and (status == "done" or over):
-        # their message about the main ticket, because it lists all subtickets: who does it, who gave this one out, and at the end who wants it
+    # whoever only handed the parts out has nothing left to do. An engineer may still be working on the main ticket itself
+    in_charge = main and person(db, main["owner_id"])
+    in_charge = in_charge and directs(in_charge)
+    closes = over and status == "done" and main["status"] != "blocked" and in_charge
+    heard = set()  # one message is enough
+    if closes:
+        set_status(db, main["id"], "done", by, how=WITH_LAST)
+        heard = {main["owner_id"], *_hears(db, main)}
+    elif step and (status == "done" or over):
+        # their message about the main ticket, because it lists all subtickets
         log(db, main["id"], by, "subtickets", ALL_DONE if over else f"finished subticket {number(row)}")
         raiser = person(db, main["requester_id"])
-        for person_id in {main["owner_id"], row["requester_id"], raiser["id"] if over and raiser and full(raiser) else None} - {None}:
-            if (someone := person(db, person_id)) and may_see(db, someone, main):
-                tell(db, person_id, main["id"], by)
+        heard = {main["owner_id"], raiser["id"] if over and raiser and full(raiser) else None}
+        for person_id in heard:
+            _tell_if_seen(db, person_id, main, by)
     if status != "in_progress" and not (step and status == "done") or row["status"] == "done":
-        hear = {row["requester_id"], main and main["owner_id"]}
+        hear = {row["requester_id"], main and main["owner_id"]} | (_hears(db, row) if status != "assigned" or row["status"] == "done" else set())
         if main and "done" in (status, main["status"]):
-            hear.discard(main["owner_id"])  # their message about the main ticket says it, and one message is enough
-        for person_id in hear - {row["owner_id"], None}:
-            if (someone := person(db, person_id)) and may_see(db, someone, row):
-                tell(db, person_id, ticket_id, by)
+            hear.discard(main["owner_id"])  # their message about the main ticket says it
+        if main and main["status"] == "cancelled":
+            hear -= {main["owner_id"], *_hears(db, main)}  # they heard that all of it is cancelled
+        for person_id in hear - {row["owner_id"]}:
+            must = status == "blocked" or person_id in (row["requester_id"], main and main["owner_id"])
+            _tell_if_seen(db, person_id, row, by, silent=not must and person_id not in _handed_on(db, row["id"]))
+    elif step:  # who gave this part out, and the admin of whoever did it
+        for person_id in _hears(db, row) - heard - {row["owner_id"]}:
+            silent = in_charge or person_id != row["requester_id"]
+            _tell_if_seen(db, person_id, main, by, silent) or _tell_if_seen(db, person_id, row, by, silent)
     if status == "cancelled":  # nobody should go on working on a part of it
         for part in db.execute(f"SELECT id FROM tickets WHERE parent_id = ? AND status IN {OPEN}", (ticket_id,)).fetchall():
             set_status(db, part["id"], "cancelled", by)
@@ -851,23 +914,51 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
 
 
 # --- who may do what --------------------------------------------------------
-# Three levels:
-#   admin            sees and does everything
-#   project manager  raises main tickets, which go to an admin, and can read everything else on the dashboard
+# Four levels, and a tree: everyone can report to an admin or a super admin.
+#   super admin      sees and does everything, and manages the team
+#   admin            the same for their own tickets and those of everyone below them in the tree. Can read all others
+#   project manager  raises main tickets, which go to the admin they choose, and reads how their subtickets are doing
 #   engineer         sees and works on their own tickets, and can add one for themselves when somebody gives them work directly
+
+
+def _below(person_id: int) -> str:
+    """This person and everyone below them in the tree, as SQL. UNION, so even a circle comes to an end."""
+    return f"(WITH RECURSIVE below(id) AS (SELECT {person_id:d} UNION SELECT people.id FROM people JOIN below ON reports_to = below.id) SELECT id FROM below)"
+
+
+def branch(db: sqlite3.Connection, person_id: int) -> set[int]:
+    return {row[0] for row in db.execute(_below(person_id)[1:-1])}
 
 
 def sees(viewer: sqlite3.Row, reading: bool = False) -> str:
     """The tickets someone has a part in, as a condition: they hear about them and may write on them.
     `reading`: everything they can look up on the dashboard."""
-    if may_raise(viewer) if reading else full(viewer):
+    me, role = viewer["id"], viewer["role"]
+    if full(viewer) or reading and reads_all(viewer):
         return "1"
-    raised = f"requester_id = {viewer['id']:d}" + " AND owner_id IS NULL" * (not viewer["role"])  # see may_edit()
-    return f"({raised} OR owner_id = {viewer['id']:d})"
+    if role == "admin":
+        below = _below(me)
+        theirs = f"(requester_id = {me:d} OR owner_id IN {below} OR requester_id IN {below} AND owner_id IS NULL)"
+    else:
+        raised = f"requester_id = {me:d}" + " AND owner_id IS NULL" * (not role)  # see may_edit()
+        theirs = f"({raised} OR owner_id = {me:d})"
+    if role == "admin" or role == "manager" and reading:  # with the subtickets of these
+        return f"({theirs} OR parent_id IN (SELECT id FROM tickets WHERE {theirs}))"
+    return theirs
+
+
+def reads_all(viewer: sqlite3.Row) -> bool:
+    """Look at everyone's tickets: an admin unless a super admin says no, a project manager only if one says yes."""
+    return {"super": True, "admin": viewer["reads"] != "own", "manager": viewer["reads"] == "all"}.get(viewer["role"], False)
 
 
 def full(viewer: sqlite3.Row) -> bool:
-    return viewer["role"] in FULL
+    return viewer["role"] == "super"
+
+
+def directs(viewer: sqlite3.Row) -> bool:
+    """Divides tickets and gives them to others."""
+    return viewer["role"] in ("super", "admin")
 
 
 def may_see(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
@@ -875,25 +966,26 @@ def may_see(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bo
 
 
 def may_read(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
-    return may_raise(viewer) or may_see(db, viewer, row)
+    return bool(db.execute(f"SELECT 1 FROM tickets WHERE id = ? AND {sees(viewer, reading=True)}", (row["id"],)).fetchone())
 
 
-def level(someone: sqlite3.Row) -> str:
-    return "admin" if full(someone) else someone["role"]
+def runs(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
+    """Everything about this ticket is theirs to decide: any for a super admin, those of their own people for an admin."""
+    return full(viewer) or directs(viewer) and may_see(db, viewer, row)
 
 
-def may_edit(viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
-    """Change, cancel or reopen a ticket: an admin, or whoever raised it. An engineer raises only their own work, so it is out of their hands once an admin gives it to someone else."""
-    return full(viewer) or viewer["id"] == row["requester_id"] and (may_raise(viewer) or row["owner_id"] in (None, viewer["id"]))
+def may_edit(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
+    """Change, cancel or reopen a ticket: whoever runs or raised it. An engineer raises only their own work, so it is out of their hands once an admin gives it to someone else."""
+    return runs(db, viewer, row) or viewer["id"] == row["requester_id"] and (may_raise(viewer) or row["owner_id"] in (None, viewer["id"]))
 
 
-def may_move(viewer: sqlite3.Row, row: sqlite3.Row, status: str) -> bool:
-    """Say how far a ticket is: its owner or an admin. Whoever raised it can cancel it, and put a finished or cancelled one back."""
+def may_move(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row, status: str) -> bool:
+    """Say how far a ticket is: its owner or whoever runs it. Whoever raised it can cancel it, and put a finished or cancelled one back."""
     if status == "cancelled":
-        return may_edit(viewer, row)
+        return may_edit(db, viewer, row)
     if row["status"] in OPEN or status != "assigned":
-        return full(viewer) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled"
-    return may_edit(viewer, row) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled"
+        return runs(db, viewer, row) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled"
+    return may_edit(db, viewer, row) or viewer["id"] == row["owner_id"] and row["status"] != "cancelled"
 
 
 def engineers(db: sqlite3.Connection) -> set[int]:
@@ -907,21 +999,23 @@ def self_added(row: sqlite3.Row, engineers: set[int]) -> bool:
 
 def may_raise(viewer: sqlite3.Row) -> bool:
     """Tickets for others."""
-    return full(viewer) or viewer["role"] == "manager"
+    return directs(viewer) or viewer["role"] == "manager"
 
 
-def may_split(viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
+def may_split(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
     """Add a subticket to this one. A subticket has none of its own."""
-    return full(viewer) and row["parent_id"] is None and row["status"] not in ("draft", "cancelled")
+    return runs(db, viewer, row) and row["parent_id"] is None and row["status"] not in ("draft", "cancelled")
 
 
 def takers(db: sqlite3.Connection, viewer: sqlite3.Row) -> list[sqlite3.Row]:
     """The people they may give a ticket to."""
     if full(viewer):
         return people(db)
+    if viewer["role"] == "admin":
+        below = branch(db, viewer["id"])
+        return [someone for someone in people(db) if someone["id"] in below]
     if viewer["role"] == "manager":
-        admins = [someone for someone in people(db) if full(someone)]
-        return [someone for someone in admins if someone["role"] == "head"] or admins
+        return [someone for someone in people(db) if directs(someone)]
     return [] if viewer["role"] else [viewer]
 
 
@@ -930,8 +1024,12 @@ def may_give(db: sqlite3.Connection, viewer: sqlite3.Row, someone: sqlite3.Row) 
 
 
 def owner_for(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> sqlite3.Row | None:
-    """Who a new ticket goes to: the person they named, if they may give them work. A project manager's goes to an admin anyway, an engineer's stays with them."""
+    """Who a new ticket goes to: the person they named, if they may give them work. A project manager's goes to whom they report to otherwise, an engineer's stays with them."""
     named, allowed = match(people(db), spoken), takers(db, viewer)
     if named and may_give(db, viewer, named):
         return named
-    return allowed[0] if not full(viewer) and len(allowed) == 1 else None
+    if directs(viewer):
+        return None
+    supers = [someone for someone in allowed if full(someone)]
+    likely = [someone for someone in allowed if someone["id"] == viewer["reports_to"]] or (supers if len(supers) == 1 else allowed)
+    return likely[0] if len(likely) == 1 else None

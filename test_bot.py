@@ -61,7 +61,7 @@ class Telegram:
         shown, buttons = self.read(text, parse_mode, reply_markup)
         reply = options.get("reply_parameters")
         message = NS(message_id=next(self.ids), text=shown, reply_to_message=reply and self.chats[to].get(reply.message_id).message)
-        sent = NS(to=to, message=message, text=shown, html=text, buttons=buttons, reactions=[], mine=False)
+        sent = NS(to=to, message=message, text=shown, html=text, buttons=buttons, reactions=[], mine=False, silent=bool(options.get("disable_notification")))
         self.chats[to][message.message_id] = sent
         self.log.append(sent)
         return message
@@ -132,7 +132,7 @@ def chat(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "HERE", tmp_path)
     db = store.open_db(":memory:")
     team = tmp_path / "people.csv"
-    team.write_text("name,role\nLead,admin\nMeera,\nAnand,\n", encoding="utf-8")
+    team.write_text("name,role\nLead,super\nMeera,\nAnand,\n", encoding="utf-8")
     store.import_people(db, team)
     db.execute("UPDATE people SET telegram_id = 111, invite_code = NULL WHERE name = 'Lead'")
     db.execute("UPDATE people SET telegram_id = 222, invite_code = NULL WHERE name = 'Meera'")
@@ -928,7 +928,7 @@ def test_a_finished_ticket_shows_as_finished_over_a_waiting_change(sent):
 
 
 def test_an_admin_who_lost_the_role_cannot_save_a_change_they_left_waiting(sent):
-    sent.db.execute("UPDATE people SET telegram_id = 333, role = 'admin' WHERE name = 'Anand'")
+    sent.db.execute("UPDATE people SET telegram_id = 333, role = 'super' WHERE name = 'Anand'")
     store.assign(sent.db, 1, store.person(sent.db, 3), 1)
     sent.deliver()
     sent.text("Which clock?", sent.last(ANAND), ANAND)
@@ -1015,7 +1015,7 @@ def test_a_draft_written_while_the_bot_was_blocked_shows_after_start(chat, monke
 
 
 def test_someone_who_lost_the_admin_role_loses_the_cards_they_may_no_longer_see(sent):
-    sent.db.execute("UPDATE people SET telegram_id = 333, role = 'admin' WHERE name = 'Anand'")
+    sent.db.execute("UPDATE people SET telegram_id = 333, role = 'super' WHERE name = 'Anand'")
     store.tell(sent.db, 3, 1, 1)
     sent.deliver()
     assert sent.see(ANAND)
@@ -1025,7 +1025,7 @@ def test_someone_who_lost_the_admin_role_loses_the_cards_they_may_no_longer_see(
 
 
 def test_nobody_is_messaged_about_what_they_did_themselves(sent):
-    sent.db.execute("UPDATE people SET telegram_id = 333, role = 'admin' WHERE name = 'Anand'")
+    sent.db.execute("UPDATE people SET telegram_id = 333, role = 'super' WHERE name = 'Anand'")
     store.comment(sent.db, 1, "My own words", 3)  # joins in on the dashboard, with no card
     sent.deliver()
     assert sent.to(ANAND) == []
@@ -1273,7 +1273,7 @@ def test_an_employee_cannot_touch_someone_elses_ticket(sent):
 
 
 def test_nobody_can_edit_another_persons_draft(chat):
-    chat.db.execute("UPDATE people SET role = 'admin' WHERE name = 'Meera'")
+    chat.db.execute("UPDATE people SET role = 'super' WHERE name = 'Meera'")
     chat.voice()
     card = chat.last(LEAD)
     chat.text("Pin 40", card, MEERA)
@@ -1481,9 +1481,10 @@ HEMA, MOHAN, LATA = 444, 555, 666
 @pytest.fixture
 def office(chat):
     """Mohan, a project manager, sends work to Hema, the head of the department, who gives it to Lata, another admin."""
-    for name, role, telegram_id in (("Hema", "head", HEMA), ("Mohan", "manager", MOHAN), ("Lata", "admin", LATA)):
+    for name, role, telegram_id in (("Hema", "super", HEMA), ("Mohan", "manager", MOHAN), ("Lata", "super", LATA)):
         store.add_person(chat.db, name, role)
         chat.db.execute("UPDATE people SET telegram_id = ?, invite_code = NULL WHERE name = ?", (telegram_id, name))
+    chat.db.execute("UPDATE people SET reports_to = (SELECT id FROM people WHERE name = 'Hema') WHERE name = 'Mohan'")
     chat.db.commit()
     return chat
 
@@ -1511,10 +1512,10 @@ def owner(chat, ticket_id=1):
     return store.name(chat.db, chat.row(ticket_id)["owner_id"])
 
 
-def test_a_managers_voice_note_goes_to_the_head_with_the_named_person_as_a_suggestion(office):
+def test_a_managers_voice_note_goes_to_whom_they_report_to_with_the_named_engineer_as_a_suggestion(office):
     office.voice(who=MOHAN)
     card = office.last(MOHAN)
-    assert list(card.buttons) == ["Send to Hema", "Edit", "Cancel"]  # one head, so nobody to choose from
+    assert list(card.buttons) == ["Send to Hema", "Edit", "Cancel"]
     assert "It goes to Hema, who will see that you suggested Meera." in card.text and "⚠️" not in card.text
     office.tap("Send to Hema", card, MOHAN)
     assert owner(office) == "Hema" and office.to(MEERA) == office.to(LEAD) == []
@@ -1548,8 +1549,18 @@ def test_a_manager_cannot_take_the_ticket_to_someone_else_by_voice(with_lead):
     assert owner(with_lead) == "Lata" and with_lead.now().priority == "P2"
 
 
-def test_a_manager_chooses_an_admin_when_nobody_is_set_to_get_requests(office):
-    store.give_requests_to(office.db, None)
+def test_a_manager_names_the_admin_it_goes_to(office):
+    office.ticket.owner = "Lata"
+    office.voice(who=MOHAN)
+    card = office.last(MOHAN)
+    assert list(card.buttons) == ["Send to Lata", "Edit", "Cancel"] and "suggested" not in card.text
+    office.tap("Send to Lata", card, MOHAN)
+    assert owner(office) == "Lata" and office.to(HEMA) == []
+
+
+def test_a_manager_chooses_an_admin_when_they_report_to_nobody(office):
+    office.db.execute("UPDATE people SET reports_to = NULL")
+    office.db.commit()
     office.voice(who=MOHAN)
     office.tap("Confirm", office.last(MOHAN), MOHAN)
     card = office.last(MOHAN)
@@ -1577,7 +1588,7 @@ def split(chat):
     return main
 
 
-def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead):
+def test_an_admin_splits_a_ticket_and_the_last_part_closes_it(with_lead):
     main = split(with_lead)
     assert list(main.buttons) == ["● To do", "In progress", "Blocked", "Edit"]
     assert "▱ 0 of 1 subtickets done" in main.text and "Done" not in main.buttons
@@ -1588,15 +1599,16 @@ def test_a_lead_splits_a_ticket_and_closes_it_after_the_last_part(with_lead):
     with_lead.tap("x", NS(message=main.message, buttons={"x": "done:1"}), LATA)  # a button from before the split
     assert with_lead.row()["status"] == "in_progress" and "0 of 1 done" in with_lead.toast
     with_lead.tap("Done", engineer, MEERA)
-    ping = with_lead.last(LATA)
-    assert first_line(ping) == "✅ Every subticket is done" and "▰ 1 of 1 subtickets done\n✅ Done: K7-2 Lint the RTL (Meera)" in ping.text
-    with_lead.tap("Done", ping, LATA)
-    assert with_lead.row()["status"] == "done" and first_line(with_lead.last(MOHAN)) == "✅ Lata finished this"
+    assert with_lead.row()["status"] == "done"
+    assert first_line(with_lead.last(LATA)) == first_line(with_lead.last(MOHAN)) == "✅ Every subticket is done, and so is this"
+    with_lead.tap("Not done yet", with_lead.last(LATA), LATA)
+    assert with_lead.row()["status"] == "in_progress" and first_line(with_lead.last(MOHAN)) == "▶️ Lata reopened this"
 
 
 def test_each_finished_subticket_says_what_is_left_and_the_head_can_close_it(with_lead):
     split(with_lead), split(with_lead)
-    store.update(with_lead.db, 1, requester_id=store.by_telegram(with_lead.db, LEAD)["id"])
+    anand = with_lead.db.execute("SELECT id FROM people WHERE name = 'Anand'").fetchone()["id"]  # an engineer who may still be at work on the main ticket, so it doesn't close itself
+    store.update(with_lead.db, 1, requester_id=store.by_telegram(with_lead.db, LEAD)["id"], owner_id=anand)
     heard = len(with_lead.to(LEAD))
     with_lead.tap("In progress", with_lead.bot.visible(MEERA)[0], MEERA), with_lead.tap("Done", with_lead.bot.visible(MEERA)[0], MEERA)
     ping = with_lead.last(LATA)
@@ -1693,6 +1705,50 @@ def test_the_list_can_be_changed_before_it_is_sent(dividing):
     dividing.tap("Send 2 subtickets", dividing.last(LATA), LATA)
     assert [store.name(dividing.db, row["owner_id"]) for row in subtickets(dividing)] == ["Meera", "Meera"]
     assert dividing.toast == "Sent 2 of 2 subtickets"
+
+
+@pytest.fixture
+def with_team(dividing):
+    """Lata is an admin with a team, and only Meera is on it."""
+    dividing.db.execute("UPDATE people SET role = 'admin', reports_to = (SELECT id FROM people WHERE name = 'Hema') WHERE name = 'Lata'")
+    dividing.db.execute("UPDATE people SET reports_to = (SELECT id FROM people WHERE name = 'Lata') WHERE name = 'Meera'")
+    dividing.db.commit()
+    return dividing
+
+
+def test_an_admin_divides_by_voice_among_their_own_people(with_team):
+    card = say_who(with_team)
+    assert "👤 Meera (nothing open)" in card.text and "⚠️ You can't give tickets to Anand, so I'll ask" in card.text
+    with_team.tap("Send 2 subtickets", card, LATA)
+    assert [row["owner_id"] and store.name(with_team.db, row["owner_id"]) for row in subtickets(with_team)] == ["Meera", None]
+    asks = with_team.last(LATA)
+    assert "Who should do this?" in asks.text and {name for name in asks.buttons if "open" in name} == {"Lata (1 open)", "Meera (1 open)"}
+    with_team.tap("Meera (1 open)", asks, LATA)
+    assert [store.name(with_team.db, row["owner_id"]) for row in subtickets(with_team)] == ["Meera", "Meera"]
+
+
+def test_only_what_asks_for_something_rings(with_team):
+    with_team.tap("Send 2 subtickets", say_who(with_team), LATA)
+    with_team.tap("Meera (1 open)", with_team.last(LATA), LATA)
+    first, second = (row["id"] for row in subtickets(with_team))
+    meera, lead = store.by_telegram(with_team.db, MEERA)["id"], store.by_telegram(with_team.db, LEAD)
+    store.update(with_team.db, first, requester_id=lead["id"])  # as if an admin had written this part
+    store.set_status(with_team.db, first, "done", meera), with_team.deliver()
+    assert first_line(with_team.last(LEAD)) == first_line(with_team.last(LATA)) == f"✅ Meera finished subticket K7-{first}"
+    assert with_team.last(LEAD).silent and not with_team.last(LATA).silent
+    store.tell(with_team.db, lead["id"], 1, meera), store.tell(with_team.db, lead["id"], 1, meera, silent=True), with_team.deliver()
+    assert not with_team.last(LEAD).silent, "two pieces of news in one message, and one of them should ring"
+    store.set_status(with_team.db, second, "done", meera), with_team.deliver()
+    for person in (LATA, HEMA, MOHAN):
+        assert first_line(with_team.last(person)) == "✅ Every subticket is done, and so is this" and not with_team.last(person).silent
+
+
+def test_an_admin_cannot_reach_tickets_of_others_by_their_number(with_team):
+    with_team.ticket.owner = "Anand"
+    with_team.voice(), with_team.tap("Send to Anand", with_team.last(LEAD))
+    says(with_team, "K7-2, by Friday", LATA)
+    assert "I can't find a ticket K7-2 of yours" in with_team.last(LATA).text
+    assert with_team.last(LATA).text.count("Anand") == 0
 
 
 def heard_by_the_list(chat):
@@ -2174,7 +2230,7 @@ def test_someone_who_joins_later_is_not_greeted_for_this_morning(day):
 
 def test_only_an_admin_changes_the_times(day):
     day.command("/reminders morning 8:00")
-    assert "Only an admin" in day.last(MEERA).text and daily.time_of(day.db, "morning").hour == 9
+    assert "Only a super admin" in day.last(MEERA).text and daily.time_of(day.db, "morning").hour == 9
     day.command("/reminders morning 8:00", who=LEAD)
     assert "Morning, each person's most important tickets: 08:00" in day.last(LEAD).text
     day.command("/reminders sometimes", who=LEAD)

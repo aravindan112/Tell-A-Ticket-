@@ -72,18 +72,18 @@ SENDING = asyncio.Lock()  # whoever sends, moves or removes a card holds this, s
 
 
 def help_text(me: sqlite3.Row) -> str:
-    if store.full(me):
+    if store.directs(me):
+        when = ", and /reminders when I send messages by myself" if store.full(me) else ". You give work to your own team, and hear when one of them is blocked"
         return (
             "Send me a voice note about one task and I'll turn it into a ticket. Say who should do it, for which program, how "
             "urgent it is and when it's due. If something is missing or wrong, just say it with the ticket's number: “ATLAS-19, high priority, by Friday”. "
             "To divide a ticket, say its number and who does what, or say “make subtickets” "
-            f"in the first note. To move one, tap its new status or say {SAY_FOR_EXAMPLE}. /today shows what to do first, /recap what got done, and /reminders when I send messages by "
-            "myself. Everything else, such as cancelling a ticket, is on the /dashboard."
+            f"in the first note. To move one, tap its new status or say {SAY_FOR_EXAMPLE}. /today shows what to do first, /recap what got done{when}. Everything else, such as cancelling a ticket, is on the /dashboard."
         )
     if me["role"] == "manager":
         return (
             "Send me a voice note about one task and I'll write a ticket and send it to an admin. Say for which "
-            "program, how urgent it is and when it's due. If something is missing or wrong, just say it with the ticket's number: “ATLAS-19, by Friday”. /recap shows how your tickets are doing, and /dashboard has everyone's."
+            "program, how urgent it is and when it's due. If something is missing or wrong, just say it with the ticket's number: “ATLAS-19, by Friday”. I message you when one is finished or blocked. /recap and /dashboard show how all of them are doing."
         )
     return (
         "I'll message you when you get a ticket. Tap how far it is, To do, In progress, Blocked or Done, or tell me by voice or text: "
@@ -150,7 +150,7 @@ def who(db: sqlite3.Connection, viewer: sqlite3.Row, person_id: int) -> str:
 def editing(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
     """Their change to a sent ticket is waiting to be saved. Changes from before this was noted are the requester's."""
     by = row["revision"] and json.loads(row["revision"]).get("by", row["requester_id"])
-    return by == viewer["id"] and store.may_edit(viewer, row)
+    return by == viewer["id"] and store.may_edit(db, viewer, row)
 
 
 def moved_on(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
@@ -198,11 +198,13 @@ def latest(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row, lines:
         return f"➡️ {name} sent it to {to}"
     if kind == "status":
         label, _, reason = text.removeprefix("moved it to ").partition(": ")
+        if label.endswith(store.WITH_LAST):
+            return "✅ Every subticket is done, and so is this"
         if label == store.LABELS["blocked"]:
             return f"⛔ {blocked}" + (f": {reason}" if reason else "")
         if label == store.LABELS["in_progress"]:
             before = next((old["text"] for old in lines[1:] if old["kind"] == "status"), "")
-            return f"▶️ {name} {'reopened' if before.endswith(store.LABELS['done']) else 'started'} this"
+            return f"▶️ {name} {'reopened' if before.startswith(f"moved it to {store.LABELS['done']}") else 'started'} this"
         said = {store.LABELS["done"]: f"✅ {name} finished this", store.LABELS["cancelled"]: f"✖️ {name} cancelled this"}
         return said.get(label, f"{name} moved it to {label}")
     return "You raised this" if mine else new
@@ -229,7 +231,7 @@ def progress_line(parts: dict[str, int]) -> str:
 
 
 def part_lines(db: sqlite3.Connection, ticket_id: int, most: int = 10) -> str:
-    """Each subticket with its status, for an admin. If there are many, only those still to finish."""
+    """Each subticket with its status, for whoever gives them out. If there are many, only those still to finish."""
     rows = db.execute("SELECT * FROM tickets WHERE parent_id = ? AND status NOT IN ('draft', 'cancelled') ORDER BY id", (ticket_id,)).fetchall()
     if len(rows) > most:
         rows = [row for row in rows if row["status"] != "done"]
@@ -242,7 +244,7 @@ def part_lines(db: sqlite3.Connection, ticket_id: int, most: int = 10) -> str:
 
 
 def suggested(db: sqlite3.Connection, me: sqlite3.Row, t: tk.Ticket, owner: sqlite3.Row | None) -> str | None:
-    """Whom a project manager named. Their ticket goes to the department head, who decides."""
+    """Whom a project manager named. Their ticket goes to an admin, who decides."""
     if me["role"] != "manager" or not t.owner:
         return None
     named = store.match(store.people(db), t.owner)
@@ -284,7 +286,7 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     about = facts(t, shown_owner, store.LABELS[row["status"]], part_of(db, viewer, row))
     parts = store.progress(db).get(ticket_id)
     if parts:
-        about += f"\n{progress_line(parts)}" + (f"\n{part_lines(db, ticket_id)}" if store.full(viewer) else "")
+        about += f"\n{progress_line(parts)}" + (f"\n{part_lines(db, ticket_id)}" if store.directs(viewer) else "")
 
     thread = [line for line in lines[1:] if line["kind"] in ("comment", "file")][:3]
     thread = [
@@ -292,11 +294,11 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
         for line in reversed(thread)
     ]
     extra = []
-    if owner and not owner["telegram_id"] and owner["invite_code"] and store.may_edit(viewer, row):
+    if owner and not owner["telegram_id"] and owner["invite_code"] and store.may_edit(db, viewer, row):
         # whoever opens the link is that person from then on, so only an admin may see it
         link = f"Forward them this link:\n{invite_link(context, owner)}" if store.full(viewer) else "They get this as soon as they do."
         extra.append(f"{owner['name']} hasn't joined yet. {link}")
-    elif owner and not mine and store.may_edit(viewer, row):
+    elif owner and not mine and store.may_edit(db, viewer, row):
         sent = db.execute(
             "SELECT problem FROM outbox WHERE ticket_id = ? AND person_id = ? AND text IS NULL ORDER BY id DESC", (ticket_id, owner["id"])
         ).fetchone()
@@ -307,11 +309,11 @@ def card_for(context: Context, ticket_id: int, viewer: sqlite3.Row) -> tuple[str
     if mine:
         steps = [(f"{NOW if status == row['status'] else ''}{store.LABELS[status]}", f"{action}:{ticket_id}") for action, status in WORK_STATUS.items()]
         rows += [steps[:2], steps[2:3] if parts and parts["done"] < parts["total"] else steps[2:]]  # not done before its subtickets are
-    elif parts and parts["done"] == parts["total"] and store.full(viewer):
+    elif parts and parts["done"] == parts["total"] and store.may_move(db, viewer, row, "done"):
         buttons.append(("Done", f"done:{ticket_id}"))
-    if row["requester_id"] == viewer["id"] or mine and store.full(viewer):  # an admin hands it on with "give it to Meera"
+    if row["requester_id"] == viewer["id"] or mine and store.directs(viewer):  # an admin hands it on with "give it to Meera"
         buttons.append(("Edit", f"change:{ticket_id}"))
-    if row["status"] == "new" and store.may_edit(viewer, row):
+    if row["status"] == "new" and store.may_edit(db, viewer, row):
         extra.append(f"{WHO} Tap a name, or reply with one.")
         rows += name_buttons(db, viewer, f"give:{ticket_id}")
     if buttons:
@@ -353,14 +355,14 @@ def other_program(said: str | None, main: tk.Ticket, number: str) -> str:
     return f"⚠️ A subticket has the same program as its main ticket, which has none yet. Say “{number}, for {clip(said, 40)}” and all of them get it."
 
 
-def parts_text(db: sqlite3.Connection, main: tk.Ticket, parts: list[tk.Part], room: int, number: str) -> str:
+def parts_text(db: sqlite3.Connection, viewer: sqlite3.Row, main: tk.Ticket, parts: list[tk.Part], room: int, number: str) -> str:
     """The subtickets to check, as HTML."""
     everyone, shown = store.people(db), []
     for n, part in enumerate(parts, 1):
         t, owner = part.ticket, store.match(everyone, part.ticket.owner)
-        busy = owner and store.open_count(db, owner["id"])
+        busy, theirs = owner and store.open_count(db, owner["id"]), owner and store.may_give(db, viewer, owner)
         unknown = f"⚠️ I can't tell who “{clip(t.owner, 40)}” is, so I'll ask" if t.owner else "⚠️ Nobody named, so I'll ask"
-        name = f"👤 {owner['name']} ({busy or 'nothing'} open)" if owner else unknown
+        name = f"👤 {owner['name']} ({busy or 'nothing'} open)" if theirs else f"⚠️ You can't give tickets to {owner['name']}, so I'll ask" if owner else unknown
         lines = [facts(t.model_copy(update={"priority": t.priority if t.priority != main.priority else None}), name)]
         if tk._letters(t.details) != tk._letters(t.title):
             lines.append(clip(t.details, max(room // len(parts) - 160, 60), "…"))
@@ -509,7 +511,7 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
         news = "⏰ This isn't on your list yet. Add it or cancel it." if own else "⏰ You haven't sent this ticket yet, so nobody has it. Send it or cancel it."
     room = CARD_MOST - size(news) - size(title) - size(about) - size(checks) - size(spelled)
     details = clip(t.details, room - min(size(said), 500) if not parts else 300) if is_draft or not parts else ""
-    listed = parts_text(db, t, parts, room - size(details) - 300, called(row)) if parts else ""
+    listed = parts_text(db, viewer, t, parts, room - size(details) - 300, called(row)) if parts else ""
     said = clip(said, max(room - size(details) - size(listed), 300 if parts else 0))
     text = f"{esc(news)}\n<b>{esc(title)}</b>\n{esc(about)}\n\n{esc(details)}".strip()
     if checks:
@@ -553,7 +555,7 @@ async def drop(context: Context, person: sqlite3.Row, ticket_id: int, instead: s
         store.drop_card(db, ticket_id, person["id"])
 
 
-async def ring(context: Context, person: sqlite3.Row, ticket_id: int, shown: tuple | None = None, saved=lambda: None) -> None:
+async def ring(context: Context, person: sqlite3.Row, ticket_id: int, shown: tuple | None = None, saved=lambda: None, silent: bool = False) -> None:
     """Put their card at the bottom of their chat, where it notifies them, then remove the old one. The caller holds SENDING."""
     db = context.bot_data["db"]
     old = store.card(db, ticket_id, person["id"])
@@ -565,7 +567,7 @@ async def ring(context: Context, person: sqlite3.Row, ticket_id: int, shown: tup
         saved()
         return
     sent = await context.bot.send_message(
-        person["telegram_id"], shown[0], parse_mode="HTML", reply_markup=shown[1], link_preview_options=LinkPreviewOptions(is_disabled=True)
+        person["telegram_id"], shown[0], parse_mode="HTML", reply_markup=shown[1], link_preview_options=LinkPreviewOptions(is_disabled=True), disable_notification=silent
     )
     store.set_card(db, ticket_id, person["id"], message_id=sent.message_id)
     saved()
@@ -651,7 +653,9 @@ async def send_news(context: Context, item: sqlite3.Row) -> None:
 
     try:
         if not item["text"]:
-            await ring(context, person, ticket_id, saved=saved)
+            waiting = "sent_at IS NULL AND text IS NULL AND person_id = ? AND ticket_id = ?"  # one of them that should ring is enough
+            silent = db.execute(f"SELECT min(silent) FROM outbox WHERE {waiting}", (item["person_id"], ticket_id)).fetchone()[0]
+            await ring(context, person, ticket_id, saved=saved, silent=bool(silent))
             return
         await say(context, item["telegram_id"], item["text"])
         saved()
@@ -807,7 +811,7 @@ async def on_command(update: Update, context: Context) -> None:
         elif not await send_daily(context, me, "recap", by_itself=False):
             await say(context, me["telegram_id"], "There are no tickets yet.")
     elif not store.full(me):
-        await say(context, me["telegram_id"], "Only an admin can change when I send messages.")
+        await say(context, me["telegram_id"], "Only a super admin can change when I send messages.")
     else:
         today = datetime.now(tk.IST).date()
         clear = not words.strip() or daily.change(db, words, today)
@@ -951,9 +955,9 @@ def answering(db: sqlite3.Connection, me: sqlite3.Row, message: Message) -> tupl
         purpose = "comment"
         if row["status"] == "draft":
             purpose = "edit" if row["requester_id"] == me["id"] else ""
-        elif CHANGE in question and store.may_edit(me, row) or card and editing(db, me, row) and not moved_on(db, me, row):
+        elif CHANGE in question and store.may_edit(db, me, row) or card and editing(db, me, row) and not moved_on(db, me, row):
             purpose = "edit"
-        elif (WHO in question or card) and row["status"] == "new" and store.may_edit(me, row):
+        elif (WHO in question or card) and row["status"] == "new" and store.may_edit(db, me, row):
             purpose = "owner"
         if not purpose:
             return None, ""
@@ -985,8 +989,8 @@ def waiting(db: sqlite3.Connection, me: sqlite3.Row) -> list[sqlite3.Row]:
 
 def cannot_divide(db: sqlite3.Connection, me: sqlite3.Row, row: sqlite3.Row) -> str:
     """Why they can't put a subticket under this ticket, or nothing if they can."""
-    if not store.full(me):
-        return "Only an admin can add subtickets, so I changed nothing. Send it as one ticket, and an admin divides it."
+    if not store.directs(me):
+        return "Only an admin can add subtickets, so I changed nothing. Send it as one ticket, and they divide it."
     if row["parent_id"]:
         return f"{store.number(row)} is a subticket itself, and a subticket can't have its own, so I changed nothing. Its main ticket is {store.number(store.get(db, row['parent_id']))}: say that number."
     return ""
@@ -1000,7 +1004,7 @@ def under(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None:
     """They ask for a subticket and say no number: the main ticket that waits, or the only one it can be. Otherwise they choose."""
     if not tk.asks_subticket(words) or tk.before_asking(words, store.words(db)):  # with work of its own first, it is a new ticket that has a subticket
         return None
-    if not store.full(me):
+    if not store.directs(me):
         return Aim(why=cannot_divide(db, me, None)) if not store.may_raise(me) else None
     program = lambda row: (tk.Ticket.model_validate_json(row["ticket"]).project_code or "").upper()
     said = programs_said(db, words)
@@ -1008,7 +1012,7 @@ def under(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None:
     held = [row for row in waiting(db, me) if not row["parent_id"]]
     if held := [row for row in held if parts_waiting(row)][:1] or fits(held):
         return Aim(held[0], words) if len(held) == 1 else Aim(words=words, choose=held)
-    sent = db.execute("SELECT * FROM tickets WHERE parent_id IS NULL AND status NOT IN ('draft', 'done', 'cancelled') ORDER BY id DESC").fetchall()
+    sent = db.execute(f"SELECT * FROM tickets WHERE parent_id IS NULL AND status NOT IN ('draft', 'done', 'cancelled') AND {store.sees(me)} ORDER BY id DESC").fetchall()
     if not sent:
         return Aim(why="There is no open ticket to put a subticket under. Say the main ticket first, then its subtickets.")
     can = fits(sent)
@@ -1057,7 +1061,7 @@ def by_number(db: sqlite3.Connection, me: sqlite3.Row, words: str) -> Aim | None
         main, said = tk.Ticket.model_validate_json(row["ticket"]).project_code, store.now_called(db, tk.program_of_subticket(words, store.words(db), programs))
         if main and said and tk._letters(said) != tk._letters(main):  # one of the two was heard wrong
             return Aim(why=f"Ticket {store.number(row)} is for {main} and not {said}, so I changed nothing. A subticket has the program of its main ticket. Please say it again with the right number.")
-    if not store.may_edit(me, row):
+    if not store.may_edit(db, me, row):
         return Aim(why=f"Ticket {store.number(row)} isn't yours to change. To say something about it, reply to its message or use the dashboard.") if clear and store.may_raise(me) else None
     return Aim(row, words) if clear else Aim(words=words, choose=[row])
 
@@ -1329,7 +1333,7 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
                 if not one or one["status"] == "draft" or not store.may_see(db, me, one) or called and tk._letters(called) != tk._letters(store.number(one)):
                     unknown.append(called or f"#{ticket_id}")
         elif here and not move.about:
-            if here["owner_id"] != me["id"] and not (move.order and store.may_move(me, here, move.status)):
+            if here["owner_id"] != me["id"] and not (move.order and store.may_move(db, me, here, move.status)):
                 return False  # "it's done" from someone else is something they tell the owner
             rows = [here]
         else:
@@ -1356,7 +1360,7 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
     refused, done, ask_why = [], [], None
     for one, move in plan:
         label = store.LABELS[move.status]
-        if not store.may_move(me, one, move.status):
+        if not store.may_move(db, me, one, move.status):
             refused.append(f"{store.number(one)}: only the person who does it, or an admin, can move it.")
         elif not one["owner_id"]:
             refused.append(f"{store.number(one)}: choose who should do it first.")
@@ -1424,7 +1428,7 @@ async def on_pick(update: Update, context: Context) -> None:
     if action in ("new", "add"):
         said = getattr(query.message, "reply_to_message", None)  # gone if they deleted it, or after two days
         again = "" if said else f"I don't have your message any more. Please send it again, starting with “{f'ticket {ticket_id}' if action == 'add' else 'new ticket'}”."
-        if action == "add" and (not row or row["status"] in ("done", "cancelled") or not store.may_edit(me, row)):
+        if action == "add" and (not row or row["status"] in ("done", "cancelled") or not store.may_edit(db, me, row)):
             said, again = None, "That ticket has already been dealt with."
         await quietly(query.answer(again or None, show_alert=bool(again)))
         await quietly(remove(context, me["telegram_id"], query.message.message_id, "Answered."))
@@ -1471,7 +1475,7 @@ def sent_part(db: sqlite3.Connection, row: sqlite3.Row, words: str) -> str:
 
 def aims_at_part(me: sqlite3.Row, row: sqlite3.Row | None, purpose: str, words: str) -> str:
     """"Create a subticket for Meera", in reply to a ticket that is sent, is no comment and nobody's name."""
-    return "edit" if row and purpose in ("comment", "owner") and store.full(me) and row["status"] not in ("done", "cancelled") and tk.asks_subticket(words) else purpose
+    return "edit" if row and purpose in ("comment", "owner") and store.directs(me) and row["status"] not in ("done", "cancelled") and tk.asks_subticket(words) else purpose
 
 
 async def on_words(
@@ -1545,7 +1549,7 @@ async def write_draft(context: Context, me: sqlite3.Row, row: sqlite3.Row, corre
     about, parts, unclear = heard, had, []
     await quietly(context.bot.send_chat_action(chat, ChatAction.TYPING))
     async with MODELS:
-        if store.full(me) and not row["parent_id"] and (had or tk.may_divide(heard, words, bool(before))):
+        if store.directs(me) and not row["parent_id"] and (had or tk.may_divide(heard, words, bool(before))):
             about, parts, unclear = await asyncio.to_thread(tk.divide, heard, words, today, me["name"], had, bool(before))
         if about:
             # what was said about subtickets must not find its way into the main ticket
@@ -1661,10 +1665,10 @@ def name_buttons(db: sqlite3.Connection, me: sqlite3.Row, action: str) -> list[l
 
 
 def dividing(db: sqlite3.Connection, me: sqlite3.Row, row: sqlite3.Row) -> str:
-    """For an admin, who may divide the ticket: how, and who has nothing to do."""
-    if not store.full(me) or row["parent_id"]:
+    """For whoever may divide the ticket: how, and who has nothing to do."""
+    if not store.directs(me) or row["parent_id"]:
         return ""
-    free = [someone["name"] for someone in store.people(db) if someone["telegram_id"] and not someone["role"] and not store.open_count(db, someone["id"])]
+    free = [someone["name"] for someone in store.takers(db, me) if someone["telegram_id"] and not someone["role"] and not store.open_count(db, someone["id"])]
     more = f" and {len(free) - 8} more" if len(free) > 8 else ""
     return "\n\nTo divide it, say who does what." + (f"\nFree now: {', '.join(free[:8])}{more}." if free else "")
 
@@ -1720,7 +1724,7 @@ async def on_button(update: Update, context: Context) -> None:
 
     if action in WORK_STATUS:
         await on_work(query, context, me, row, WORK_STATUS[action])
-    elif row["status"] in ("draft", "cancelled") or not store.may_edit(me, row):
+    elif row["status"] in ("draft", "cancelled") or not store.may_edit(db, me, row):
         await quietly(query.answer("That ticket has already been dealt with."))
     elif action == "give" and (row["status"] not in store.OPEN or row["owner_id"] not in (None, me["id"])):
         await quietly(query.answer("That ticket has already been given to someone."))
@@ -1825,7 +1829,7 @@ async def delete_voice_notes(context: Context, me: sqlite3.Row, ticket_id: int) 
 async def on_work(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, status: str) -> None:
     """The owner tapped how far it is."""
     db, label = context.bot_data["db"], store.LABELS[status].lower()
-    closes = status == "done" and row["id"] in store.progress(db) and store.full(me)  # an admin, when every subticket is done
+    closes = status == "done" and row["id"] in store.progress(db) and store.may_move(db, me, row, status)  # whoever gave the subtickets out, when all are done
     if row["owner_id"] != me["id"] and not closes:
         await quietly(query.answer("This ticket isn't assigned to you."))
         return
@@ -1975,7 +1979,7 @@ def main() -> None:
     except (OSError, ValueError, csv.Error) as error:
         log.warning("people.csv not read: %s", error)
     if not any(store.full(person) for person in store.people(db)):
-        sys.exit("There is no admin yet. In people.csv, write 'admin' in the role column for at least one person.")
+        sys.exit("There is no super admin yet. In people.csv, write 'super' in the role column for at least one person.")
 
     threading.Thread(target=web.serve, daemon=True).start()  # first, so the dashboard never waits for the graphics card
     print("Loading the speech model...", flush=True)

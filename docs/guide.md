@@ -26,9 +26,11 @@ The details behind the [README](../README.md).
 
 **Open the dashboard.** Send `/dashboard` to the bot. The link is yours only and works once, within 10 minutes; that phone or computer then stays signed in for 30 days. Send `/dashboard` again for another device. **Sign out** ends your sign-in on all your devices.
 
-**Add people.** Send everyone the same link, the one at the top of the Team page. They open it and press **Start**, and an admin approves them there. **Approve all as engineers** lets a crowd in at once; whoever is on the list as an admin or project manager, or has tickets waiting already, is approved one by one, because anybody can call themselves anything in Telegram. Everyone is known by their own Telegram account number, not by the link, so sharing one link causes no mix-ups. They keep their Telegram name until you change it, so write each name on the Team page the way you say it out loud; voice notes are matched to it. The admins get one message, not one per person. If someone is on the list already, the page suggests who it is. To prepare a whole team, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
+**Add people.** Send everyone the same link, the one at the top of the Team page. They open it and press **Start**, and a super admin approves them there. **Approve all as engineers** lets a crowd in at once; whoever is on the list as an admin or project manager, or has tickets waiting already, is approved one by one, because anybody can call themselves anything in Telegram. Everyone is known by their own Telegram account number, not by the link, so sharing one link causes no mix-ups. They keep their Telegram name until you change it, so write each name on the Team page the way you say it out loud; voice notes are matched to it. The admins get one message, not one per person. If someone is on the list already, the page suggests who it is. To prepare a whole team, add lines to `people.csv`. After that, change people on the Team page, because edits to existing lines in the file are ignored.
 
 **Set someone's level.** On the Team page, choose it next to their name. It works at once, and you can change it back the same way.
+
+**Build the team tree.** Next to the level, choose who each person **reports to**. An admin then hands out and changes the work of everyone below them, and can only look at the rest. A project manager's tickets go to whom they report to, unless they choose another admin. Under **Edit**, a super admin can also show an admin only their own team, or a project manager the whole board.
 
 **Someone lost their phone.** Open that person on the Team page and tap **Disconnect phone**. The old phone and browser stop working at once.
 
@@ -44,7 +46,7 @@ The details behind the [README](../README.md).
 | **Finished** | Everything that was ever finished, by program, with who did it and how long it took |
 | **Workload** | What each person has open, late, blocked and finished in the last 30 days, and who is free now |
 | **Calendar** | What is due on which day |
-| **Team** | Join requests, levels, names and nicknames. Admins only |
+| **Team** | Join requests, levels, who reports to whom, names and nicknames. Super admins only |
 
 `Ctrl K` finds any ticket, person, program or page. `C` starts a new ticket. A bell collects what you haven't seen yet.
 
@@ -64,14 +66,14 @@ The bot writes by itself three times on a working day, and only to people it has
 |---|---|---|
 | 09:00 | Everyone with open tickets | The five to do first with their buttons, then the titles of ten more |
 | 17:00 | Engineers with anything open that isn't blocked. Admins only for what is started or due | "How far are these?" with **Still on it**, **Blocked** and **Done** for each. Tap, or answer by voice. Not asked if they already said something that day |
-| 18:00 | Admins and project managers | A recap: finished, blocked, late, started, without an owner, and without news for two days. To know more, ask in the ticket's messages on the dashboard; the engineer gets it in Telegram |
+| 18:00 | Super admins (everything), admins (their own team) and project managers (their own tickets) | A recap: finished, blocked, late, started, without an owner, and without news for two days. To know more, ask in the ticket's messages on the dashboard; the engineer gets it in Telegram |
 | 30 minutes later, and at 17:00 | Whoever wrote a ticket and didn't send it | The same ticket again, with its buttons. It stops after the next working day |
 
 The order is: late, due today, P0, blocked, in progress, new, and the rest by priority and due date. A main ticket that waits for its parts is left out. So a new ticket is in the list from the first day, and nobody is reminded of all their tickets at once.
 
 ![The messages an admin, a project manager and an engineer get](images/telegram.png)
 
-`/today` and `/recap` give the same at any time. An admin sees and changes the times with `/reminders`:
+`/today` and `/recap` give the same at any time. A super admin sees and changes the times with `/reminders`:
 
 ```
 /reminders morning 9:30
@@ -84,11 +86,12 @@ The order is: late, due today, P0, blocked, in progress, new, and the rest by pr
 
 | | Sees | Raises tickets | Gives them to |
 |---|---|---|---|
-| **Admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
-| **Project manager** | Their own requests first; everything else to read only | Yes, main tickets | An admin |
+| **Super admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
+| **Admin** | The whole board; changes only their own team's tickets | Yes, and splits them into subtickets | Their own team |
+| **Project manager** | Their own tickets, with every subticket | Yes, main tickets | The admin they choose |
 | **Engineer** | Their own tickets | Only for work somebody gave them directly | Themselves |
 
-Only the person who does a ticket, or an admin, can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else, and once others work on subtickets of it, only an admin can cancel it or change its program. The people on a ticket, and admins, can comment on it and add files. Project managers switch between **My requests** and **Everyone's**, where their own are marked. Only admins see the Team page and can change anyone's level. There, an admin also chooses who gets the project managers' tickets. If a project manager names someone in a voice note, that name goes along as a suggestion.
+Only the person who does a ticket, their admin or a super admin can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else, and once others work on subtickets of it, only an admin can cancel it or change its program. The people on a ticket, their admin and super admins can comment on it and add files. Admins start with **Mine**, what they raised, do or passed on, and switch to **Everyone's** with one tap. **To hand out** lists what still needs a person, with a menu that names whoever is free first. Only super admins see the Team page, change anyone's level, and add or rename programs. If a project manager names someone in a voice note, that name goes along as a suggestion.
 
 These rules are checked on the server for every request, and a test tries every page of the server as each level and as a stranger.
 
@@ -110,7 +113,7 @@ It also points out a new ticket with the same title as an open one. When work in
 
 ## Subtickets
 
-An admin can split a ticket: open it on the dashboard and use **Add** under Subtickets. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked, and whoever handles it hears about each finished part and what is left. It can be marked done only after all of them; until then its message in Telegram has no **Done** button, and its owner gets one when the last part is finished. Cancelled parts don't count, and reopening a part reopens the main ticket. A subticket always has the program of its main ticket, and moves along if that changes. It can't be due after its main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
+An admin can split a ticket: open it on the dashboard and use **Add** under Subtickets. To the engineer it is an ordinary ticket. The main ticket shows how many parts are done and whether one is blocked, and whoever handles it hears about each finished part and what is left. When the whole ticket is done, everyone who raised it, handed it on or is in charge of it gets one message. The admin of whoever finished it, if they had nothing else to do with it, gets theirs without sound. It can be marked done only after all of them. If an admin has it, it closes by itself when the last engineer finishes; if an engineer has it, they get a **Done** button at that moment. Cancelled parts don't count, and reopening a part reopens the main ticket. A subticket always has the program of its main ticket, and moves along if that changes. It can't be due after its main ticket. The board shows main tickets, and a part only while it is blocked; open a main ticket to see all its parts.
 
 ## Only work
 
@@ -135,7 +138,7 @@ You need a Windows PC that stays on and meets the [minimum requirements](../READ
    ```
 2. In Telegram, open **@BotFather**, send `/newbot` and follow the questions. It gives you a token. Then send `/setjoingroups`, choose your bot and tap **Disable**.
 3. Copy `.env.example` to `.env` and paste the token after `TELEGRAM_BOT_TOKEN=`. Never share this file.
-4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `admin`. A project manager has the role `manager`. Leave it empty for an engineer.
+4. Copy `people.example.csv` to `people.csv` and list your team. Give at least one person, yourself, the role `super`, for super admin. The others are `admin` and `manager`. Leave it empty for an engineer.
 5. Start it:
    ```
    uv run bot.py
