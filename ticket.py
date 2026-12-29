@@ -7,7 +7,7 @@ import re
 import sysconfig
 from calendar import month_abbr, month_name
 from datetime import date, datetime, timedelta
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Literal, NamedTuple
 from zoneinfo import ZoneInfo
@@ -248,25 +248,26 @@ HINT_TOKENS = 220  # the speech model reads only this many tokens of hints and i
 NAME_HINTS = 12  # leaves most of that room for the hard terms
 
 
-@cache
-def _whisper():
+@lru_cache(maxsize=1)  # the one on the processor needs 3 GB, so it goes when the graphics card works again
+def _whisper(device: str = "cuda"):
     # the pip-installed NVIDIA DLLs are only found on Windows if they are on PATH
     nvidia = Path(sysconfig.get_paths()["purelib"]) / "nvidia"
     os.environ["PATH"] = os.pathsep.join([*map(str, nvidia.glob("*/bin")), os.environ["PATH"]])
     from faster_whisper import WhisperModel
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    load = partial(WhisperModel, os.getenv("WHISPER_MODEL", "large-v3"), device="cuda", compute_type="int8_float16")
+    how = {"compute_type": "int8_float16"} if device == "cuda" else {"compute_type": "int8", "cpu_threads": 8}
+    load = partial(WhisperModel, os.getenv("WHISPER_MODEL", "large-v3"), device=device, **how)
     try:
         return load(local_files_only=True)  # else each start asks huggingface.co for a newer one, and waits if that is slow
     except LocalEntryNotFoundError:
         return load()
 
 
-def _batches(hints: list[str]) -> list[list[str]]:
+def _batches(hints: list[str], whisper) -> list[list[str]]:
     batches, room = [], 0
     for hint in hints:
-        size = len(_whisper().hf_tokenizer.encode(f" {hint},", add_special_tokens=False).ids)
+        size = len(whisper.hf_tokenizer.encode(f" {hint},", add_special_tokens=False).ids)
         if size > room:
             batches.append([])
             room = HINT_TOKENS
@@ -294,17 +295,25 @@ def _trouble(text: str, sure: float, silent: float, loudness: float, seconds: fl
 
 
 def transcribe(audio: BinaryIO, words: Words) -> tuple[str, list[str], str]:
-    """Listen once per batch of names to find who was mentioned, then again for those names and the hard terms.
-    Returns the text, the spellings put right, and what was wrong with the sound, if anything."""
+    """The text, the spellings put right, and what was wrong with the sound, if anything."""
     from faster_whisper import decode_audio
 
     sound = decode_audio(audio)
+    try:
+        return _transcribe(sound, words, _whisper())
+    except (RuntimeError, ValueError) as error:  # another program filled the graphics card, or its driver stopped
+        log.warning("The graphics card failed, so the processor listens to this note, which takes longer: %s", error)
+        return _transcribe(sound, words, _whisper("cpu"))  # this also forgets the one on the card, and the next note loads it again
+
+
+def _transcribe(sound, words: Words, whisper) -> tuple[str, list[str], str]:
+    """Listen once per batch of names to find who was mentioned, then again for those names and the hard terms."""
     sure = silent = 0.0
 
     def listen(hints: list[str]) -> str:
         nonlocal sure, silent
         # no silence filter: it can cut quiet speech, and losing words is worse than a stray one
-        segments, _ = _whisper().transcribe(
+        segments, _ = whisper.transcribe(
             sound, language="en", beam_size=5, hotwords=", ".join(hints), condition_on_previous_text=False
         )
         segments = list(segments)
@@ -314,13 +323,13 @@ def transcribe(audio: BinaryIO, words: Words) -> tuple[str, list[str], str]:
 
     few = len(words.names) <= NAME_HINTS  # then all of them are hints, and listening once is enough
     likely = {name.split()[0]: 1 for name in words.names} if few else {}  # name -> how well something in the note matches it
-    for batch in [] if few else _batches(words.names):
+    for batch in [] if few else _batches(words.names, whisper):
         for word in set(re.findall(NAME, listen(batch))):
             for score, name in _closest(word, (name.split()[0] for name in words.names)):
                 likely[name] = max(score, likely.get(name, 0))
     first = sorted((name for name in likely if likely[name] > 0.6), key=likely.get, reverse=True)[:NAME_HINTS]
     names = [name for some in first for name in words.names if name.split()[0] == some]
-    hints = _batches([*names, *words.listen]) or [[]]
+    hints = _batches([*names, *words.listen], whisper) or [[]]
     text = listen(hints[0])
     loudness, seconds = float((sound**2).mean() ** 0.5) if len(sound) else 0.0, len(sound) / 16000
     text, trouble = _trouble(text, sure, silent, loudness, seconds, hints[0])

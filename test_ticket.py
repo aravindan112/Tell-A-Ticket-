@@ -1,6 +1,8 @@
+import io
 import itertools
 import json
 import re
+import wave
 from datetime import date, datetime
 from types import SimpleNamespace
 
@@ -792,3 +794,63 @@ def test_an_edit_to_a_day_that_is_over_changes_nothing(monkeypatch, correction):
         monkeypatch.setattr(tk, "_written", lambda messages: before.model_copy(update={"due_date": model_says}))
         assert tk.write_ticket("Check the fan by 5 January.", Words([], [], [], [], {}), MONDAY, "Asha", before, correction) == before
     assert tk.wrong_deadline(correction, MONDAY, before.due_date).endswith("is already over")
+
+
+# --- when another program has the graphics card -----------------------------
+
+
+class Ears:
+    """Stands in for the speech model. `broken` is what the graphics card can't do."""
+
+    broken, loaded = "", []
+    hf_tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: SimpleNamespace(ids=text.split()))
+
+    def __init__(self, name, device, **_):
+        Ears.loaded.append(device)
+        self.device = device
+        self.fail("loading")
+
+    def fail(self, step):
+        if step in Ears.broken and (self.device == "cuda" or "both" in Ears.broken):
+            raise RuntimeError("CUDA failed with error out of memory")
+
+    def transcribe(self, sound, **_):
+        def segments():  # the work starts only when the words are read
+            self.fail("listening")
+            yield SimpleNamespace(text=" Test the FIFO.", avg_logprob=-0.1, no_speech_prob=0.0)
+
+        return segments(), None
+
+
+@pytest.fixture
+def ears(monkeypatch):
+    monkeypatch.setattr("faster_whisper.WhisperModel", Ears)
+    monkeypatch.setattr(Ears, "loaded", [])
+    tk._whisper.cache_clear()
+    yield Ears
+    tk._whisper.cache_clear()
+
+
+def spoken() -> io.BytesIO:
+    note = io.BytesIO()
+    with wave.open(note, "wb") as sound:
+        sound.setparams((1, 2, 16000, 0, "NONE", ""))
+        sound.writeframes(b"\x00\x20" * 16000)
+    note.seek(0)
+    return note
+
+
+@pytest.mark.parametrize("names", [["Asha"], [f"Name{n}" for n in range(20)]], ids=["few names", "many names"])
+@pytest.mark.parametrize("broken", ["loading", "listening"])
+def test_a_note_is_heard_on_the_processor_while_the_graphics_card_fails(ears, monkeypatch, names, broken):
+    hear = lambda: tk.transcribe(spoken(), tk.Words(names, ["FIFO"], [], ["FIFO"], {}))[0]
+    monkeypatch.setattr(ears, "broken", broken)
+    assert hear() == "Test the FIFO." and ears.loaded == ["cuda", "cpu"]
+    monkeypatch.setattr(ears, "broken", "")
+    assert hear() == hear() == "Test the FIFO." and ears.loaded == ["cuda", "cpu", "cuda"]  # back on the card, and it stays loaded
+
+
+def test_a_note_the_processor_cannot_hear_either_is_an_error(ears, monkeypatch):
+    monkeypatch.setattr(ears, "broken", "listening, both")
+    with pytest.raises(RuntimeError):
+        tk.transcribe(spoken(), tk.Words([], [], [], [], {}))
