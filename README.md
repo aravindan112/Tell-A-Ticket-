@@ -25,9 +25,9 @@ Speech recognition and ticket writing run on the team's own PC. No cloud AI is u
 
 | Board | One ticket |
 |---|---|
-| ![Board with one column for each status](docs/images/board.png) | ![A ticket with status buttons, subtickets and messages](docs/images/ticket.png) |
+| ![Board with one column for each status](docs/images/board.png) | ![A ticket with status buttons, edit, delete, subtickets and messages](docs/images/ticket.png) |
 | **Workload** | **Four colours, light or dark** |
-| ![Each person's open, overdue, blocked and finished tickets](docs/images/workload.png) | ![The overview in green, yellow, blue and cyan](docs/images/colours.png) |
+| ![Each person's open, overdue, blocked and finished tickets, and who is away](docs/images/workload.png) | ![The overview in green, yellow, blue and cyan](docs/images/colours.png) |
 
 ![The start page on a phone for a super admin, an admin, a project manager and an engineer](docs/images/phone.png)
 
