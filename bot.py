@@ -362,9 +362,9 @@ def other_program(said: str | None, main: tk.Ticket, number: str) -> str:
 
 def parts_text(db: sqlite3.Connection, viewer: sqlite3.Row, main: tk.Ticket, parts: list[tk.Part], room: int, number: str) -> str:
     """The subtickets to check, as HTML."""
-    everyone, shown = store.people(db), []
+    shown = []
     for n, part in enumerate(parts, 1):
-        t, owner = part.ticket, store.match(everyone, part.ticket.owner)
+        t, owner = part.ticket, store.meant(db, viewer, part.ticket.owner)
         busy, theirs = owner and store.open_count(db, owner["id"]), owner and store.may_give(db, viewer, owner)
         unknown = f"⚠️ I can't tell who “{clip(t.owner, 40)}” is, so I'll ask" if t.owner else "⚠️ Nobody named, so I'll ask"
         name = f"👤 {owner['name']} ({busy or 'nothing'} open)" if theirs else f"⚠️ You can't give tickets to {owner['name']}, so I'll ask" if owner else unknown
@@ -455,7 +455,7 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     pending = None if is_draft else json.loads(row["revision"])
     t = tk.Ticket.model_validate_json(row["ticket"] if is_draft else pending["ticket"])
     note = json.loads((row["note"] if is_draft else pending.get("note")) or "{}")
-    named = store.match(store.people(db), t.owner)
+    named = store.meant(db, viewer, t.owner)
     moved = not is_draft and tk.Ticket.model_validate_json(row["ticket"]).owner != t.owner
     refused = named and (is_draft or moved) and not store.may_give(db, viewer, named)
     parts = parts_waiting(row)

@@ -511,8 +511,8 @@ def _program_name(db: sqlite3.Connection, new: str, old: str = "", join: bool = 
     return taken or new
 
 
-def match(everyone: list[sqlite3.Row], spoken: str | None) -> sqlite3.Row | None:
-    """The one person this name can mean, or None if it is unknown or fits several people."""
+def match(everyone: list[sqlite3.Row], spoken: str | None, near: set[int] | None = None) -> sqlite3.Row | None:
+    """The one person this name can mean, or None if it is unknown or fits several people. `near`: whose ids decide between people with the same name."""
     said = set(re.findall(r"\w+", (spoken or "").lower()))
     parts = {p["id"]: p["name"].lower().split() for p in everyone}
     full = [p for p in everyone if set(parts[p["id"]]) <= said]
@@ -524,6 +524,8 @@ def match(everyone: list[sqlite3.Row], spoken: str | None) -> sqlite3.Row | None
         return None  # two different people, such as "Meera and Anand"
     # a surname alone is enough when only one person has it
     found = full or named or [p for p in everyone if said & set(parts[p["id"]])]
+    if len(found) > 1:
+        found = [p for p in found if p["id"] in (near or ())]
     return found[0] if len(found) == 1 else None
 
 
@@ -866,14 +868,14 @@ def confirm(db: sqlite3.Connection, ticket_id: int, reopens: bool = False) -> bo
 @whole
 def add_parts(db: sqlite3.Connection, main_id: int, parts: list[Part], by: int) -> list[sqlite3.Row]:
     """Send subtickets that were checked together, all of them or none. They get the main ticket's priority if none was said."""
-    priority, everyone, made = Ticket.model_validate_json(get(db, main_id)["ticket"]).priority, people(db), []
+    priority, me, made = Ticket.model_validate_json(get(db, main_id)["ticket"]).priority, person(db, by), []
     for part in parts:
         ticket = part.ticket.model_copy(update={"priority": part.ticket.priority or priority})
         part_id = add_draft(db, by, part.said, 0, main_id)
         update(db, part_id, ticket=ticket.model_dump_json())
         confirm(db, part_id)
-        owner = match(everyone, ticket.owner)
-        owner = owner if owner and may_give(db, person(db, by), owner) else None  # the list said so before they sent it
+        owner = meant(db, me, ticket.owner)
+        owner = owner if owner and may_give(db, me, owner) else None  # the list said so before they sent it
         if owner:
             assign(db, part_id, owner, by)
         if not owner or not owner["telegram_id"]:
@@ -1086,7 +1088,7 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
     if after.due_date != before.due_date:  # one that is late already can still be changed
         _can_be_due(after.due_date)
         _in_time(db, row, after.due_date)
-    chosen, owner = owner, owner or match(people(db), after.owner)
+    chosen, owner = owner, owner or meant(db, person(db, by), after.owner)
     moved = owner and owner["id"] != row["owner_id"]
     if moved and not may_give(db, person(db, by), owner):
         if chosen:
@@ -1242,9 +1244,14 @@ def may_give(db: sqlite3.Connection, viewer: sqlite3.Row, someone: sqlite3.Row) 
     return someone["id"] in {taker["id"] for taker in takers(db, viewer)}
 
 
+def meant(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> sqlite3.Row | None:
+    """Whom they name for a ticket. When two people are called Ravi, an admin means the one in their own team."""
+    return match(people(db), spoken, branch(db, viewer["id"]) if viewer["role"] == "admin" else None)
+
+
 def owner_for(db: sqlite3.Connection, viewer: sqlite3.Row, spoken: str | None) -> sqlite3.Row | None:
     """Who a new ticket goes to: the person they named, if they may give them work. A project manager's goes to whom they report to otherwise, an engineer's stays with them."""
-    named, allowed = match(people(db), spoken), takers(db, viewer)
+    named, allowed = meant(db, viewer, spoken), takers(db, viewer)
     if named and may_give(db, viewer, named):
         return named
     if directs(viewer):

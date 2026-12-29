@@ -2315,6 +2315,17 @@ def test_the_bot_asks_who_does_a_subticket_nobody_was_named_for(dividing):
     assert [row["status"] for row in subtickets(dividing)].count("assigned") == 2
 
 
+def test_a_shared_name_is_shown_as_the_one_in_the_leads_own_team(dividing):
+    lata = store.match(store.people(dividing.db), "Lata")["id"]
+    store.add_person(dividing.db, "Ravi Rao", reports_to=lata), store.add_person(dividing.db, "Ravi Sen", reports_to=1)
+    dividing.next = bot.tk.Divided("", [part("Test the FIFO", "Ravi")], [])
+    dividing.db.execute("UPDATE people SET role = 'admin' WHERE id = ?", (lata,))
+    card = say_who(dividing)
+    assert "👤 Ravi Rao (nothing open)" in card.text
+    dividing.tap("Send 1 subticket", card, LATA)
+    assert store.person(dividing.db, subtickets(dividing)[0]["owner_id"])["name"] == "Ravi Rao"
+
+
 def test_a_line_that_fits_no_subticket_is_shown_before_sending(dividing):
     dividing.next = dividing.next._replace(unclear=["The chamber is booked on Monday morning."])
     assert "⚠️ In none of the subtickets: The chamber is booked on Monday morning." in say_who(dividing).text

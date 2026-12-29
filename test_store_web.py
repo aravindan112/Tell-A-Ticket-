@@ -840,6 +840,36 @@ def tree(office):
     return office
 
 
+@pytest.fixture
+def two_ravis(tree):
+    """One in Jaya's team, one in Tara's."""
+    for name, boss in (("Ravi Rao", "Jaya"), ("Ravi Sen", "Tara")):
+        store.add_person(tree, name, reports_to=who(tree, boss)["id"])
+    return tree
+
+
+@pytest.mark.parametrize(
+    "speaker, spoken, name",
+    [("Jaya", "Ravi", "Ravi Rao"), ("Tara", "Ravi", "Ravi Sen"), ("Hema", "Ravi", None), ("Mohan", "Ravi", None),
+     ("Jaya", "Ravi Sen", "Ravi Sen"), ("Jaya", "Ravi and Chandra", None), ("Jaya", "Chandra", "Chandra"), ("Jaya", None, None)],
+)  # fmt: skip
+def test_a_name_two_people_have_is_the_one_in_the_admins_own_team(two_ravis, speaker, spoken, name):
+    found = store.meant(two_ravis, who(two_ravis, speaker), spoken)
+    assert (found and found["name"]) == name
+
+
+def test_a_shared_name_reaches_the_admins_own_engineer_in_every_way(two_ravis):
+    db, jaya = two_ravis, who(two_ravis, "Jaya")
+    assert store.owner_for(db, jaya, "Ravi")["name"] == "Ravi Rao" and store.owner_for(db, jaya, "Ravi Sen") is None
+    main = raise_it(db, "Jaya", "Ben")
+    ticket = store.Ticket.model_validate_json(store.get(db, main)["ticket"])
+    part = store.Part(said="Ravi tests it", ticket=ticket.model_copy(update={"title": "Test it", "owner": "Ravi"}))
+    assert store.person(db, store.add_parts(db, main, [part], jaya["id"])[0]["owner_id"])["name"] == "Ravi Rao"
+    other = raise_it(db, "Jaya", "Ben")
+    store.edit(db, other, ticket.model_copy(update={"owner": "Ravi"}), jaya["id"], "it is for Ravi")
+    assert store.person(db, store.get(db, other)["owner_id"])["name"] == "Ravi Rao"
+
+
 def rings(db, name):
     """The news waiting for someone: True where their phone rings."""
     return [not row["silent"] for row in db.execute("SELECT silent FROM outbox WHERE person_id = ? AND read_at IS NULL ORDER BY id", (who(db, name)["id"],))]
