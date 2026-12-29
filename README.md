@@ -36,7 +36,7 @@ Speech recognition and ticket writing run on the team's own PC. No cloud AI is u
 | | Sees | Can give tickets to |
 |---|---|---|
 | **Super admin** | Everything, and manages the team | Anyone |
-| **Admin** | The whole board; changes only their own team's tickets | Their own team |
+| **Admin** | Their own team's tickets first, and the whole board; changes only what they raised or were given | Their own team |
 | **Project manager** | Only the tickets they raised, and how far they are | The admin they choose |
 | **Engineer** | Only their own tickets | Themselves |
 

@@ -760,22 +760,38 @@ def rings(db, name):
     return [not row["silent"] for row in db.execute("SELECT silent FROM outbox WHERE person_id = ? AND read_at IS NULL ORDER BY id", (who(db, name)["id"],))]
 
 
-def test_an_admin_reads_the_whole_board_and_changes_only_the_work_of_their_own_people(tree):
-    bens, chandras = raise_it(tree, "Hema", "Ben"), raise_it(tree, "Hema", "Chandra")
+def test_an_admin_reads_the_whole_board_and_changes_only_what_they_raised_or_were_given(tree):
+    bens, chandras, own, heads = raise_it(tree, "Jaya", "Ben"), raise_it(tree, "Hema", "Chandra"), raise_it(tree, "Ben"), raise_it(tree, "Hema", "Ben")
     seen, jaya = board(tree, "Jaya"), browser(tree, "Jaya")
-    assert {n: (t["runs"], t["mine"]) for n, t in seen.items()} == {bens: (True, False), chandras: (False, False)}
+    assert {n: (t["runs"], t["mine"]) for n, t in seen.items()} == {bens: (True, True), chandras: (False, False), own: (False, True), heads: (False, True)}
     page = jaya.get(f"/api/ticket/{chandras}").json()
     assert not page["may_edit"] and not page["may_split"] and not page["may_write"]
     assert give(tree, "Jaya", chandras, "Ben") == 403 and move(tree, "Jaya", chandras, "done").status_code == 403
     raise_it(tree, "Jaya", "Ben", parent=chandras, expect=403), raise_it(tree, "Jaya", "Chandra", expect=409)
     assert give(tree, "Jaya", bens, "Chitra") == 200 and rings(tree, "Tara") == [], "looking is not hearing about it"
-    for path in ("/api/team", "/api/programs"):
-        assert jaya.get(path).status_code == 403
+    for ticket_id in (own, heads):  # their team's work, but somebody else arranged it
+        page = jaya.get(f"/api/ticket/{ticket_id}").json()
+        assert page["may_write"] and not page["may_edit"] and not page["may_split"]
+        assert give(tree, "Jaya", ticket_id, "Chitra") == 403 and {move(tree, "Jaya", ticket_id, status).status_code for status in ("in_progress", "done", "cancelled")} == {403}
+        raise_it(tree, "Jaya", "Ben", parent=ticket_id, expect=403)
+        assert jaya.post(f"/api/ticket/{ticket_id}/comment", json={"text": "How far is this?"}).status_code == 200
+    assert give(tree, "Hema", heads, "Jaya") == 200 and give(tree, "Jaya", heads, "Chitra") == 200, "given to them, so theirs to hand out"
+    assert move(tree, "Jaya", heads, "blocked").status_code == 200, "and it stays theirs to arrange"
+    assert give(tree, "Hema", heads, "Chandra") == 200 and give(tree, "Jaya", heads, "Ben") == 403, "until it goes to another team"
+    assert jaya.get("/api/team").status_code == 403
+
+
+def test_an_admin_names_programs_and_the_others_do_not(tree):
+    raise_it(tree, "Hema", "Chandra")
+    for name, allowed in (("Hema", 200), ("Jaya", 200), ("Mohan", 403), ("Ben", 403)):
+        page = browser(tree, name)
+        assert page.get("/api/programs").status_code == allowed and page.post("/api/programs", json={"name": f"Vega {name}"}).status_code == allowed
+        assert page.put("/api/programs", json={"old": "K7", "name": "K7"}).status_code in ((200, 409) if allowed == 200 else (403,))
 
 
 def test_a_super_admin_can_show_an_admin_only_their_own_team(tree):
     assert change(tree, "Jaya", reads="own").status_code == change(tree, "Tara", reads="own").status_code == 200
-    bens, chandras, own = raise_it(tree, "Hema", "Ben"), raise_it(tree, "Hema", "Chandra"), raise_it(tree, "Chitra")
+    bens, chandras, own = raise_it(tree, "Jaya", "Ben"), raise_it(tree, "Hema", "Chandra"), raise_it(tree, "Chitra")
     main = raise_it(tree, "Hema", "Lata")
     part = raise_it(tree, "Hema", "Chitra", parent=main)
     assert set(board(tree, "Jaya")) == {bens, own, part} and set(board(tree, "Tara")) == {chandras}
@@ -784,10 +800,10 @@ def test_a_super_admin_can_show_an_admin_only_their_own_team(tree):
     for path in (f"/api/ticket/{chandras}", f"/api/ticket/{main}"):
         assert jaya.get(path).status_code == 404
     assert "Chandra" not in jaya.get("/api/board").text and "Lata" not in jaya.get("/api/board").text
-    assert jaya.get("/export.csv").text.count("\n") == 4 and jaya.get("/api/team").status_code == jaya.get("/api/programs").status_code == 403
+    assert jaya.get("/export.csv").text.count("\n") == 4 and jaya.get("/api/team").status_code == 403
     assert give(tree, "Jaya", bens, "Chitra") == 200 and give(tree, "Jaya", bens, "Chandra") == 409 and give(tree, "Jaya", bens, "Hema") == 409
     assert give(tree, "Jaya", chandras, "Ben") == 404 and move(tree, "Jaya", chandras, "done").status_code == 404
-    assert move(tree, "Jaya", bens, "in_progress").status_code == 200 and move(tree, "Jaya", own, "blocked").status_code == 200
+    assert move(tree, "Jaya", bens, "in_progress").status_code == 200 and move(tree, "Jaya", own, "blocked").status_code == 403
     raise_it(tree, "Jaya", "Ben", parent=bens), raise_it(tree, "Jaya", "Ben", parent=main, expect=404), raise_it(tree, "Jaya", "Chandra", expect=409)
     assert {p["name"] for p in jaya.get("/api/board").json()["people"] if p["id"] in jaya.get("/api/board").json()["me"]["gives"]} == {"Jaya", "Ben", "Chitra"}
 
@@ -834,7 +850,7 @@ def test_cancelling_a_divided_ticket_tells_its_admin_once(tree):
 
 
 def test_the_tree_has_no_circles_and_nobody_is_left_without_an_admin(tree):
-    theirs = lambda name: [ticket for ticket in board(tree, name).values() if ticket["runs"]]
+    theirs = lambda name: [ticket for ticket in board(tree, name).values() if ticket["mine"]]
     assert change(tree, "Tara", reports_to="Jaya").status_code == 200  # an admin below an admin
     raise_it(tree, "Hema", "Chandra")
     assert len(theirs("Jaya")) == len(theirs("Tara")) == 1
@@ -956,7 +972,7 @@ def test_a_program_is_known_before_it_has_a_ticket(office):
     assert program(office, "Lata", "POST", name="Garuda") == {"GARUDA": 0, "VEGA": 0} and program(office, "Lata", old="Garuda", name="Vega", join=True) == {"VEGA": 0}
     for name in ("Mohan", "Ben"):
         for method, body in (("GET", {}), ("POST", {"name": "Nova"}), ("PUT", {"old": "Vega", "name": "Nova"})):
-            assert "super admin" in program(office, name, method, expect=403, **body)
+            assert "Only an admin" in program(office, name, method, expect=403, **body)
     assert store.words(office).projects == ["Vega"]
 
 

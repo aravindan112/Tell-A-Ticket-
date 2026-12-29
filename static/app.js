@@ -153,12 +153,13 @@ function place() {
 }
 
 const reader = () => data.me.role === "manager";
-/** What they raised, do or passed on, with its subtickets. */
+const lead = () => data.me.role === "admin";
+/** What they raised, do or passed on, with its subtickets. For an admin also what their team does. */
 const own = (ticket) => ticket.mine;
-/** Admins start with their own tickets and can switch to all they may see. The others have no switch. */
-const inView = () => (data.me.wide && !place().all ? everyTicket().filter(own) : everyTicket());
+/** Admins start with these and can switch to the whole board. The others have no switch. */
+const inView = () => (data.me.reads_all && !place().all ? everyTicket().filter(own) : everyTicket());
 /** For links that lead to somebody else's tickets. */
-const widely = () => (data.me.wide ? { all: "1" } : {});
+const widely = () => (data.me.reads_all ? { all: "1" } : {});
 
 let older = null; // finished or cancelled long ago: not sent with every change, fetched for the pages that look back
 let olderAt = 0;
@@ -217,8 +218,8 @@ function shown() {
 /** Above the filters, for whoever may see more than their own tickets. */
 function viewSwitch() {
   const choice = (all, text) => h("button", { "aria-pressed": String(!!place().all === all), "data-id": `all-${all}`, onclick: () => setFilter({ all: all ? "1" : "", owner: "" }) }, text);
-  return data.me.wide && h(".switch", h(".pick", { role: "group", "aria-label": "Whose tickets" }, choice(false, reader() ? "My requests" : "Mine"), choice(true, data.me.reads_all ? "Everyone's" : "My team's")),
-    h("span.small.soft", !place().all ? (reader() ? "What you raised" : "What you raised, do or passed on") : `Yours are marked.${reader() ? " The others are to read only." : ""}`));
+  return data.me.reads_all && h(".switch", h(".pick", { role: "group", "aria-label": "Whose tickets" }, choice(false, reader() ? "My requests" : lead() ? "My team's" : "Mine"), choice(true, "Everyone's")),
+    h("span.small.soft", !place().all ? (reader() ? "What you raised" : lead() ? "Your own and your team's tickets" : "What you raised, do or passed on") : `${lead() ? "Your team's" : "Yours"} are marked.${data.me.super ? "" : " The others are to look at only."}`));
 }
 
 /** `log`: for the Finished page, where dates and priorities no longer matter but when it was does. */
@@ -373,7 +374,7 @@ function handOut(ticket) {
 
 /** What is wrong elsewhere, while they look at their own tickets only. */
 function elsewhere() {
-  const count = data.me.wide && !place().all ? outer(data.tickets.filter((ticket) => isOpen(ticket) && !own(ticket) && (isLate(ticket) || ticket.status === "blocked" || !ticket.owner))).length : 0;
+  const count = data.me.reads_all && !place().all ? outer(data.tickets.filter((ticket) => isOpen(ticket) && !own(ticket) && (isLate(ticket) || ticket.status === "blocked" || !ticket.owner))).length : 0;
   return count > 0 && h("button.more", { "data-id": "elsewhere", onclick: () => setFilter({ all: "1" }) }, `${plural(count, "other ticket")} ${count === 1 ? "is" : "are"} late, blocked or without an owner`);
 }
 
@@ -389,7 +390,7 @@ function everything() {
         part("Ready to close", finish.map((ticket) => h(".closing", ticketLine(ticket), closing(ticket))), "ready"),
         part("To hand out", [...give.slice(0, 6).map(handOut), give.length > 6 && h("a.small", { href: "#/list?all=1&owner=none" }, `and ${give.length - 6} more`)].filter(Boolean)), part("Needs attention", urgent.map(ticketLine)), part("On my desk", desk.map(ticketLine)),
         !finish.length && !give.length && !urgent.length && !desk.length && h("p.soft", "Nothing is late, blocked or waiting for you."), elsewhere()), trend(all, 5)),
-      h(".stack", box("Workload", 3, h("a.small", { href: "#/people" }, data.me.reads_all ? "Everyone" : "My team"), workloadRows(busiest().filter((someone) => !data.me.directs || data.me.gives.includes(someone.id)).slice(0, 6)), legend()), corner(data.tickets.filter((ticket) => !ticket.parent))))];
+      h(".stack", box("Workload", 3, h("a.small", { href: "#/people" }, data.me.reads_all ? "Everyone" : "All of them"), workloadRows(busiest().filter((someone) => !data.me.directs || data.me.gives.includes(someone.id)).slice(0, 6)), legend()), corner(data.tickets.filter((ticket) => !ticket.parent))))];
 }
 
 let tab = "programs"; // which of the three is open in the corner
@@ -463,13 +464,13 @@ function programs(all) {
     const mine = live.filter((ticket) => ticket.project === code), open = mine.filter(isOpen).sort(byUrgency), total = mine.length + (data.older[code] || 0);
     return { code, open, done: total - open.length, all: total, first: `${open[0]?.priority || "P9"}${code}`, over: !open.length && mine.every((ticket) => daysSince(ticket.done) >= QUIET) };
   }).sort((a, b) => a.first.localeCompare(b.first)), over = rows.filter((row) => row.over).length;
-  const edit = data.me.super && h("button.btn", { "data-id": "programs", onclick: () => openPrograms() }, icon("edit"), "Add or rename");
+  const edit = data.me.directs && h("button.btn", { "data-id": "programs", onclick: () => openPrograms() }, icon("edit"), "Add or rename");
   if (!rows.length) return [h("p.soft", "No program has a ticket yet."), h(".row.last", edit)];
   return [h(".programs", rows.filter((row) => !row.over).map(({ code, open, done, all }) => {
     const critical = open.filter((ticket) => ticket.priority === "P0").length;
     return h("button.program", { onclick: () => go("board", { project: code, ...widely() }) }, h("b", code), h("span.small.soft", open.length ? `${open.length} open` : "All finished", critical > 0 && h("span.chip.late", `, ${critical} critical`)),
       h("span.meter", { "aria-hidden": "true" }, h("i", { style: { width: `${(100 * done) / all}%` } })), h("span.small.soft", `${done} of ${all} done`));
-  })), h(".row.last", edit, over > 0 && h("a.small", { href: `#/finished${data.me.wide ? "?all=1" : ""}` }, plural(over, "finished program")))];
+  })), h(".row.last", edit, over > 0 && h("a.small", { href: `#/finished${data.me.reads_all ? "?all=1" : ""}` }, plural(over, "finished program")))];
 }
 
 /** For an admin: add a program before it has a ticket, or give one another name. The server answers with the new list. */
@@ -543,7 +544,7 @@ function card(ticket, n) {
 /** An engineer put it on their own list. */
 const selfMark = (ticket) => ticket.self && h("span.chip", { "data-tip": `${nameOf(ticket.owner)} added this to their own list.\nIt didn't come through an admin or a project manager.` }, "Self-added");
 /** Marks their own, wherever everyone's tickets are on show. */
-const yours = (ticket) => data.me.wide && place().all && own(ticket) && h("span.chip.own", "Yours");
+const yours = (ticket) => data.me.reads_all && place().all && own(ticket) && h("span.chip.own", lead() ? "My team" : "Yours");
 
 /** Enter and Space, for things that work as a button but aren't one. */
 const press = (act) => (event) => ["Enter", " "].includes(event.key) && (event.preventDefault(), act());
@@ -835,7 +836,7 @@ function team() {
         h("td.wide", bossSelect(someone, changed(someone, "reports_to", () => (someone.reports_to ? `reports to ${crew.people.find((one) => one.id === someone.reports_to).name}` : "reports to nobody")))),
         h("td", someone.joined ? h("span.chip.done", icon("check"), "Connected") : h("span.soft", "Not joined yet")),
         h("td", h("button.btn", { onclick: () => openPerson(someone) }, icon("edit"), "Edit"))))))),
-    h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "A super admin sees and changes everything, and manages this page. An admin sees the whole board, and hands out and changes the work of everyone who reports to them. A project manager raises main tickets and sees how they are going; these go to whom they report to, unless they choose another admin. An engineer sees only their own tickets, and can add one for themselves when somebody gives them work directly. Under “Also called”, list nicknames and the ways a name gets misheard.")];
+    h("p.small.soft", { style: { "margin-top": "12px", "max-width": "72ch" } }, "A super admin sees and changes everything, and manages this page. An admin sees the whole board, gives work to everyone who reports to them, and changes the tickets they raised or were given. They can also rename programs and change when the bot sends its messages. A project manager raises main tickets and sees how they are going; these go to whom they report to, unless they choose another admin. An engineer sees only their own tickets, and can add one for themselves when somebody gives them work directly. Under “Also called”, list nicknames and the ways a name gets misheard.")];
 }
 
 /** Saves a menu in the list as soon as it is changed, and puts it back if the server says no. */
@@ -936,6 +937,7 @@ async function openTicket(id) {
     h("h1", ticket.title),
     h(".steps", { role: "group", "aria-label": "Status" }, steps.map((status) => h("button", { "aria-pressed": String(ticket.status === status), disabled: ticket.status !== status && !mayMove(ticket, status), style: { "--tone": TONES[status] },
       onclick: () => ticket.status !== status && changeStatus(local, status).then(refreshPanel) }, LABELS[status])))),
+    data.me.directs && ticket.may_write && !ticket.may_edit && h("p.small.soft", `${nameOf(ticket.requester)} raised this, so you can look and write a message, but not change it.`),
     ready(ticket) && h("p.note.good", "Every subticket is done.", mayMove(ticket, "done") ? " Have a look, then move it to Done." : ""),
     ticket.status === "blocked" && h("p.note", ticket.reason ? `Waiting on: ${ticket.reason}` : "Blocked. No reason given yet."),
     ticket.undelivered && h("p.note", ticket.undelivered === "blocked" ? `Telegram refused this message, most likely because ${nameOf(ticket.owner)} has blocked the bot. Please tell them yourself.`
@@ -1151,11 +1153,11 @@ const VIEWS = {
   people: ["Workload", people, "Load"], calendar: ["Calendar", calendar, "Dates"], team: ["Team", team, "Team"],
 };
 
-const mayOpen = (view) => (view === "team" ? data.me.super : view === "people" ? data.me.wide : view === "list" ? data.me.raises : true);
+const mayOpen = (view) => (view === "team" ? data.me.super : view === "people" ? data.me.reads_all || data.me.directs : view === "list" ? data.me.raises : true);
 const viewName = (view, short) => (view === "overview" && !data.me.raises ? (short ? "Work" : "My work") : VIEWS[view][short ? 2 : 0]);
 
 function sideBar(view) {
-  const open = outer(data.tickets.filter((ticket) => isOpen(ticket) && (!data.me.wide || place().all || own(ticket)))).length;
+  const open = outer(data.tickets.filter((ticket) => isOpen(ticket) && (!data.me.reads_all || place().all || own(ticket)))).length;
   const waiting = data.asking > 0 && h("span.chip.count.num", { "data-tip": "Waiting for approval" }, String(data.asking));
   $("side").replaceChildren(...[
     h(".brand", h("img", { src: "/static/icon.svg", alt: "" }), h("span", COMPANY, h("small", "Work board"))),
@@ -1184,7 +1186,7 @@ function hits(q) {
     ...(words.length ? data.projects.filter(fits).slice(0, 3).map((code) => ({ open: () => go("board", { project: code, ...all }), show: [icon("layers"), h("span.grow", code), h("span.small.soft", "Program")] })) : []),
     ...(words.length && data.me.raises ? data.people.filter((someone) => someone.active && fits(someone.name)).slice(0, 4).map((someone) => ({ open: () => go("board", { owner: someone.id, ...all }), show: [face(someone.id), h("span.grow", someone.name), h("span.small.soft", "Their tickets")] })) : []),
     ...pages().filter((key) => fits(viewName(key))).map((key) => ({ open: () => go(key), show: [icon(key), h("span.grow", viewName(key)), h("span.small.soft", "Page")] })),
-    ...(data.me.super && fits("Programs, add or rename") ? [{ open: () => openPrograms(), show: [icon("layers"), h("span.grow", "Programs"), h("span.small.soft", "Add or rename")] }] : []),
+    ...(data.me.directs && fits("Programs, add or rename") ? [{ open: () => openPrograms(), show: [icon("layers"), h("span.grow", "Programs"), h("span.small.soft", "Add or rename")] }] : []),
     ...(fits("New ticket") ? [{ open: () => openForm(), show: [icon("plus"), h("span.grow", "New ticket"), h("kbd", "C")] }] : []),
   ];
 }

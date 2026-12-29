@@ -2230,7 +2230,8 @@ def test_someone_who_joins_later_is_not_greeted_for_this_morning(day):
 
 def test_only_an_admin_changes_the_times(day):
     day.command("/reminders morning 8:00")
-    assert "Only a super admin" in day.last(MEERA).text and daily.time_of(day.db, "morning").hour == 9
+    assert "Only an admin" in day.last(MEERA).text and daily.time_of(day.db, "morning").hour == 9
+    day.db.execute("UPDATE people SET role = 'admin' WHERE telegram_id = ?", (LEAD,))
     day.command("/reminders morning 8:00", who=LEAD)
     assert "Morning, each person's most important tickets: 08:00" in day.last(LEAD).text
     day.command("/reminders sometimes", who=LEAD)
@@ -2502,7 +2503,7 @@ def test_an_admin_can_say_it_too_but_a_note_with_more_in_it_stays_a_new_ticket(t
 def test_a_project_manager_does_not_move_someone_elses_work(two):
     two.db.execute("UPDATE people SET role = 'manager' WHERE name = 'Lead'")
     two.says("Ticket 1 is done.", who=LEAD)
-    assert two.status() == ["assigned", "assigned"] and "only the person who does it, or an admin" in two.last(LEAD).text
+    assert two.status() == ["assigned", "assigned"] and "only the person who does it, or the admin who handed it out" in two.last(LEAD).text
 
 
 def test_done_said_by_someone_else_is_a_comment(two):

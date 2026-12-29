@@ -73,12 +73,12 @@ SENDING = asyncio.Lock()  # whoever sends, moves or removes a card holds this, s
 
 def help_text(me: sqlite3.Row) -> str:
     if store.directs(me):
-        when = ", and /reminders when I send messages by myself" if store.full(me) else ". You give work to your own team, and hear when one of them is blocked"
+        when = "" if store.full(me) else " You give work to your own team, and hear when one of them is blocked."
         return (
             "Send me a voice note about one task and I'll turn it into a ticket. Say who should do it, for which program, how "
             "urgent it is and when it's due. If something is missing or wrong, just say it with the ticket's number: “ATLAS-19, high priority, by Friday”. "
             "To divide a ticket, say its number and who does what, or say “make subtickets” "
-            f"in the first note. To move one, tap its new status or say {SAY_FOR_EXAMPLE}. /today shows what to do first, /recap what got done{when}. Everything else, such as cancelling a ticket, is on the /dashboard."
+            f"in the first note. To move one, tap its new status or say {SAY_FOR_EXAMPLE}. /today shows what to do first, /recap what got done, and /reminders when I send messages by myself.{when} Everything else, such as cancelling a ticket, is on the /dashboard."
         )
     if me["role"] == "manager":
         return (
@@ -810,8 +810,8 @@ async def on_command(update: Update, context: Context) -> None:
             await say(context, me["telegram_id"], "The recap is for admins and project managers. /today shows your own tickets.")
         elif not await send_daily(context, me, "recap", by_itself=False):
             await say(context, me["telegram_id"], "There are no tickets yet.")
-    elif not store.full(me):
-        await say(context, me["telegram_id"], "Only a super admin can change when I send messages.")
+    elif not store.directs(me):
+        await say(context, me["telegram_id"], "Only an admin can change when I send messages.")
     else:
         today = datetime.now(tk.IST).date()
         clear = not words.strip() or daily.change(db, words, today)
@@ -1361,7 +1361,7 @@ async def moved(context: Context, me: sqlite3.Row, row: sqlite3.Row | None, purp
     for one, move in plan:
         label = store.LABELS[move.status]
         if not store.may_move(db, me, one, move.status):
-            refused.append(f"{store.number(one)}: only the person who does it, or an admin, can move it.")
+            refused.append(f"{store.number(one)}: only the person who does it, or the admin who handed it out, can move it.")
         elif not one["owner_id"]:
             refused.append(f"{store.number(one)}: choose who should do it first.")
         else:

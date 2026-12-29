@@ -30,7 +30,7 @@ The details behind the [README](../README.md).
 
 **Set someone's level.** On the Team page, choose it next to their name. It works at once, and you can change it back the same way.
 
-**Build the team tree.** Next to the level, choose who each person **reports to**. An admin then hands out and changes the work of everyone below them, and can only look at the rest. A project manager's tickets go to whom they report to, unless they choose another admin. Under **Edit**, a super admin can also show an admin only their own team, or a project manager the whole board.
+**Build the team tree.** Next to the level, choose who each person **reports to**. An admin then gives work to everyone below them and starts on that team's tickets. They change what they raised or were given to hand out, and can only look at the rest. A project manager's tickets go to whom they report to, unless they choose another admin. Under **Edit**, a super admin can also show an admin only their own team, or a project manager the whole board.
 
 **Someone lost their phone.** Open that person on the Team page and tap **Disconnect phone**. The old phone and browser stop working at once.
 
@@ -73,7 +73,7 @@ The order is: late, due today, P0, blocked, in progress, new, and the rest by pr
 
 ![The messages a super admin, an admin, a project manager and an engineer get](images/telegram.png)
 
-`/today` and `/recap` give the same at any time. A super admin sees and changes the times with `/reminders`:
+`/today` and `/recap` give the same at any time. An admin sees and changes the times with `/reminders`. They are the same for everyone:
 
 ```
 /reminders morning 9:30
@@ -87,11 +87,11 @@ The order is: late, due today, P0, blocked, in progress, new, and the rest by pr
 | | Sees | Raises tickets | Gives them to |
 |---|---|---|---|
 | **Super admin** | Everything, and manages the team | Yes, and splits them into subtickets | Anyone |
-| **Admin** | The whole board; changes only their own team's tickets | Yes, and splits them into subtickets | Their own team |
+| **Admin** | Their own team's tickets first, and the whole board. Changes only what they raised or were given, with its subtickets | Yes, and splits them into subtickets | Their own team |
 | **Project manager** | Their own tickets, with every subticket | Yes, main tickets | The admin they choose |
 | **Engineer** | Their own tickets | Only for work somebody gave them directly | Themselves |
 
-Only the person who does a ticket, their admin or a super admin can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else, and once others work on subtickets of it, only an admin can cancel it or change its program. The people on a ticket, their admin and super admins can comment on it and add files. Admins start with **Mine**, what they raised, do or passed on, and switch to **Everyone's** with one tap. **To hand out** lists what still needs a person, with a menu that names whoever is free first. Only super admins see the Team page, change anyone's level, and add or rename programs. If a project manager names someone in a voice note, that name goes along as a suggestion.
+Only the person who does a ticket, the admin who raised it or handed it out, or a super admin can start, block or finish it. Whoever raised it can change or cancel it, or put a finished one back. An engineer's own ticket is out of their hands once an admin gives it to someone else, and once others work on subtickets of it, only an admin can cancel it or change its program. The people on a ticket, their admin and super admins can comment on it and add files. Admins start with **My team's** and super admins with **Mine**, what they raised, do or passed on. Both switch to **Everyone's** with one tap. An admin can look at a ticket that somebody else gave to their engineer and write on it, but not change it. **To hand out** lists what still needs a person, with a menu that names whoever is free first. Admins can also add or rename programs. Only super admins see the Team page and change anyone's level. If a project manager names someone in a voice note, that name goes along as a suggestion.
 
 These rules are checked on the server for every request, and a test tries every page of the server as each level and as a stranger.
 

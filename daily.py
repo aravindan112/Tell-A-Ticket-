@@ -92,7 +92,7 @@ def schedule(db: sqlite3.Connection, today: date) -> str:
     lines = [f"{says[kind]}: {f'{at:%H:%M}' if (at := time_of(db, kind)) else 'off'}" for kind in KINDS]
     off = [f"{day:%a} {day.day} {day:%b}" for text in sorted(holidays(db)) if (day := date.fromisoformat(text)) >= today]
     days = ", ".join(day.capitalize() for day in workdays(db)) or "none"
-    return "\n".join(["⏰ Messages I send by myself", *lines, "A ticket you wrote but didn't send: after 30 minutes, and with the evening message", f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", "", USAGE])
+    return "\n".join(["⏰ Messages I send by myself, the same for everyone", *lines, "A ticket you wrote but didn't send: after 30 minutes, and with the evening message", f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", "", USAGE])
 
 
 def change(db: sqlite3.Connection, words: str, today: date) -> bool:

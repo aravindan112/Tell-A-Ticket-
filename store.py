@@ -916,7 +916,7 @@ def edit(db: sqlite3.Connection, ticket_id: int, after: Ticket, by: int, said: s
 # --- who may do what --------------------------------------------------------
 # Four levels, and a tree: everyone can report to an admin or a super admin.
 #   super admin      sees and does everything, and manages the team
-#   admin            the same for their own tickets and those of everyone below them in the tree. Can read all others
+#   admin            hears about everything their team does, and decides about what they raised or were given to hand out. Can read all others
 #   project manager  raises main tickets, which go to the admin they choose, and reads how their subtickets are doing
 #   engineer         sees and works on their own tickets, and can add one for themselves when somebody gives them work directly
 
@@ -969,9 +969,18 @@ def may_read(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> b
     return bool(db.execute(f"SELECT 1 FROM tickets WHERE id = ? AND {sees(viewer, reading=True)}", (row["id"],)).fetchone())
 
 
+def decides(viewer: sqlite3.Row) -> str:
+    """The tickets that are theirs to change, split and hand out, as a condition: all for a super admin. For an admin what they raised,
+    were given or handed on, with its subtickets. The rest of their team's work was arranged by somebody else, so they only look at it."""
+    if viewer["role"] != "admin":
+        return "1" if full(viewer) else "0"
+    me = viewer["id"]
+    theirs = f"({sees(viewer)} AND (requester_id = {me:d} OR owner_id = {me:d} OR id IN (SELECT ticket_id FROM history WHERE kind = 'assigned' AND person_id = {me:d})))"
+    return f"({theirs} OR parent_id IN (SELECT id FROM tickets WHERE {theirs}))"
+
+
 def runs(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:
-    """Everything about this ticket is theirs to decide: any for a super admin, those of their own people for an admin."""
-    return full(viewer) or directs(viewer) and may_see(db, viewer, row)
+    return bool(db.execute(f"SELECT 1 FROM tickets WHERE id = ? AND {decides(viewer)}", (row["id"],)).fetchone())
 
 
 def may_edit(db: sqlite3.Connection, viewer: sqlite3.Row, row: sqlite3.Row) -> bool:

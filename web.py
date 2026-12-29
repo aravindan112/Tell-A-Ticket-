@@ -217,6 +217,12 @@ def super_admin(viewer=Depends(signed_in)):
     return viewer
 
 
+def admin(viewer=Depends(signed_in)):
+    if not store.directs(viewer):
+        raise HTTPException(403, "Only an admin can do that.")
+    return viewer
+
+
 SIGN_IN = "Send /dashboard to the bot in Telegram and open the link it gives you."
 
 
@@ -332,17 +338,15 @@ def _cards(db, viewer, rows: list) -> list[dict]:
 
 
 def _own(db, viewer) -> set[int]:
-    """What they raised, do or passed on. The rest of what an admin sees is one tap away."""
-    me = viewer["id"]
+    """What they raised, do or passed on, for an admin also what their team does. The rest of what they see is one tap away."""
+    me, team = viewer["id"], store.sees(viewer) if viewer["role"] == "admin" else "0"
     return {row[0] for row in db.execute(
-        "SELECT id FROM tickets WHERE owner_id = ? OR requester_id = ? UNION SELECT ticket_id FROM history WHERE kind = 'assigned' AND person_id = ?", (me, me, me))}  # fmt: skip
+        f"SELECT id FROM tickets WHERE owner_id = ? OR requester_id = ? OR {team} UNION SELECT ticket_id FROM history WHERE kind = 'assigned' AND person_id = ?", (me, me, me))}  # fmt: skip
 
 
 def _run_by(db, viewer) -> set[int] | None:
     """The tickets they decide about. None: all of them."""
-    if store.full(viewer):
-        return None
-    return {row[0] for row in db.execute(f"SELECT id FROM tickets WHERE {store.sees(viewer)}")} if store.directs(viewer) else set()
+    return None if store.full(viewer) else {row[0] for row in db.execute(f"SELECT id FROM tickets WHERE {store.decides(viewer)}")}
 
 
 def _card(row) -> dict:
@@ -417,7 +421,7 @@ def _everything(db, viewer, version: str) -> dict:
         "build": BUILD,
         "me": {"id": viewer["id"], "name": viewer["name"], "role": viewer["role"], "super": store.full(viewer), "directs": store.directs(viewer), "raises": raises, "gives": sorted(gives),
                "sends_to": usual["id"] if (usual := store.owner_for(db, viewer, None)) else None,  # who gets a new ticket unless they choose someone else
-               "reads_all": reads_all, "wide": reads_all or store.directs(viewer),  # wide: there is more to see than their own
+               "reads_all": reads_all,
                "scope": hash((reads_all, *(sorted(gives) if store.directs(viewer) and not store.full(viewer) else ())))},
         "today": datetime.now(IST).date(), "first": daily.in_order(db, viewer["id"], datetime.now(IST).date()), "people": team, "tickets": tickets, "recent": _recent(db, viewer, tickets), "news": _news(db, viewer, tickets),
         "older": older, "old_days": OLD_DAYS,
@@ -613,7 +617,7 @@ def add(fields: New, db=Depends(database), viewer=Depends(signed_in)):
 def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(signed_in)):
     row = _find(db, viewer, ticket_id)
     if not store.may_edit(db, viewer, row):
-        raise HTTPException(403, "Only the person who raised this ticket, their admin or a super admin can edit it.")
+        raise HTTPException(403, "Only the person who raised this ticket, the admin it was given to or a super admin can edit it.")
     after, owner = _as_ticket(db, fields)
     before = Ticket.model_validate_json(row["ticket"])
     if (after.title, after.details, (after.project_code or "").upper()) != (before.title, before.details, (before.project_code or "").upper()):
@@ -627,7 +631,7 @@ def change(ticket_id: int, fields: Fields, db=Depends(database), viewer=Depends(
 def move(ticket_id: int, new: Status, db=Depends(database), viewer=Depends(signed_in)):
     row = _find(db, viewer, ticket_id)
     if not store.may_move(db, viewer, row, new.status):
-        raise HTTPException(403, "Only the person who does this ticket, their admin or a super admin can change that. Write them a message instead.")
+        raise HTTPException(403, "Only the person who does this ticket, the admin who handed it out or a super admin can change that. Write them a message instead.")
     if new.reason.strip():
         _for_work(new.reason)
     store.set_status(db, ticket_id, new.status, viewer["id"], new.reason.strip() or None)
@@ -740,7 +744,7 @@ def _decent(*texts: str) -> None:
 
 
 @app.get("/api/programs")
-def programs(db=Depends(database), viewer=Depends(super_admin)):
+def programs(db=Depends(database), viewer=Depends(admin)):
     """Every program, with how many tickets it ever had."""
     used = db.execute("SELECT json_extract(ticket, '$.project_code') FROM tickets WHERE status NOT IN ('draft', 'cancelled') AND ticket != ''")
     tickets = Counter(_code(code) for (code,) in used if code)
@@ -748,14 +752,14 @@ def programs(db=Depends(database), viewer=Depends(super_admin)):
 
 
 @app.post("/api/programs")
-def add_program(program: Program, db=Depends(database), viewer=Depends(super_admin)):
+def add_program(program: Program, db=Depends(database), viewer=Depends(admin)):
     _for_work(program.name)
     store.add_program(db, program.name)
     return programs(db, viewer)
 
 
 @app.put("/api/programs")
-def rename_program(program: Renamed, db=Depends(database), viewer=Depends(super_admin)):
+def rename_program(program: Renamed, db=Depends(database), viewer=Depends(admin)):
     _for_work(program.name)
     store.rename_program(db, program.old, program.name, viewer["id"], program.join)
     return programs(db, viewer)
