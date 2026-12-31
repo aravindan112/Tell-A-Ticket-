@@ -522,6 +522,8 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
         checks.append("The main ticket stays with you, as you named nobody for it." if parts and not t.owner else workload(db, owner, t.due_date))
     if parts and t.priority:
         checks.append(f"The subtickets get the same priority, {daily.LEVELS[t.priority]}, unless it says otherwise below.")
+    if is_draft and t.due_date and (over := store.not_a_deadline(t.due_date, datetime.now(tk.IST).date())):
+        checks.append(f"⚠️ {over}. Say a new day before you send it: “{called(row)}, by Friday”.")
     if undated := [str(n) for n, part in enumerate(parts, 1) if not part.ticket.due_date]:
         nth = (*tk.NTH, "last")[min(int(undated[0]) - 1, len(tk.NTH))]
         checks.append(f"❓ No due date for subticket{'s' * (len(undated) > 1)} {', '.join(undated)}. Just say “the {nth} one by Friday”, or send it as it is.")
@@ -533,7 +535,14 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
     spelled = clip(spelled, 300)
     said = row["source"] if is_draft else pending["said"]
     news = clip(latest(db, row, viewer, history(db, ticket_id)), 600) if not is_draft and moved_on(db, viewer, row) else ""
-    if is_draft and daily.reminded(db, row):
+    asked = daily.asked_about(db, row) if is_draft else None
+    if asked:
+        wrote, last = datetime.fromisoformat(row["created_at"]).date(), daily.kept_till(db, viewer, asked)
+        ago = (datetime.now(tk.IST).date() - wrote).days
+        which = f"ticket for {clip(t.project_code, 40)}" if t.project_code else "ticket"
+        news = (f"This {which} isn't on your list" if own else f"Nobody has this {which}") + f": you wrote it on {store.said_day(wrote)}, {ago} days ago, and never {'added' if own else 'sent'} it."
+        news = f"🗑 {news} After {store.said_day(last)} I delete it."
+    elif is_draft and daily.reminded(db, row):
         news = "⏰ This isn't on your list yet. Add it or cancel it." if own else "⏰ You haven't sent this ticket yet, so nobody has it. Send it or cancel it."
     room = CARD_MOST - size(news) - size(title) - size(about) - size(checks) - size(spelled)
     details = clip(t.details, room - min(size(said), 500) if not parts else 300) if is_draft or not parts else ""
@@ -547,10 +556,12 @@ def draft_card(db: sqlite3.Connection, row: sqlite3.Row, viewer: sqlite3.Row) ->
         text += f"\n\n➕ {count}, not sent yet\n\n{listed}"
     if said:
         text += f"\n<blockquote expandable>{'What I heard' if is_draft else 'Your change'}:\n{esc(said + spelled)}</blockquote>"
+    refuse = "Delete" if asked else "Cancel" if is_draft else "Discard"
     if parts:
-        return text, keyboard(*offered, [(f"Send {count}", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel" if is_draft else "Discard", f"cancel:{ticket_id}")])
+        return text, keyboard(*offered, [(f"Send {count}", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), (refuse, f"cancel:{ticket_id}")])
     if is_draft:
-        return text, keyboard(*offered, [("Add to my list" if own else f"Send to {owner['name']}" if owner else "Confirm", f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), ("Cancel", f"cancel:{ticket_id}")])
+        send = "Add to my list" if own else f"Send to {owner['name']}" if owner else "Give it to someone" if asked else "Confirm"
+        return text, keyboard(*offered, [(send, f"confirm:{ticket_id}")], [("Edit", f"edit:{ticket_id}"), (refuse, f"cancel:{ticket_id}")])
     return text, keyboard([("Save changes", f"confirm:{ticket_id}")], [("Edit more", f"edit:{ticket_id}"), ("Discard", f"cancel:{ticket_id}")])
 
 
@@ -884,6 +895,12 @@ async def daily_round(context: Context) -> None:
     db, now = context.bot_data["db"], datetime.now(tk.IST)
     for row in daily.unsent(db, now):  # the next delivery puts it at the bottom of their chat
         store.tell(db, row["requester_id"], row["id"], row["requester_id"], own=True)
+    for row in daily.given_up(db, now):
+        if not WRITING[row["id"]].locked():  # they are changing it right now
+            store.update(db, row["id"], status="cancelled")
+            log.info("Deleted ticket %s, which was never sent", row["id"])
+            async with SENDING:
+                await drop(context, store.person(db, row["requester_id"]), row["id"], f"Ticket {store.number(row)} was never sent, so I deleted it.")
     for kind in daily.due(db, now):
         for person in store.people(db):
             sent = daily.last(db, person["id"], kind)
@@ -2151,12 +2168,13 @@ async def on_draft(query, context: Context, me: sqlite3.Row, row: sqlite3.Row, a
         await show(context, me, row["id"])
         return
     if action == "cancel":
+        old = is_draft and daily.asked_about(db, row)  # before the update, which counts as a change
         store.update(db, row["id"], **({"status": "cancelled"} if is_draft else {"revision": None}))
-        await quietly(query.answer("Cancelled. Your voice note is still in the chat." if is_draft else f"Ticket {store.number(row)} stays as it was."))
+        await quietly(query.answer("Deleted." if old else "Cancelled. Your voice note is still in the chat." if is_draft else f"Ticket {store.number(row)} stays as it was."))
         await clear_question(context, me, row["id"])
         if is_draft:
             async with SENDING:
-                await drop(context, me, row["id"], f"Ticket {store.number(row)} cancelled.")
+                await drop(context, me, row["id"], f"Ticket {store.number(row)} {'deleted' if old else 'cancelled'}.")
         await deliver(context)
         return
 

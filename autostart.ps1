@@ -1,9 +1,11 @@
 # Keeps the ticket bot running: starts it when you sign in to Windows and again within a minute if it ever stops.
+# alive.py looks every three minutes whether it works, and tells the super admins on Telegram if not.
 #   Start or restart:  powershell -ExecutionPolicy Bypass -File autostart.ps1
 #   Stop for good:     powershell -ExecutionPolicy Bypass -File autostart.ps1 -Off
 param([switch]$Off)
 $ErrorActionPreference = 'Stop'
 $name = 'Ticket bot'
+$check = 'Ticket bot alive check'
 
 Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
 # that ends only uvw; the bot it started would carry on
@@ -11,7 +13,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe' AND CommandLine LIKE '%
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 if ($Off) {
-    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+    $name, $check | ForEach-Object { Unregister-ScheduledTask -TaskName $_ -Confirm:$false -ErrorAction SilentlyContinue }
+    Remove-Item "$PSScriptRoot\alive.json" -ErrorAction SilentlyContinue  # or the next start would report the time in between
     "The bot is stopped and won't start by itself any more."
     return
 }
@@ -28,6 +31,11 @@ $settings = New-ScheduledTaskSettingsSet -Priority 4 -MultipleInstances IgnoreNe
 $who = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $name -Action $action -Trigger $signIn, $again -Settings $settings -Principal $who -Force | Out-Null
 Start-ScheduledTask -TaskName $name
+
+$look = New-ScheduledTaskAction -Execute $uvw -Argument 'run --no-sync alive.py' -WorkingDirectory $PSScriptRoot
+$often = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(3) -RepetitionInterval (New-TimeSpan -Minutes 3)
+$settings.ExecutionTimeLimit = 'PT2M'
+Register-ScheduledTask -TaskName $check -Action $look -Trigger $signIn, $often -Settings $settings -Principal $who -Force | Out-Null
 
 foreach ($second in 1..60) {
     Start-Sleep 1

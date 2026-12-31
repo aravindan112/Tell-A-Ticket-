@@ -405,6 +405,76 @@ def test_only_a_ticket_they_saw_and_left_lately_comes_back(db, monkeypatch, wrot
     assert reminders(db, monkeypatch, NOON, 24) == []
 
 
+def looks(db, monkeypatch, start, days):
+    """What happens to Asha's unsent tickets when the bot looks at the clock every hour, and everything it says arrives."""
+    seen = []
+    for step in range(days * 24):
+        now = start + timedelta(hours=step)
+        monkeypatch.setattr(store, "now", lambda: now.isoformat(timespec="seconds"))
+        for row in daily.unsent(db, now):
+            store.tell(db, ASHA, row["id"], ASHA, own=True)
+            seen.append(f"{now:%a} {now.day} asked at {now.hour}")
+        db.execute("UPDATE outbox SET sent_at = ? WHERE sent_at IS NULL", (store.now(),))
+        for row in daily.given_up(db, now):
+            store.update(db, row["id"], status="cancelled")
+            seen.append(f"{now:%a} {now.day} deleted")
+    return seen
+
+
+@pytest.mark.parametrize(
+    "written, off, expected",
+    [
+        (1, "", ["Mon 14 asked at 9", "Thu 17 deleted"]),  # 12 days later is a Sunday
+        (2, "", ["Mon 14 asked at 12", "Thu 17 deleted"]),
+        (4, "", ["Wed 16 asked at 12", "Sat 19 deleted"]),
+        (4, "holiday 17 Dec", ["Wed 16 asked at 12", "Tue 22 deleted"]),  # Friday and Monday are the two working days
+    ],
+)
+def test_a_ticket_nobody_sent_is_asked_about_after_twelve_days_and_deleted_two_working_days_later(db, monkeypatch, wrote, written, off, expected):
+    off and daily.change(db, off, date(2026, 12, 1))
+    start = NOON.replace(day=written)
+    wrote(start)
+    assert looks(db, monkeypatch, start + timedelta(days=9), 14) == expected
+
+
+def test_the_day_they_are_told_is_the_last_one_it_stays(db, monkeypatch, wrote):
+    ticket_id = wrote(NOON.replace(day=1))
+    looks(db, monkeypatch, NOON.replace(day=14, hour=9), 1)
+    asked = daily.asked_about(db, store.get(db, ticket_id))
+    assert daily.kept_till(db, store.person(db, ASHA), asked) == date(2026, 12, 16)
+    db.execute("UPDATE people SET away_from = '2026-12-16', away_to = '2026-12-18' WHERE id = ?", (ASHA,))
+    assert daily.kept_till(db, store.person(db, ASHA), asked) == date(2026, 12, 16)  # still at work today
+    monkeypatch.setattr(store, "now", lambda: "2026-12-21T09:00:00+05:30")
+    assert daily.kept_till(db, store.person(db, ASHA), asked) == date(2026, 12, 22)  # and back from leave
+
+
+def test_a_change_after_the_question_keeps_the_ticket(db, monkeypatch, wrote):
+    ticket_id = wrote(NOON.replace(day=1))
+    assert looks(db, monkeypatch, NOON.replace(day=14, hour=9), 1) == ["Mon 14 asked at 9"]
+    store.update(db, ticket_id, note="{}")  # on the 15th at 8
+    assert not daily.asked_about(db, store.get(db, ticket_id))
+    assert looks(db, monkeypatch, NOON.replace(day=16, hour=9), 10) == ["Wed 16 asked at 17"]  # like any ticket changed the day before
+
+
+@pytest.mark.parametrize("why", ["on leave", "blocked the bot", "not delivered", "never seen", "could not be written"])
+def test_nothing_is_deleted_that_they_were_not_asked_about(db, monkeypatch, wrote, why):
+    ticket_id = wrote(NOON.replace(day=1), shown=why != "never seen")
+    if why == "could not be written":
+        db.execute("UPDATE tickets SET ticket = ''")
+    if why == "on leave":
+        db.execute("UPDATE people SET away_from = '2026-12-10', away_to = '2027-01-10' WHERE id = ?", (ASHA,))
+    if why in ("blocked the bot", "not delivered"):
+        now = NOON.replace(day=14, hour=9)
+        monkeypatch.setattr(store, "now", lambda: now.isoformat(timespec="seconds"))
+        store.tell(db, ASHA, ticket_id, ASHA, own=True)
+        if why == "blocked the bot":
+            db.execute("UPDATE outbox SET sent_at = ?, problem = 'blocked'", (store.now(),))
+        later = now + timedelta(days=7)
+        assert daily.unsent(db, later) == [] == daily.given_up(db, later)
+        return
+    assert looks(db, monkeypatch, NOON.replace(day=13), 14) == []
+
+
 def test_a_ticket_that_was_only_held_up_by_the_network_is_not_called_forgotten(db, monkeypatch, wrote):
     ticket_id = wrote(NOON)
     store.tell(db, ASHA, ticket_id, ASHA, own=True)

@@ -74,6 +74,7 @@ The bot writes by itself three times on a working day, and only to people it has
 | 17:00 | Engineers with anything open that isn't blocked. Admins only for what is started or due | "How far are these?" with **Still on it**, **Blocked** and **Done** for each. Tap, or answer by voice. Not asked if they already said something that day |
 | 18:00 | Super admins (everything), admins (their own team) and project managers (their own tickets) | A recap: finished, blocked, late, started, without an owner, without news for two days, and not started for two days. A project manager also gets a line for each other open request: who has it, how far it is and the parts done, ready to pass on. The last recap of the week also says how many were finished in it, and names them. To know more, ask in the ticket's messages on the dashboard; the engineer gets it in Telegram. A super admin's recap also says when there is no backup from yesterday or today, or the disk is nearly full |
 | 30 minutes later, and at 17:00 | Whoever wrote a ticket and didn't send it | The same ticket again, with its buttons. It stops after the next working day. After that the morning message names it under **Not sent yet**, three at most, for a week or until you send or cancel it |
+| 12 days later, between 9:00 and 18:00 | The same person | The ticket once more: since when nobody has it, for which program, and buttons to give it to someone, change it or delete it. Without an answer it is deleted after two more working days; days on leave don't count. A ticket that was sent is never deleted by itself, even if nobody has it |
 
 The order is: late, due today, P0, blocked, in progress, new, and the rest by priority and due date. A main ticket that waits for its parts is left out. So a new ticket is in the list from the first day, and nobody is reminded of all their tickets at once.
 
@@ -160,6 +161,8 @@ You need a Windows PC that stays on and meets the [minimum requirements](../READ
 
 `powershell -ExecutionPolicy Bypass -File autostart.ps1` makes Windows start the bot when you sign in, with no window, and start it again within a minute if it ever stops or hangs. Run it again to restart the bot, or add `-Off` to stop it for good.
 
+It also starts `alive.py` every three minutes. That looks whether the bot, the dashboard, Telegram, Ollama and the address outside the office answer, and sends a Telegram message when something has stopped, and another when it works again. It goes to the super admins, or only to the names in `ALERTS_TO=` in `.env`. While the PC is off nothing can be sent; the message with the times comes when it is back.
+
 The PC must stay on and signed in; locking the screen is fine. After a restart or a power cut, someone has to sign in to Windows once. Messages sent while it was off are picked up when it starts, for up to 24 hours. A voice note, text or file that the bot was still working on when it stopped is answered after the start, as a reply to that message: it asks you to send it again, and nothing is done a second time by itself. After five such answers, one line covers the rest. Problems and join links are written to `bot.log`.
 
 **Getting the data back from a backup.** For when `tickets.db` is damaged or something went badly wrong. Do this in the bot's folder:
@@ -224,6 +227,7 @@ All of these files are in `.gitignore`.
 | `bot.py` | Telegram messages and buttons |
 | `moves.py` | Understands "12 is done", with plain rules and no AI |
 | `daily.py` | The morning list, the evening question and the recap |
+| `alive.py` | Looks whether the bot still works, and raises the alarm |
 | `guard.py`, `blocked.txt` | What may not get onto the board |
 | `store.py` | People, tickets, history, permissions and unsent messages in SQLite |
 | `web.py` | Dashboard server: sign-in, live updates |

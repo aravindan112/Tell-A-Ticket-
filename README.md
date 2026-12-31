@@ -64,7 +64,7 @@ One person does this once, on that PC:
 4. Copy `people.example.csv` to `people.csv` and list the team, with at least one `super` (super admin).
 5. Run `uv run bot.py`. It prints a personal link for each person, which connects them to the bot.
 
-To keep it running after a restart: `powershell -ExecutionPolicy Bypass -File autostart.ps1`
+To keep it running after a restart, with a Telegram message if it ever stops: `powershell -ExecutionPolicy Bypass -File autostart.ps1`
 
 ## Good to know
 

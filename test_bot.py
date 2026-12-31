@@ -1127,6 +1127,44 @@ def test_two_notes_in_a_row_are_taken_in_order(chat, monkeypatch):
     assert corrected(chat) == ("Check pin 14", "High priority, by Friday") and chat.row(2) is None
 
 
+def test_four_people_speaking_at_once_each_get_their_own_ticket_in_turn(office, monkeypatch):
+    said = {LEAD: "Check the clock", LATA: "Check the fan", MOHAN: "Check the filter", MEERA: "Check the relay"}
+    office.db.execute("UPDATE people SET role = 'manager' WHERE telegram_id = ?", (MEERA,))
+    working, order = [], []
+
+    def works(result):
+        """The graphics card, which must never get two at a time."""
+        working.append(1)
+        time.sleep(.03)
+        assert len(working) == 1
+        working.pop()
+        return result
+
+    def note(who):
+        message = office.note(who)
+        message.voice.get_file.return_value.download_to_memory = AsyncMock(side_effect=lambda out: out.write(said[who].encode()))
+        return message
+
+    def write(source, *_):
+        order.append(source)
+        return works(office.ticket.model_copy(update={"title": source, "details": ""}))
+
+    monkeypatch.setattr(bot.tk, "transcribe", lambda audio, words: works((audio.read().decode(), [], "")))
+    monkeypatch.setattr(bot.tk, "write_ticket", write)
+
+    async def together():
+        monkeypatch.setattr(bot, "MODELS", asyncio.Lock())
+        await asyncio.gather(*(bot.on_voice(NS(effective_message=note(who), effective_user=NS(id=who)), office.context) for who in said))
+
+    before = office.db.execute("SELECT max(id) FROM tickets").fetchone()[0] or 0
+    asyncio.run(together())
+    made = office.db.execute("SELECT source, telegram_id, ticket FROM tickets JOIN people ON people.id = requester_id WHERE tickets.id > ? ORDER BY tickets.id", (before,)).fetchall()
+    assert [(row["telegram_id"], row["source"], json.loads(row["ticket"])["title"]) for row in made] == [(who, words, words) for who, words in said.items()]
+    assert order == list(said.values())  # first come, first served
+    for who, words in said.items():
+        assert words in office.last(who).text and not any(other in text for other in said.values() if other != words for text in office.see(who))
+
+
 # --- a change that is waiting to be saved -----------------------------------
 
 
@@ -2594,7 +2632,7 @@ def test_no_morning_and_no_evening_message_while_away(day):
 def left(chat, ticket_id=2, minutes=40):
     """As if nobody had touched this ticket for a while."""
     before = datetime.now(bot.tk.IST) - timedelta(minutes=minutes)
-    chat.db.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (before.isoformat(timespec="seconds"), ticket_id))
+    chat.db.execute("UPDATE tickets SET created_at = min(created_at, ?1), updated_at = ?1 WHERE id = ?2", (before.isoformat(timespec="seconds"), ticket_id))
 
 
 def test_a_ticket_somebody_forgot_to_send_comes_back_once_with_its_buttons(day):
@@ -2618,6 +2656,55 @@ def test_an_engineer_is_reminded_of_work_they_did_not_put_on_their_list(day):
     day.round("evening"), day.deliver()
     [card] = [entry for entry in day.bot.visible(MEERA) if "Add to my list" in entry.buttons]
     assert first_line(card) == "⏰ This isn't on your list yet. Add it or cancel it."
+
+
+@pytest.fixture
+def nine(monkeypatch):
+    """It is a working day, ten o'clock, whenever the tests run."""
+    real = datetime.now(bot.tk.IST).replace(hour=10, minute=0)
+    monkeypatch.setattr(daily, "is_workday", lambda db, day: True)
+    monkeypatch.setattr(bot, "datetime", type("Clock", (datetime,), {"now": classmethod(lambda cls, zone=None: real)}))
+
+
+def test_a_ticket_nobody_sent_comes_back_with_what_it_is_and_what_can_be_done(day, nine):
+    day.ticket.owner = None
+    day.voice()
+    left(day, minutes=13 * 24 * 60)
+    wrote = store.said_day((datetime.now(bot.tk.IST) - timedelta(days=13)).date())
+    day.round(), day.deliver()
+    card = day.last(LEAD)
+    assert re.fullmatch(rf"🗑 Nobody has this ticket for K7: you wrote it on {wrote}, 13 days ago, and never sent it\. After \w+ \d+ \w+ I delete it\.", first_line(card))
+    assert "K7-2: Check pin 14" in card.text and "P1 High · due Thu 24 Dec" in card.text and list(card.buttons) == ["Give it to someone", "Edit", "Delete"]
+    day.tap("Give it to someone", card)
+    day.tap("Meera (1 open)", card)
+    assert day.row(2)["status"] == "assigned" and "K7-2" in day.last(MEERA).text and "delete" not in day.last(LEAD).text
+
+
+def test_a_ticket_nobody_sent_can_be_deleted_from_its_question(day, nine):
+    day.voice()
+    left(day, minutes=13 * 24 * 60)
+    day.round(), day.deliver()
+    card = day.last(LEAD)
+    assert list(card.buttons) == ["Send to Meera", "Edit", "Delete"]
+    day.tap("Delete", card)
+    assert day.row(2)["status"] == "cancelled" and day.toast == "Deleted." and card not in day.bot.visible(LEAD)
+
+
+def test_a_ticket_nobody_answered_about_goes_and_leaves_one_line(day, nine):
+    day.voice()
+    left(day, minutes=20 * 24 * 60)
+    week_ago = (datetime.now(bot.tk.IST) - timedelta(days=7)).isoformat(timespec="seconds")
+    lead = store.by_telegram(day.db, LEAD)["id"]
+    day.db.execute("INSERT INTO outbox (person_id, ticket_id, created_at, sent_at) VALUES (?, 2, ?, ?)", (lead, week_ago, week_ago))
+    day.round()
+    assert day.row(2)["status"] == "cancelled" and "Send to Meera" not in day.last(LEAD).buttons
+    assert day.row(1)["status"] == "assigned"
+
+
+def test_an_unsent_ticket_whose_day_is_over_says_so(chat, monkeypatch):
+    monkeypatch.setattr(store, "not_a_deadline", lambda day, today: "24 December 2026 is already over")
+    chat.voice()
+    assert "⚠️ 24 December 2026 is already over. Say a new day before you send it: “K7-1, by Friday”." in chat.last(LEAD).text
 
 
 def test_a_start_from_the_morning_message_reaches_everyone_and_changes_the_button(day):

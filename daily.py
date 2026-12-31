@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 from datetime import date, datetime, time, timedelta
 from html import escape
+from itertools import islice
 
 import store
 import ticket as tk
@@ -18,6 +19,8 @@ ALSO = 10  # and this many more by their title only
 UNSENT = 3  # tickets they wrote and didn't send, named in the morning
 QUIET_DAYS = 2
 FORGOTTEN = timedelta(minutes=30)  # a ticket written but not sent for this long was probably forgotten
+KEPT = timedelta(days=12)  # after this long they are asked what should happen to it
+ANSWER = 2  # working days they have to answer, before it is deleted
 MARKS = {"P0": "🔴", "P1": "🟠", "P2": "🔵", "P3": "⚪"}
 SIGNS = {"assigned": "▫️", "in_progress": "▶️", "blocked": "⛔", "done": "✅"}
 LEVELS = {"P0": "P0 Critical", "P1": "P1 High", "P2": "P2 Medium", "P3": "P3 Low"}
@@ -80,20 +83,47 @@ def reminded(db: sqlite3.Connection, row: sqlite3.Row) -> datetime | None:
 
 
 def unsent(db: sqlite3.Connection, now: datetime) -> list[sqlite3.Row]:
-    """Tickets somebody wrote but neither sent nor cancelled, and should hear about now: once the same day, and in the evening
-    until a working day has passed."""
+    """Tickets somebody wrote but neither sent nor cancelled, and should hear about now: once the same day, in the evening
+    until a working day has passed, and once more before it is deleted."""
     evening = "evening" in due(db, now)
 
     def forgotten(row: sqlite3.Row) -> bool:
         changed, last = datetime.fromisoformat(row["updated_at"]), reminded(db, row)
         if now - changed < FORGOTTEN:
             return False
+        if now - changed >= KEPT:
+            awake = is_workday(db, now.date()) and 9 <= now.hour < 18
+            return bool(awake and row["ticket"] and not asked_about(db, row) and not store.away(store.person(db, row["requester_id"])))
         if not last and changed.date() == now.date():
             return True
         return evening and workdays_since(db, row["updated_at"], now.date()) <= 1 and (not last or now - last >= STILL_USEFUL)
 
     rows = db.execute("SELECT tickets.* FROM tickets JOIN cards ON ticket_id = id AND person_id = requester_id WHERE status = 'draft' AND updated_at IS NOT NULL")
     return [row for row in rows.fetchall() if forgotten(row)]
+
+
+def asked_about(db: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Row | None:
+    """The question whether this unsent ticket can go, if they were asked and haven't changed it since."""
+    old = (datetime.fromisoformat(row["updated_at"]) + KEPT).isoformat(timespec="seconds")
+    return db.execute("SELECT * FROM outbox WHERE ticket_id = ? AND person_id = ? AND created_at >= ? ORDER BY id LIMIT 1", (row["id"], row["requester_id"], old)).fetchone()
+
+
+def kept_till(db: sqlite3.Connection, person: sqlite3.Row, asked: sqlite3.Row) -> date:
+    """The last day they can still answer. Days on leave don't count."""
+    day = date.fromisoformat((asked["sent_at"] or asked["created_at"])[:10])
+    if person["away_from"] <= store.now()[:10] and person["away_to"] > day.isoformat():
+        day = date.fromisoformat(person["away_to"])
+    return list(islice((later for n in range(1, 366) if is_workday(db, later := day + timedelta(n))), ANSWER))[-1]
+
+
+def given_up(db: sqlite3.Connection, now: datetime) -> list[sqlite3.Row]:
+    """Unsent tickets whose question reached them and got no answer in time."""
+
+    def silent(row: sqlite3.Row) -> bool:
+        asked = asked_about(db, row)
+        return bool(asked and asked["sent_at"] and not asked["problem"]) and now.date() > kept_till(db, store.person(db, row["requester_id"]), asked)
+
+    return [row for row in db.execute("SELECT * FROM tickets WHERE status = 'draft' AND updated_at IS NOT NULL").fetchall() if silent(row)]
 
 
 def never_sent(db: sqlite3.Connection, person_id: int, now: datetime) -> list[sqlite3.Row]:
@@ -125,7 +155,7 @@ def schedule(db: sqlite3.Connection, today: date) -> str:
     if changed := store.setting(db, "changed", ""):  # any admin can, so say who did
         when, by = changed.split(" ", 1)
         last = [f"Changed by {by} on {date.fromisoformat(when).day} {date.fromisoformat(when):%b}"]
-    return "\n".join(["⏰ Messages I send by myself, the same for everyone", *lines, "A ticket you wrote but didn't send: after 30 minutes, and with the evening message", f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", *last, "", USAGE])
+    return "\n".join(["⏰ Messages I send by myself, the same for everyone", *lines, "A ticket you wrote but didn't send: after 30 minutes, and with the evening message. After 12 days I ask if it can go, and 2 working days later I delete it", f"Days: {days}", f"Holidays: {', '.join(off) or 'none'}", *last, "", USAGE])
 
 
 def change(db: sqlite3.Connection, words: str, today: date, by: str = "") -> bool:
